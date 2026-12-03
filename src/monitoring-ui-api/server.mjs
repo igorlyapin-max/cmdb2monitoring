@@ -795,7 +795,8 @@ async function routeApi(request, response, url, path) {
       const method = matches.length === 1 ? String(matches[0].method ?? '') : '';
       return { eventType, present: matches.length === 1, enabled: matches.length === 1 && matches[0].publish !== false, method: /^host\.(create|update|delete)$/.test(method) ? method : '' };
     });
-    sendJson(response, 200, { routes });
+    const application = await readRulesApplicationStatus('cmdbkafka2zabbix', document.revision);
+    sendJson(response, 200, { routes, application: { applied: application.applied, reason: application.reason } });
     return;
   }
 
@@ -5007,7 +5008,45 @@ async function applyCmdbuildWebhookOperations(session, payload) {
   const credentials = requireCmdbuildSessionCredentials(session);
   const baseUrl = withoutTrailingSlash(credentials.baseUrl || config.Cmdbuild.BaseUrl);
   const existingByCode = await readCmdbuildWebhooksByCode(baseUrl, credentials);
+  for (const operation of operations) {
+    const action = String(operation?.action ?? '').trim().toLowerCase();
+    const desired = normalizeCmdbuildWebhookPayload(isPlainObject(operation?.desired) ? operation.desired : {});
+    const code = firstNonBlank(operation.desired?.code, operation.desired?._id, operation.desired?.id, operation.code, operation.current?.code);
+    if (!String(code).startsWith(managedCmdbuildWebhookPrefix)) throw httpError(400, 'unsafe_webhook_operation', 'Webhook is outside the managed prefix.');
+    if (!['create', 'update', 'delete'].includes(action)) throw httpError(400, 'unsupported_webhook_operation', 'Unsupported webhook operation.');
+    if (action === 'update') { requireManagedCmdbuildWebhookPayload(desired, code); requireExistingManagedCmdbuildWebhook(existingByCode, code, desired); }
+    if (action === 'delete') requireExistingManagedCmdbuildWebhook(existingByCode, code);
+  }
+  const creates = operations.filter(operation => String(operation?.action ?? '').trim().toLowerCase() === 'create');
+  let createAuthorization = '';
+  if (creates.length > 0) {
+    createAuthorization = configuredCmdbuildWebhookAuthorization();
+    if (isBlank(createAuthorization)) {
+      throw httpError(400, 'webhook_authorization_not_configured', 'CMDBuild webhook Bearer token is not configured.');
+    }
+    const target = config.Cmdbuild?.Webhooks?.TargetUrl;
+    const targetUrl = typeof target === 'string' && URL.canParse(target) ? new URL(target) : null;
+    if (!targetUrl || !['http:', 'https:'].includes(targetUrl.protocol) || targetUrl.username || targetUrl.password || targetUrl.search || targetUrl.hash
+      || (environment === 'Production' && !normalizeAllowedOutboundHosts(config.Security?.OutboundAllowedHosts ?? []).includes(targetUrl.hostname))) {
+      throw httpError(400, 'webhook_authorization_target_not_configured', 'Configure an allowed CMDBuild webhook target URL before creating webhooks.');
+    }
+    const seen = new Set();
+    for (const operation of creates) {
+      const desired = normalizeCmdbuildWebhookPayload(isPlainObject(operation.desired) ? operation.desired : {});
+      const desiredUrl = URL.canParse(desired.url) ? new URL(desired.url) : null;
+      if (!desiredUrl || desiredUrl.href.replace(/\/+$/, '') !== targetUrl.href.replace(/\/+$/, '')) {
+        throw httpError(400, 'webhook_target_url_not_runtime_owned', 'CMDBuild webhook URL must match the Runtime Settings target URL.');
+      }
+      const code = firstNonBlank(operation.desired?.code, operation.desired?._id, operation.desired?.id, operation.code, operation.current?.code);
+      requireManagedCmdbuildWebhookPayload(desired, code);
+      rejectConflictingForeignCmdbuildWebhook(existingByCode, code);
+      const normalizedCode = normalizeCmdbuildWebhookCode(code);
+      if (seen.has(normalizedCode)) throw httpError(400, 'duplicate_webhook_operation', 'Webhook create operations must have distinct codes.');
+      seen.add(normalizedCode);
+    }
+  }
   const results = [];
+  try {
   for (const operation of operations) {
     const action = String(operation?.action ?? '').trim().toLowerCase();
     const desiredInput = isPlainObject(operation?.desired) ? operation.desired : {};
@@ -5019,12 +5058,14 @@ async function applyCmdbuildWebhookOperations(session, payload) {
 
     if (action === 'create') {
       const desired = normalizeCmdbuildWebhookPayload(desiredInput);
+      desired.headers = setCmdbuildWebhookAuthorization(desired.headers, createAuthorization);
       requireManagedCmdbuildWebhookPayload(desired, code);
       rejectConflictingForeignCmdbuildWebhook(existingByCode, code);
       await cmdbuildRequest(baseUrl, '/etl/webhook/', credentials, {
         method: 'POST',
         pathScope: 'administration',
-        body: desired
+        body: desired,
+        redirect: 'error'
       });
       results.push({ action, code, status: 'applied' });
       continue;
@@ -5039,7 +5080,8 @@ async function applyCmdbuildWebhookOperations(session, payload) {
       await cmdbuildRequest(baseUrl, `/etl/webhook/${id}/`, credentials, {
         method: 'PUT',
         pathScope: 'administration',
-        body: desired
+        body: desired,
+        redirect: 'error'
       });
       results.push({ action, code, status: 'applied' });
       continue;
@@ -5058,6 +5100,9 @@ async function applyCmdbuildWebhookOperations(session, payload) {
 
     throw httpError(400, 'unsupported_webhook_operation', `Unsupported webhook operation '${action}'.`);
   }
+  } catch (error) {
+    throw httpError(502, 'webhook_operations_partial', 'Webhook operation outcome may be incomplete; reload the list before retrying.', { results, uncertain: true, remaining: operations.length - results.length });
+  }
 
   return {
     appliedAt: new Date().toISOString(),
@@ -5068,8 +5113,9 @@ async function applyCmdbuildWebhookOperations(session, payload) {
 }
 
 function assertDeploymentOwnedCmdbuildWebhookTarget(desired) {
-  const requestedUrl = normalizeWebhookUrl(desired?.url);
-  const configuredUrl = normalizeWebhookUrl(config.Cmdbuild?.Webhooks?.TargetUrl);
+  const requestedUrl = URL.canParse(desired?.url ?? '') ? new URL(desired.url).href.replace(/\/+$/, '') : '';
+  const configuredTarget = config.Cmdbuild?.Webhooks?.TargetUrl;
+  const configuredUrl = URL.canParse(configuredTarget ?? '') ? new URL(configuredTarget).href.replace(/\/+$/, '') : '';
   if (!configuredUrl) {
     throw httpError(
       400,

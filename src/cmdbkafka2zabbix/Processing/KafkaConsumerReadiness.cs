@@ -1,10 +1,12 @@
 using Cmdb2Monitoring.Metrics;
+using Confluent.Kafka;
 
 namespace CmdbKafka2Zabbix.Processing;
 
 public sealed class KafkaConsumerReadiness : IReadinessCheck
 {
     private int assigned;
+    private TopicPartition[] partitions = [];
     private int consecutiveErrors;
     private int fatal;
     private long lastProbeSuccessTicks;
@@ -12,9 +14,11 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
 
     public string Name => "kafka-consumer";
 
-    public void MarkAssigned(int partitionCount)
+    public void MarkAssigned(IReadOnlyCollection<TopicPartition> assignedPartitions)
     {
-        Volatile.Write(ref assigned, partitionCount > 0 ? 1 : 0);
+        MarkProbeFailed();
+        Volatile.Write(ref partitions, assignedPartitions.ToArray());
+        Volatile.Write(ref assigned, assignedPartitions.Count > 0 ? 1 : 0);
         Volatile.Write(ref consecutiveErrors, 0);
         Volatile.Write(ref fatal, 0);
     }
@@ -22,7 +26,10 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
     public void MarkUnavailable()
     {
         Volatile.Write(ref assigned, 0);
+        Volatile.Write(ref partitions, []);
     }
+
+    public TopicPartition[] AssignedPartitions => Volatile.Read(ref partitions);
 
     public void MarkConsumerError(bool isFatal)
     {
@@ -47,7 +54,11 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
 
     public void ConfigureProbe(TimeSpan maxAge) => Volatile.Write(ref maxProbeAgeTicks, maxAge.Ticks);
 
-    public void MarkProbeSucceeded() => Volatile.Write(ref lastProbeSuccessTicks, DateTimeOffset.UtcNow.UtcTicks);
+    public void MarkProbeSucceeded()
+    {
+        Volatile.Write(ref lastProbeSuccessTicks, DateTimeOffset.UtcNow.UtcTicks);
+        if (Volatile.Read(ref fatal) == 0) Volatile.Write(ref consecutiveErrors, 0);
+    }
 
     public void MarkProbeFailed() => Volatile.Write(ref lastProbeSuccessTicks, 0);
 
@@ -59,7 +70,7 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
         var message = ready
             ? "Kafka consumer has an assigned partition."
             : Volatile.Read(ref assigned) == 1
-                ? (probeReady ? "Kafka consumer has repeated consume errors." : "Kafka topic metadata probe is unavailable or stale.")
+                ? (probeReady ? "Kafka consumer has repeated consume errors." : "Kafka partition probe is unavailable or stale.")
                 : "Kafka consumer has no assigned partition.";
         return Task.FromResult(new ReadinessCheckResult(
             Name,

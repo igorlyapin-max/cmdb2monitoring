@@ -289,13 +289,21 @@ paths:
       description: Available to viewer, editor and admin. Editing uses the existing rules publication API.
       responses:
         "200":
-          description: Active create, update and delete route states.
+          description: Saved create, update and delete route states and converter application status.
           content:
             application/json:
               schema:
                 type: object
-                required: [routes]
+                required: [routes, application]
                 properties:
+                  application:
+                    type: object
+                    required: [applied, reason]
+                    properties:
+                      applied:
+                        type: boolean
+                      reason:
+                        type: string
                   routes:
                     type: array
                     items:
@@ -638,6 +646,10 @@ paths:
         changed by this workflow. For update/delete, the backend reloads the
         current CMDBuild webhook list and resolves the target record by managed
         `code` instead of trusting `current.id` from the client payload.
+        Creation requires a deployment Bearer token and injects it server-side
+        only after verifying ownership and the configured receiver URL. Client
+        Authorization values are ignored. Updates preserve existing headers;
+        token rotation uses the separate sync-authorization operation.
       requestBody:
         required: true
         content:

@@ -471,6 +471,7 @@ CMDBuild/Zabbix credentials:
 - CMDBuild user для UI/catalog sync должен иметь доступ к REST API и read-only права на metadata classes/attributes/domains, lookup types/values и карточки целевых классов, включая классы, до которых ведут reference-атрибуты и domain-связи; для domain path также нужен read-only доступ к relations текущей карточки. Create/update/delete на карточках CMDBuild для catalog sync не нужны.
 - CMDBuild user для `Настройка webhooks` должен иметь read-доступ к ETL/webhook records через REST v4 `/administration/etl/webhook/?detailed=true` для `Загрузить из CMDB` и анализа текущего состояния.
 - CMDBuild user, который нажимает `Загрузить в CMDB`, дополнительно должен иметь create/update/delete или эквивалентные modify-права на ETL/webhook records REST v4 `/administration/etl/webhook/`. Эти права нужны только оператору, который реально применяет webhook-план в CMDBuild; они не нужны viewer и не нужны для обычного catalog sync.
+- При создании managed webhook BFF сам устанавливает `Authorization: Bearer` из `CMDBUILD_WEBHOOK_BEARER_TOKEN` (в production Compose это `CMDB_WEBHOOK_BEARER_TOKEN` receiver). Создание без токена блокируется; отдельная синхронизация после создания не нужна. При update заголовок сохраняется, для ротации существующих записей используется `Синхронизировать Authorization`. Токен не возвращается браузеру и не входит в export.
 - CMDBuild user для быстрого аудита должен иметь read-only доступ к metadata classes/attributes, карточкам выбранных классов и классу `ZabbixHostBinding`; Zabbix user/API token должен иметь read-only `host.get` с groups, parent templates и interfaces, а также `maintenance.get` для проверки membership по ожидаемым maintenance.
 - CMDBuild user, который нажимает `Применить подготовку CMDBuild` в разделе `Аудит`, должен иметь права администратора модели CMDBuild на создание класса и атрибутов: `POST /administration/classes` и `POST /administration/classes/{class}/attributes`. Эти права не нужны для обычной проверки плана аудита.
 - CMDBuild service account для `cmdbkafka2zabbix` должен иметь read-only права на исходные карточки и `ZabbixHostBinding`, если включено `Cmdbuild:HostBindingLookupEnabled`; эти права дополняют уже нужные права resolver-а на attributes/cards/relations/lookups при `cmdbPath`.
@@ -831,3 +832,11 @@ node scripts/cmdbuild-demo-e2e.mjs --apply
 - `.dotnet/`, `.nuget/`;
 - `.env*`;
 - runtime caches и production secrets.
+
+# Восстановление Kafka и применение правил
+
+`cmdbkafka2zabbix` возобновляет чтение по committed offset consumer group Kafka; локальный state предназначен для диагностики и не переопределяет offset. Если committed offset отсутствует, применяется `Kafka:Input:AutoOffsetReset`. Перед обновлением проверьте committed offsets группы. Обработка at-least-once: сбой после публикации результата и до commit может привести к повтору, поэтому downstream должен обрабатывать повторы идемпотентно.
+
+Kafka readiness проверяет metadata и watermark назначенных partition; сбой проверки отражается в readiness и structured log без секретов. Доступность producer и успешную обработку события эта проверка не гарантирует.
+
+Маршруты в интерфейсе отображают сохранённый файл. До подтверждения SHA converter их применение не подтверждено. Явная перезагрузка общего draft предупреждает о потере несохранённых изменений. При частичном выполнении batch webhook ответ содержит уже выполненные операции; перед повтором перечитайте список в CMDBuild. Токены в результат не включаются.

@@ -14,6 +14,7 @@ public sealed class KafkaReadinessProbeWorker(
         var input = options.Value.Input;
         readiness.ConfigureProbe(TimeSpan.FromMilliseconds(input.ReadinessProbeIntervalMs + input.ReadinessProbeTimeoutMs));
         using var admin = new AdminClientBuilder(input.BuildAdminConfig()).Build();
+        using var probeConsumer = new ConsumerBuilder<string, string>(input.BuildConsumerConfig()).Build();
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -21,12 +22,16 @@ public sealed class KafkaReadinessProbeWorker(
                 var metadata = admin.GetMetadata(input.Topic, TimeSpan.FromMilliseconds(input.ReadinessProbeTimeoutMs));
                 if (metadata.Brokers.Count == 0 || metadata.Topics.Count != 1 || metadata.Topics[0].Error.IsError || metadata.Topics[0].Partitions.Count == 0 || metadata.Topics[0].Partitions.Any(partition => partition.Error.IsError || partition.Leader < 0))
                     throw new InvalidOperationException("Input topic metadata is unavailable.");
+                var partitions = readiness.AssignedPartitions;
+                if (partitions.Length == 0) throw new InvalidOperationException("No assigned partitions.");
+                foreach (var partition in partitions)
+                    probeConsumer.QueryWatermarkOffsets(partition, TimeSpan.FromMilliseconds(input.ReadinessProbeTimeoutMs));
                 readiness.MarkProbeSucceeded();
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 readiness.MarkProbeFailed();
-                logger.LogWarning("Kafka readiness metadata probe failed: {ErrorType}", ex.GetType().Name);
+                logger.LogWarning("Kafka readiness partition probe failed: {ErrorType}", ex.GetType().Name);
             }
             await Task.Delay(input.ReadinessProbeIntervalMs, stoppingToken);
         }

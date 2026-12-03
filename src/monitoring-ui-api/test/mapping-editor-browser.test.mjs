@@ -212,7 +212,7 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     await assertVisible(page, '#webhooksSyncAuthorization');
     await syncButton.waitFor({ state: 'visible' });
     for (const scenario of [
-      { status: 400, payload: { error: 'webhook_authorization_not_configured' }, expected: /Не настроен секрет/ },
+      { status: 400, payload: { error: 'webhook_authorization_not_configured' }, expected: /Не настроен Bearer token/ },
       { status: 200, payload: { count: 1, skipped: 2, failed: 1 }, expected: /не завершена: изменено 1, пропущено 2, не подтверждено 1/ },
       { status: 200, payload: { count: 1, skipped: 3, failed: 0 }, expected: /завершена: изменено 1, пропущено 3/ }
     ]) {

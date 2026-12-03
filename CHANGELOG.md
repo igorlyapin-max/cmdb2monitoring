@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 00.00.00.16 - 2026-12-03
+
+### Fixed
+
+- Managed CMDBuild webhook creation now injects the deployment Bearer token server-side after batch preflight, without requiring a separate Authorization sync for new hooks.
+- Webhook updates reject redirects and case-mismatched target paths; batch operations validate before writes and report uncertain partial results.
+- Kafka recovery uses committed offsets, readiness probes assigned partitions, and event routes distinguish saved and confirmed converter state.
 
 ## 00.00.00.15 - 2026-11-27
 

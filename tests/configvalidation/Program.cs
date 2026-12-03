@@ -2230,7 +2230,7 @@ static async Task ValidateKafkaConsumerReadiness(List<string> errors)
         errors.Add("Kafka consumer readiness must remain false before partition assignment.");
     }
 
-    readiness.MarkAssigned(1);
+    readiness.MarkAssigned([new Confluent.Kafka.TopicPartition("test", 0)]);
     if ((await readiness.CheckAsync(CancellationToken.None)).Ready)
     {
         errors.Add("Kafka consumer readiness requires successful broker metadata probe.");

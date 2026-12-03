@@ -414,9 +414,9 @@ const translations = {
     'webhooks.statusDeleted': 'Удаление применено в CMDB: {count}.',
     'webhooks.statusAuthorizationSynced': 'Синхронизация Authorization завершена: изменено {count}, пропущено {skipped}.',
     'webhooks.statusAuthorizationIncomplete': 'Синхронизация Authorization не завершена: изменено {count}, пропущено {skipped}, не подтверждено {failed}.',
-    'webhooks.authorizationNotConfigured': 'Не настроен секрет для синхронизации Authorization. Проверьте конфигурацию monitoring-ui-api.',
-    'webhooks.authorizationInvalid': 'В конфигурации синхронизации Authorization задан некорректный Bearer token.',
-    'webhooks.authorizationConflict': 'В настройках синхронизации Authorization указаны два разных токена. Проверьте конфигурацию monitoring-ui-api.',
+    'webhooks.authorizationNotConfigured': 'Не настроен Bearer token для создания webhook или синхронизации Authorization. Проверьте конфигурацию monitoring-ui-api.',
+    'webhooks.authorizationInvalid': 'В конфигурации webhook Authorization задан некорректный Bearer token.',
+    'webhooks.authorizationConflict': 'В настройках webhook Authorization указаны два разных токена. Проверьте конфигурацию monitoring-ui-api.',
     'webhooks.authorizationTargetNotConfigured': 'Укажите разрешённый адрес получателя webhook в настройках среды выполнения.',
     'webhooks.confirmApply': 'Применить выбранные операции к CMDBuild webhooks? Это изменит управляемую систему. Операций: {count}.',
     'webhooks.confirmSyncAuthorization': 'Синхронизировать Authorization у всех наших CMDBuild webhooks? Это отдельная операция: payload/rules не меняются. Загружено записей: {count}.',
@@ -1251,9 +1251,9 @@ const translations = {
     'webhooks.statusDeleted': 'Delete operations applied to CMDB: {count}.',
     'webhooks.statusAuthorizationSynced': 'Authorization sync complete: changed {count}, skipped {skipped}.',
     'webhooks.statusAuthorizationIncomplete': 'Authorization sync incomplete: changed {count}, skipped {skipped}, not confirmed {failed}.',
-    'webhooks.authorizationNotConfigured': 'The Authorization sync secret is not configured. Check the monitoring-ui-api configuration.',
-    'webhooks.authorizationInvalid': 'The configured Bearer token for Authorization sync is invalid.',
-    'webhooks.authorizationConflict': 'Two different Authorization sync tokens are configured. Check the monitoring-ui-api configuration.',
+    'webhooks.authorizationNotConfigured': 'The Bearer token for webhook creation or Authorization sync is not configured. Check monitoring-ui-api configuration.',
+    'webhooks.authorizationInvalid': 'The configured webhook Authorization Bearer token is invalid.',
+    'webhooks.authorizationConflict': 'Two different webhook Authorization tokens are configured. Check monitoring-ui-api configuration.',
     'webhooks.authorizationTargetNotConfigured': 'Configure an allowed webhook receiver URL in Runtime Settings.',
     'webhooks.confirmApply': 'Apply selected operations to CMDBuild webhooks? This changes the managed system. Operations: {count}.',
     'webhooks.confirmSyncAuthorization': 'Synchronize Authorization on all owned CMDBuild webhooks? This is a separate operation: payload/rules are not changed. Loaded records: {count}.',
@@ -2615,7 +2615,7 @@ function bindForms() {
   $('#eventRoutesUndo').addEventListener('click', () => { if (canUseRules()) undoMappingEdit(); });
   $('#eventRoutesRedo').addEventListener('click', () => { if (canUseRules()) redoMappingEdit(); });
   bindAction('#eventRoutesPublish', publishEventRoutes, { statusSelector: '#eventRoutesStatus', success: false });
-  bindAction('#eventRoutesReload', loadEventRoutes, { statusSelector: '#eventRoutesStatus', success: false });
+  bindAction('#eventRoutesReload', () => loadEventRoutes({ reload: true }), { statusSelector: '#eventRoutesStatus', success: false });
   bindAction('#mappingSaveAs', saveMappingDraftAsFile, { statusSelector: '#mappingActionStatus' });
   bindAction('#mappingPublish', publishMappingDraft, { statusSelector: '#mappingActionStatus', success: false });
   bindAction('#mappingRetryReload', retryMappingRulesReload, { statusSelector: '#mappingActionStatus', success: false });
@@ -4507,11 +4507,17 @@ function renderEventRoutes(readOnlyRoutes = null) {
   $('#eventRoutesPublish').disabled = !editable || !rules || !state.currentRules?.publishEnabled;
 }
 
-async function loadEventRoutes() {
+async function loadEventRoutes({ reload = false } = {}) {
   try {
-    if (canUseRules() && state.mappingLoaded) { renderEventRoutes(); return; }
+    if (canUseRules() && state.mappingLoaded && !reload) { renderEventRoutes(); return; }
+    if (canUseRules() && reload && state.mappingLoaded && JSON.stringify(state.mappingDraftRules) !== JSON.stringify(state.currentRules?.content)
+      && !window.confirm('Есть несохранённые изменения общего draft. Загрузить правила и потерять эти изменения?')) return;
     const active = await api('/api/rules/event-routes');
-    if (!canUseRules()) { renderEventRoutes(active.routes); return; }
+    if (!canUseRules()) {
+      renderEventRoutes(active.routes);
+      if (!active.application?.applied) setActionStatus($('#eventRoutesStatus'), `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, 'warning');
+      return;
+    }
     const loaded = await loadMapping();
     if (!loaded) {
       renderEventRoutes(active.routes);
@@ -4519,6 +4525,7 @@ async function loadEventRoutes() {
       return;
     }
     renderEventRoutes();
+    if (!active.application?.applied) setActionStatus($('#eventRoutesStatus'), `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, 'warning');
   } catch (error) {
     setActionStatus($('#eventRoutesStatus'), error.message, 'error');
   }

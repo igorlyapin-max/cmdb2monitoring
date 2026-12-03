@@ -215,6 +215,84 @@ test('webhook Authorization sync rejects missing and conflicting configuration b
   }
 });
 
+test('managed webhook create injects server token and update preserves it', async () => {
+  const token = randomBytes(32).toString('hex');
+  const receiver = 'https://webhooks.example.test/webhooks/cmdbuild';
+  const records = [];
+  const desired = {
+    code: 'cmdbwebhooks2kafka-new', event: 'card_update_after', target: 'Asset', method: 'post',
+    url: receiver, headers: { 'Content-Type': 'application/json', authorization: 'Bearer untrusted-browser-value' },
+    body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle' }, active: true
+  };
+  await withWebhookAuthorizationFixture({ CMDBUILD_WEBHOOK_BEARER_TOKEN: token }, records, async fixture => {
+    const { call, cmdbuild } = fixture;
+    await configureWebhookReceiver(call, receiver);
+    const created = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'create', desired }] } });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    assert.equal(records[0].headers.Authorization, `Bearer ${token}`);
+    assert.equal(records[0].headers['Content-Type'], 'application/json');
+    assert.equal(JSON.stringify(created.body).includes(token), false);
+    assert.equal(fixture.output().includes(token), false);
+    const updated = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'update', desired }] } });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(records[0].headers.Authorization, `Bearer ${token}`);
+    assert.deepEqual(cmdbuild.webhookWrites, ['create:cmdbwebhooks2kafka-new', 'cmdbwebhooks2kafka-new']);
+    const sync = await call('/api/cmdbuild/webhooks/sync-authorization', { method: 'POST', body: {} });
+    assert.equal(sync.body.count, 0);
+  });
+});
+
+test('webhook create batch rejects missing token or a foreign operation before writes', async () => {
+  const receiver = 'https://webhooks.example.test/webhooks/cmdbuild';
+  const desired = code => ({ code, event: 'card_update_after', target: 'Asset', method: 'post', url: receiver,
+    headers: {}, body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle' }, active: true });
+  await withWebhookAuthorizationFixture({ CMDBUILD_WEBHOOK_BEARER_TOKEN: '' }, [], async ({ call, cmdbuild }) => {
+    await configureWebhookReceiver(call, receiver);
+    const result = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'create', desired: desired('cmdbwebhooks2kafka-one') }] } });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, 'webhook_authorization_not_configured');
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+  });
+  await withWebhookAuthorizationFixture({ CMDBUILD_WEBHOOK_BEARER_TOKEN: randomBytes(32).toString('hex') }, [], async ({ call, cmdbuild }) => {
+    await configureWebhookReceiver(call, receiver);
+    const invalid = desired('cmdbwebhooks2kafka-foreign');
+    invalid.body.managedIdentifier = 'another-service';
+    const result = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [
+      { action: 'create', desired: desired('cmdbwebhooks2kafka-one') }, { action: 'create', desired: invalid }
+    ] } });
+    assert.equal(result.status, 400);
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+    const otherTarget = { ...desired('cmdbwebhooks2kafka-two'), url: 'https://another.example.test/webhooks/cmdbuild' };
+    const mismatch = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [
+      { action: 'create', desired: desired('cmdbwebhooks2kafka-one') }, { action: 'create', desired: otherTarget }
+    ] } });
+    assert.equal(mismatch.status, 400);
+    assert.equal(mismatch.body.error, 'webhook_target_url_not_runtime_owned');
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+    const wrongCase = { ...desired('cmdbwebhooks2kafka-two'), url: 'https://webhooks.example.test/Webhooks/cmdbuild' };
+    const caseMismatch = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'create', desired: wrongCase }] } });
+    assert.equal(caseMismatch.status, 400);
+    assert.equal(caseMismatch.body.error, 'webhook_target_url_not_runtime_owned');
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+    const updateMismatch = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'update', desired: wrongCase }] } });
+    assert.equal(updateMismatch.body.error, 'webhook_target_url_not_runtime_owned');
+    const mixed = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [
+      { action: 'create', desired: desired('cmdbwebhooks2kafka-one') },
+      { action: 'delete', code: 'foreign-webhook' }
+    ] } });
+    assert.equal(mixed.status, 400);
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+  });
+  await withWebhookAuthorizationFixture({ CMDBUILD_WEBHOOK_BEARER_TOKEN: 'server-token', CMDBUILD_WEBHOOK_AUTHORIZATION_HEADER: 'Bearer conflicting-token' }, [], async ({ call, cmdbuild }) => {
+    await configureWebhookReceiver(call, receiver);
+    const result = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'create', desired: desired('cmdbwebhooks2kafka-one') }] } });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, 'webhook_authorization_conflict');
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+    assert.doesNotMatch(JSON.stringify(result.body), /server-token|conflicting-token/);
+  });
+});
+
 async function configureWebhookReceiver(call, webhookTargetUrl) {
   const settings = await call('/api/settings/runtime', {
     method: 'PUT', body: { cmdbuild: { webhookTargetUrl } }
@@ -301,6 +379,15 @@ async function startCmdbuildStub(webhooks = []) {
   const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === webhookPath + '?detailed=true') {
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: webhooks }));
+      return;
+    }
+    if (request.method === 'POST' && request.url === webhookPath) {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const created = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      webhookWrites.push(`create:${created.code}`);
+      webhooks.push({ _id: created.code, ...created });
+      response.writeHead(204).end();
       return;
     }
     if (request.method === 'PUT' && request.url.startsWith(webhookPath)) {
