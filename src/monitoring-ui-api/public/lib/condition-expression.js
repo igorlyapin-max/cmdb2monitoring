@@ -200,6 +200,9 @@ function validateProfileScopedRule(rule, path, rules, errors) {
     errors.push(`${path}.when.expression references unknown hostProfile '${profileNames[0]}'.`);
     return;
   }
+  if (rule?.enabled !== false && profile.enabled === false) {
+    errors.push(`${path} references disabled hostProfile '${profile.name}'.`);
+  }
 
   const profileClasses = conditionExactValues(profile.when, 'className');
   if (profileClasses.length !== 1) {

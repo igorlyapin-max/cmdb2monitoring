@@ -323,6 +323,8 @@ const translations = {
     'dashboard.rulesReason.management_rules_unavailable': 'Система управления не смогла прочитать активный rules-файл.',
     'dashboard.rulesReason.content_sha256_mismatch': 'UI и микросервис используют rules с разным содержимым.',
     'dashboard.rulesReason.converter_does_not_report_sha256': 'Микросервис не возвращает contentSha256. Требуется обновление образа converter.',
+    'dashboard.rulesReason.rules_not_fully_applied': 'Файл совпадает, но часть правил не применяется.',
+    'dashboard.rulesReason.rules_diagnostics_unavailable': 'Диагностика полноты применения правил недоступна.',
     'dashboard.rulesArtifactError.rules_file_missing': 'Файл правил не найден.',
     'dashboard.rulesArtifactError.rules_file_unreadable': 'Файл правил недоступен для чтения.',
     'dashboard.rulesArtifactError.rules_invalid': 'Файл правил имеет недопустимое содержимое.',
@@ -778,6 +780,8 @@ const translations = {
     'mapping.deleteSelectionSummary': 'Выбрано правил: {count}.',
     'mapping.deleteSelectionMore': 'Еще правил: {count}.',
     'mapping.delete.noRulesInDraft': 'В draft JSON нет правил, которые можно удалить через этот режим.',
+    'mapping.delete.chooseProfile': 'Выберите профиль мониторинга, чтобы увидеть правила.',
+    'mapping.delete.noProfileRules': 'Для выбранного профиля нет правил для удаления.',
     'mapping.confirm.deleteRulesTitle': 'Удалить выбранные правила из draft JSON ({count})?',
     'mapping.confirm.deleteRulesKeepSources': 'Классы и class attribute fields останутся в rules, чтобы не удалить источник, который может использоваться другими правилами.',
     'mapping.confirm.deleteRulesUndo': 'Действие можно отменить через Undo.',
@@ -906,6 +910,7 @@ const translations = {
     'mapping.option.chooseClassFirst': 'Сначала выберите класс',
     'mapping.option.chooseRule': 'Выберите правило для модификации',
     'mapping.option.chooseRuleProfile': 'Выберите профиль мониторинга',
+    'mapping.option.noRuleProfiles': 'Нет доступных профилей мониторинга',
     'mapping.option.noRulesToModify': 'Нет правил, доступных для модификации',
     'mapping.option.noRulesForModifyScope': 'Для выбранного класса/профиля нет правил для изменения',
     'mapping.option.chooseClassFilter': 'Выберите класс CMDBuild или оставьте фильтр пустым',
@@ -1160,6 +1165,8 @@ const translations = {
     'dashboard.rulesReason.management_rules_unavailable': 'The management service could not read the active rules file.',
     'dashboard.rulesReason.content_sha256_mismatch': 'The UI and microservice use rules with different content.',
     'dashboard.rulesReason.converter_does_not_report_sha256': 'The microservice does not return contentSha256. Update the converter image.',
+    'dashboard.rulesReason.rules_not_fully_applied': 'The file matches, but some rules are not applied.',
+    'dashboard.rulesReason.rules_diagnostics_unavailable': 'Rules reachability diagnostics are unavailable.',
     'dashboard.rulesArtifactError.rules_file_missing': 'The rules file is missing.',
     'dashboard.rulesArtifactError.rules_file_unreadable': 'The rules file cannot be read.',
     'dashboard.rulesArtifactError.rules_invalid': 'The rules file has invalid content.',
@@ -1614,6 +1621,8 @@ const translations = {
     'mapping.deleteSelectionSummary': 'Selected rules: {count}.',
     'mapping.deleteSelectionMore': 'More rules: {count}.',
     'mapping.delete.noRulesInDraft': 'The draft JSON has no rules that can be deleted in this mode.',
+    'mapping.delete.chooseProfile': 'Select a monitoring profile to see its rules.',
+    'mapping.delete.noProfileRules': 'There are no rules to delete for the selected profile.',
     'mapping.confirm.deleteRulesTitle': 'Delete selected rules from draft JSON ({count})?',
     'mapping.confirm.deleteRulesKeepSources': 'Classes and class attribute fields will remain in rules so a source used by other rules is not removed.',
     'mapping.confirm.deleteRulesUndo': 'This action can be undone through Undo.',
@@ -1742,6 +1751,7 @@ const translations = {
     'mapping.option.chooseClassFirst': 'Choose a class first',
     'mapping.option.chooseRule': 'Choose a rule to modify',
     'mapping.option.chooseRuleProfile': 'Choose a monitoring profile',
+    'mapping.option.noRuleProfiles': 'No monitoring profiles available',
     'mapping.option.noRulesToModify': 'No rules available for modification',
     'mapping.option.noRulesForModifyScope': 'No rules to modify for the selected class/profile',
     'mapping.option.chooseClassFilter': 'Choose CMDBuild class or leave the filter empty',
@@ -3104,6 +3114,9 @@ function renderRulesVerification(verification) {
   const reason = String(verification?.reason ?? 'rules_status_unavailable');
   const message = t(`dashboard.rulesReason.${reason}`);
   const parts = [`[${reason}] ${message}`];
+  if (Array.isArray(verification.reachabilityIssues) && verification.reachabilityIssues.length) {
+    parts.push(`Rules: ${verification.reachabilityIssues.length}; ${verification.reachabilityIssues.map(issue => `${issue.collection}[${issue.index}]: ${issue.reason}`).join(', ')}`);
+  }
   if (verification.healthUrl || verification.healthStatusCode !== null) {
     parts.push(`${t('dashboard.rulesVerification.health')}: ${verification.healthStatusCode ?? '-'} ${verification.healthUrl ?? ''}`.trim());
   }
@@ -4509,13 +4522,18 @@ function renderEventRoutes(readOnlyRoutes = null) {
 
 async function loadEventRoutes({ reload = false } = {}) {
   try {
-    if (canUseRules() && state.mappingLoaded && !reload) { renderEventRoutes(); return; }
+    if (canUseRules() && state.mappingLoaded && !reload) {
+      const active = await api('/api/rules/event-routes');
+      renderEventRoutes();
+      setActionStatus($('#eventRoutesStatus'), active.application?.applied ? '' : `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, active.application?.applied ? 'info' : 'warning');
+      return;
+    }
     if (canUseRules() && reload && state.mappingLoaded && JSON.stringify(state.mappingDraftRules) !== JSON.stringify(state.currentRules?.content)
       && !window.confirm('Есть несохранённые изменения общего draft. Загрузить правила и потерять эти изменения?')) return;
     const active = await api('/api/rules/event-routes');
     if (!canUseRules()) {
       renderEventRoutes(active.routes);
-      if (!active.application?.applied) setActionStatus($('#eventRoutesStatus'), `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, 'warning');
+      setActionStatus($('#eventRoutesStatus'), active.application?.applied ? '' : `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, active.application?.applied ? 'info' : 'warning');
       return;
     }
     const loaded = await loadMapping();
@@ -4525,7 +4543,7 @@ async function loadEventRoutes({ reload = false } = {}) {
       return;
     }
     renderEventRoutes();
-    if (!active.application?.applied) setActionStatus($('#eventRoutesStatus'), `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, 'warning');
+    setActionStatus($('#eventRoutesStatus'), active.application?.applied ? '' : `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, active.application?.applied ? 'info' : 'warning');
   } catch (error) {
     setActionStatus($('#eventRoutesStatus'), error.message, 'error');
   }
@@ -5323,10 +5341,23 @@ async function applyCmdbuildWebhooks() {
     return false;
   }
 
-  const result = await api('/api/cmdbuild/webhooks/apply', {
-    method: 'POST',
-    body: { operations }
-  });
+  let result;
+  try {
+    result = await api('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations } });
+  } catch (error) {
+    if (error.payload?.error === 'webhook_operations_partial') {
+      const completed = error.payload.results ?? [];
+      state.webhooksOperations = [];
+      state.webhooksHistory = [];
+      state.webhooksHistoryIndex = -1;
+      state.webhooksLoaded = false;
+      renderWebhooks();
+      const summary = completed.map(item => `${item.action}: ${item.code}`).join(', ') || '0';
+      try { await loadCmdbuildWebhooks(); } catch { /* The old plan remains cleared. */ }
+      error.message = `Частичное выполнение. Подтверждено: ${summary}. Проверьте список и повторно выполните анализ; результат следующей операции неизвестен.`;
+    }
+    throw error;
+  }
   toast(tf('webhooks.statusApplied', { count: result.count ?? operations.length }));
   await loadCmdbuildWebhooks();
   await analyzeCmdbuildWebhooks();
@@ -5909,15 +5940,16 @@ function mappingEditorActionStatus() {
 function updateMappingEditorAction() {
   state.mappingEditAction = $('#mappingEditAction')?.value ?? 'add';
   updateMappingEditorControls();
+  populateMappingRuleProfiles();
   if (state.mappingEditAction === 'delete') {
     renderMappingDeleteRules();
   } else if (state.mappingEditAction === 'modify') {
+    $('#mappingModifyRule').value = '';
     clearMappingEditorRuleForm();
     populateMappingModifyFilterControls({ autoSelect: false });
   } else {
     updateMappingEditorSuggestedName();
   }
-  populateMappingRuleProfiles();
   updateMappingProfilesPanel();
   setMappingEditorStatusForDraft(mappingEditorActionStatus());
   updateMappingEditorFormState();
@@ -6388,7 +6420,8 @@ function renderMappingDeleteRules() {
 
   clear(container);
   const rules = currentMappingRules();
-  const items = mappingDeleteRuleItems(rules);
+  const profileName = selectedMappingRuleProfile()?.name ?? '';
+  const items = profileName ? mappingDeleteRuleItems(rules).filter(item => ruleMatchesHostProfile(item.rule, profileName)) : [];
   const view = $('#mappingDeleteView')?.value || state.mappingDeleteView || 'cmdbuild';
   state.mappingDeleteView = view;
   if (!state.mappingDraftRules) {
@@ -6397,7 +6430,8 @@ function renderMappingDeleteRules() {
     return;
   }
   if (items.length === 0) {
-    container.append(mappingDeleteEmptyNode(t('mapping.delete.noRulesInDraft')));
+    const noProfiles = !$('#mappingRuleProfile') || $('#mappingRuleProfile').options.length <= 1;
+    container.append(mappingDeleteEmptyNode(t(profileName ? 'mapping.delete.noProfileRules' : noProfiles ? 'mapping.option.noRuleProfiles' : 'mapping.delete.chooseProfile')));
     updateMappingDeleteControls();
     return;
   }
@@ -8197,6 +8231,14 @@ function validateMappingProfileForm(options = {}) {
     if (!selected) {
       return { valid: false, message: t('mapping.status.profileNoSelection') };
     }
+    const oldKind = typeof selected.isMainProfile === 'boolean' ? (selected.isMainProfile ? 'main' : 'additional') : String(selected.hostNameTemplate ?? '').includes('HostProfileName') ? 'additional' : 'main';
+    const oldClass = mappingProfileContext(selected)?.className;
+    const oldInterface = mappingProfilePrimaryInterface(selected);
+    const defaultInterfaceCondition = { expression: conditionLeaf(oldInterface.valueField, 'exists') };
+    if (oldKind !== values.kind || !sameNormalized(oldClass, values.className)
+      || (oldInterface.valueField !== values.field && (oldKind === 'additional' || (oldInterface.when && JSON.stringify(oldInterface.when) !== JSON.stringify(defaultInterfaceCondition))))) {
+      return { valid: false, message: 'Изменение типа, класса или поля с пользовательским условием требует отдельной настройки профиля.' };
+    }
     const normalizedSelected = normalizeToken(normalizeRuleName(selected.name));
     const duplicate = (currentMappingRules().hostProfiles ?? []).some(profile =>
       normalizeToken(normalizeRuleName(profile.name)) === normalizeToken(values.profileName)
@@ -8331,7 +8373,7 @@ function populateMappingRuleProfiles(options = {}) {
     label: `${profile.name} / ${className}`
   }));
   setSelectOptions(select, [
-    { value: '', label: t('mapping.option.chooseRuleProfile') },
+    { value: '', label: t(profileOptions.length ? 'mapping.option.chooseRuleProfile' : 'mapping.option.noRuleProfiles') },
     ...profileOptions
   ], requested);
   select.disabled = !state.mappingDraftRules || profileOptions.length === 0;
@@ -8340,6 +8382,10 @@ function populateMappingRuleProfiles(options = {}) {
 
 function handleMappingRuleProfileChange() {
   state.mappingRuleProfileName = $('#mappingRuleProfile')?.value ?? '';
+  if (state.mappingEditAction === 'delete') {
+    renderMappingDeleteRules();
+    return;
+  }
   if (state.mappingEditAction === 'modify') {
     if ($('#mappingModifyRule')) {
       $('#mappingModifyRule').value = '';
@@ -8664,29 +8710,17 @@ function buildUpdatedHostProfile(existing, values) {
   profile.name = values.profileName;
   profile.isMainProfile = values.kind !== 'additional';
   profile.createOnUpdateWhenMissing = values.createOnUpdateWhenMissing;
-  const conditions = [conditionLeaf('className', 'equals', values.className)];
-  if (values.kind === 'additional') {
-    conditions.push({
-      operator: 'any',
-      items: [conditionLeaf(values.field, 'exists'), conditionLeaf('eventType', 'equals', 'delete')]
-    });
-  }
-  profile.when = { expression: { operator: 'all', items: conditions } };
-  profile.hostNameTemplate = values.kind === 'additional'
-    ? 'cmdb-<#= Model.ClassName #>-<#= Model.Code ?? Model.EntityId #>-<#= Model.HostProfileName #>'
-    : 'cmdb-<#= Model.ClassName #>-<#= Model.Code ?? Model.EntityId #>';
-  profile.visibleNameTemplate = values.kind === 'additional'
-    ? '<#= Model.ClassName #> <#= Model.Code ?? Model.EntityId #> <#= Model.HostProfileName #>'
-    : '<#= Model.ClassName #> <#= Model.Code ?? Model.EntityId #>';
   const currentInterfaces = Array.isArray(profile.interfaces) ? profile.interfaces : [];
   const first = cloneJson(currentInterfaces[0] ?? {});
+  const previousField = first.valueField || profile.valueField || '';
+  const defaultCondition = { expression: conditionLeaf(previousField, 'exists') };
   first.name = `${values.profileName}-${normalizeRuleName(values.interfaceProfileRef) || 'interface'}-${values.mode}`;
   first.priority = Number(first.priority ?? 10);
   delete first.interfaceRef;
   first.interfaceProfileRef = values.interfaceProfileRef;
   first.mode = values.mode;
   first.valueField = values.field;
-  first.when = { expression: conditionLeaf(values.field, 'exists') };
+  if (previousField !== values.field && JSON.stringify(first.when) === JSON.stringify(defaultCondition)) first.when = { expression: conditionLeaf(values.field, 'exists') };
   profile.interfaces = [first, ...currentInterfaces.slice(1)];
   return profile;
 }
@@ -8709,8 +8743,7 @@ function countHostProfileScopedRules(rules, profileName) {
 }
 
 function ruleMatchesHostProfile(rule, profileName) {
-  return hostProfileConditionValues(rule)
-    .some(value => sameNormalized(value, profileName));
+  return sameNormalized(requiredHostProfileName(rule), profileName);
 }
 
 function hostProfileConditionValues(rule) {
@@ -9171,7 +9204,9 @@ function populateMappingModifyRules(options = {}) {
     label: `${item.collection.label}: ${ruleDisplayName(item.rule)}`,
     meta: mappingDeleteRuleMeta(item.rule, item.collection.type, rules)
   }));
-  const noRulesLabel = mappingModifyScopeIsActive(scope)
+  const noRulesLabel = !scope.profileName
+    ? t($('#mappingRuleProfile')?.options.length > 1 ? 'mapping.option.chooseRuleProfile' : 'mapping.option.noRuleProfiles')
+    : mappingModifyScopeIsActive(scope)
     ? t('mapping.option.noRulesForModifyScope')
     : t('mapping.option.noRulesToModify');
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 00.00.00.17 - 2026-12-11
+
+### Fixed
+
+- Profile selection is available when modifying or deleting rules, with deletion scoped to the chosen profile.
+- Editing an existing profile preserves its configured host and visible name templates.
+- Webhook delete preflight, target allowlist validation, partial-result handling, and Kafka consumer readiness safeguards were updated.
+- Rules status reports excluded and unreachable profile-scoped rules separately from artifact hash matching.
+
 ## 00.00.00.16 - 2026-12-03
 
 ### Fixed

@@ -166,6 +166,16 @@ components:
             contentSha256:
               type: string
               pattern: '^[a-f0-9]{64}$'
+            reachabilityIssues:
+              type: array
+              description: Rules excluded or unreachable in the same snapshot as contentSha256.
+              items:
+                type: object
+                required: [collection, index, reason]
+                properties:
+                  collection: { type: string }
+                  index: { type: integer, minimum: 0 }
+                  reason: { type: string, enum: [host_profile_required, host_profile_unknown, host_profile_disabled] }
             location:
               type: string
     RulesStatusErrorResponse:

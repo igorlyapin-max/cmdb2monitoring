@@ -47,6 +47,7 @@ public sealed class RulesStatusEndpoint
                     schemaVersion = result.SchemaVersion,
                     rulesVersion = result.RulesVersion,
                     contentSha256 = result.ContentSha256,
+                    reachabilityIssues = result.ReachabilityIssues ?? [],
                     location = result.Location,
                     version = result.Version,
                     repositoryPath = result.RepositoryPath,

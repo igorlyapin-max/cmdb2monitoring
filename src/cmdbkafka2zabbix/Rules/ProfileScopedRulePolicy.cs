@@ -92,6 +92,24 @@ public static class ProfileScopedRulePolicy
         return result;
     }
 
+    public static IReadOnlyList<RulesReachabilityIssue> FindReachabilityIssues(ConversionRulesDocument rules)
+    {
+        var issues = new List<RulesReachabilityIssue>();
+        foreach (var (collection, select) in Collections)
+        {
+            var index = 0;
+            foreach (var rule in select(rules))
+            {
+                if (!TryGetKnownProfileName(rule, rules, out var profileName, out var reason))
+                    issues.Add(new(collection, index, reason));
+                else if (rules.HostProfiles.Any(profile => string.Equals(profile.Name, profileName, StringComparison.OrdinalIgnoreCase) && !profile.Enabled))
+                    issues.Add(new(collection, index, "host_profile_disabled"));
+                index++;
+            }
+        }
+        return issues;
+    }
+
     private static void CollectRequiredHostProfileValues(ConditionExpression expression, List<string> values)
     {
         var operation = expression.Operator.Trim().ToLowerInvariant();

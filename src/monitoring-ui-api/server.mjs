@@ -796,7 +796,7 @@ async function routeApi(request, response, url, path) {
       return { eventType, present: matches.length === 1, enabled: matches.length === 1 && matches[0].publish !== false, method: /^host\.(create|update|delete)$/.test(method) ? method : '' };
     });
     const application = await readRulesApplicationStatus('cmdbkafka2zabbix', document.revision);
-    sendJson(response, 200, { routes, application: { applied: application.applied, reason: application.reason } });
+    sendJson(response, 200, { routes, application: { applied: application.applied, reason: application.reason, artifactMatched: application.artifactMatched ?? false, reachabilityIssues: application.reachabilityIssues ?? null } });
     return;
   }
 
@@ -2840,6 +2840,11 @@ function describeRulesVerification(item, managementRules) {
     return verification;
   }
 
+  verification.artifactMatched = true;
+  verification.reachabilityIssues = rulesStatus.rules?.reachabilityIssues ?? null;
+  if (!verification.reachabilityIssues) { verification.reason = 'rules_diagnostics_unavailable'; return verification; }
+  if (verification.reachabilityIssues.length) { verification.reason = 'rules_not_fully_applied'; return verification; }
+
   return { ...verification, ok: true, reason: 'ok' };
 }
 
@@ -3265,12 +3270,18 @@ function publicRulesStatus(rules) {
   if (!isPlainObject(rules)) {
     return null;
   }
+  const allowedReasons = new Set(['host_profile_required', 'host_profile_unknown', 'host_profile_disabled']);
+  const reachabilityIssues = Array.isArray(rules.reachabilityIssues)
+    ? rules.reachabilityIssues.filter(item => /^[A-Za-z]+SelectionRules$/.test(String(item?.collection ?? '')) && Number.isSafeInteger(item?.index) && item.index >= 0 && allowedReasons.has(item?.reason)).map(item => ({ collection: item.collection, index: item.index, reason: item.reason }))
+    : null;
+  if (Array.isArray(rules.reachabilityIssues) && reachabilityIssues.length !== rules.reachabilityIssues.length) return null;
   return {
     name: String(rules.name ?? ''),
     schemaVersion: String(rules.schemaVersion ?? ''),
     rulesVersion: String(rules.rulesVersion ?? ''),
     contentSha256: String(rules.contentSha256 ?? '').toLowerCase(),
-    location: String(rules.location ?? '')
+    location: String(rules.location ?? ''),
+    reachabilityIssues
   };
 }
 
@@ -3294,19 +3305,25 @@ async function readRulesApplicationStatus(serviceName, expectedSha256) {
 
   const status = await readServiceRulesStatus(endpoint);
   const actualSha256 = String(status?.rules?.contentSha256 ?? '').toLowerCase();
-  const applied = Boolean(status?.ok) && actualSha256 === String(expectedSha256 ?? '').toLowerCase();
+  const artifactMatched = Boolean(status?.ok) && actualSha256 === String(expectedSha256 ?? '').toLowerCase();
+  const reachabilityIssues = status?.rules?.reachabilityIssues ?? null;
+  const applied = artifactMatched && Array.isArray(reachabilityIssues) && reachabilityIssues.length === 0;
   if (!applied) {
-    logger.warn('Converter rules artifact does not match active management rules', {
+    logger.warn('Converter rules application could not be fully verified', {
       service: serviceName,
       expectedSha256,
       actualSha256,
+      artifactMatched,
+      reachabilityIssueCount: reachabilityIssues?.length ?? null,
       statusCode: status?.statusCode ?? null,
       location: status?.rules?.location ?? ''
     });
   }
   return {
     applied,
-    reason: applied ? '' : (status?.ok ? 'content_sha256_mismatch' : 'rules_status_unavailable'),
+    reason: applied ? '' : (!status?.ok ? 'rules_status_unavailable' : !artifactMatched ? 'content_sha256_mismatch' : !reachabilityIssues ? 'rules_diagnostics_unavailable' : 'rules_not_fully_applied'),
+    artifactMatched,
+    reachabilityIssues,
     expectedSha256,
     actualSha256,
     location: status?.rules?.location ?? '',
@@ -5010,11 +5027,16 @@ async function applyCmdbuildWebhookOperations(session, payload) {
   const existingByCode = await readCmdbuildWebhooksByCode(baseUrl, credentials);
   for (const operation of operations) {
     const action = String(operation?.action ?? '').trim().toLowerCase();
-    const desired = normalizeCmdbuildWebhookPayload(isPlainObject(operation?.desired) ? operation.desired : {});
+    const desired = action === 'delete' ? null : normalizeCmdbuildWebhookPayload(isPlainObject(operation?.desired) ? operation.desired : {});
     const code = firstNonBlank(operation.desired?.code, operation.desired?._id, operation.desired?.id, operation.code, operation.current?.code);
     if (!String(code).startsWith(managedCmdbuildWebhookPrefix)) throw httpError(400, 'unsafe_webhook_operation', 'Webhook is outside the managed prefix.');
     if (!['create', 'update', 'delete'].includes(action)) throw httpError(400, 'unsupported_webhook_operation', 'Unsupported webhook operation.');
-    if (action === 'update') { requireManagedCmdbuildWebhookPayload(desired, code); requireExistingManagedCmdbuildWebhook(existingByCode, code, desired); }
+    if (action === 'update') {
+      const target = webhookAuthorizationSyncTarget(config.Cmdbuild?.Webhooks?.TargetUrl);
+      if (!target || (environment === 'Production' && !normalizeAllowedOutboundHosts(config.Security?.OutboundAllowedHosts ?? []).includes(new URL(target).hostname)))
+        throw httpError(400, 'webhook_authorization_target_not_configured', 'Configure an allowed CMDBuild webhook target URL before updating webhooks.');
+      requireManagedCmdbuildWebhookPayload(desired, code); requireExistingManagedCmdbuildWebhook(existingByCode, code, desired);
+    }
     if (action === 'delete') requireExistingManagedCmdbuildWebhook(existingByCode, code);
   }
   const creates = operations.filter(operation => String(operation?.action ?? '').trim().toLowerCase() === 'create');

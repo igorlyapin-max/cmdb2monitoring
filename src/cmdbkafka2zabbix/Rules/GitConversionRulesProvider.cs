@@ -49,7 +49,8 @@ public sealed class GitConversionRulesProvider(
             options.Value.TrustedArtifactPath,
             options.Value.RequireTrustedArtifactInProduction,
             snapshot.LastWriteTime,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            ProfileScopedRulePolicy.FindReachabilityIssues(rules));
     }
 
     public async Task<ConversionRulesReloadResult> ReloadAsync(CancellationToken cancellationToken)

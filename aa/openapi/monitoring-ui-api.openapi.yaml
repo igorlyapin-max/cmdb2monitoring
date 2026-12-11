@@ -304,6 +304,18 @@ paths:
                         type: boolean
                       reason:
                         type: string
+                      artifactMatched:
+                        type: boolean
+                      reachabilityIssues:
+                        type: array
+                        nullable: true
+                        items:
+                          type: object
+                          required: [collection, index, reason]
+                          properties:
+                            collection: { type: string }
+                            index: { type: integer, minimum: 0 }
+                            reason: { type: string, enum: [host_profile_required, host_profile_unknown, host_profile_disabled] }
                   routes:
                     type: array
                     items:
@@ -975,6 +987,8 @@ components:
                       - rules_status_unavailable
                       - management_rules_unavailable
                       - content_sha256_mismatch
+                      - rules_diagnostics_unavailable
+                      - rules_not_fully_applied
                       - converter_does_not_report_sha256
                   healthUrl:
                     type: string
@@ -1284,7 +1298,7 @@ components:
           description: True only when converter status reports the expected SHA-256.
         reason:
           type: string
-          enum: ['', content_sha256_mismatch, rules_status_unavailable, service_not_configured]
+          enum: ['', content_sha256_mismatch, rules_status_unavailable, service_not_configured, rules_diagnostics_unavailable, rules_not_fully_applied]
         expectedSha256:
           type: string
           pattern: '^[a-f0-9]{64}$'

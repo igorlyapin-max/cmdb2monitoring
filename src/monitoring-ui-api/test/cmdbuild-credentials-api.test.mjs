@@ -239,6 +239,8 @@ test('managed webhook create injects server token and update preserves it', asyn
     assert.deepEqual(cmdbuild.webhookWrites, ['create:cmdbwebhooks2kafka-new', 'cmdbwebhooks2kafka-new']);
     const sync = await call('/api/cmdbuild/webhooks/sync-authorization', { method: 'POST', body: {} });
     assert.equal(sync.body.count, 0);
+    const deleted = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [{ action: 'delete', code: desired.code, desired: null }] } });
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
   });
 });
 
@@ -387,6 +389,15 @@ async function startCmdbuildStub(webhooks = []) {
       const created = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       webhookWrites.push(`create:${created.code}`);
       webhooks.push({ _id: created.code, ...created });
+      response.writeHead(204).end();
+      return;
+    }
+    if (request.method === 'DELETE' && request.url.startsWith(webhookPath)) {
+      const id = decodeURIComponent(request.url.slice(webhookPath.length).replace(/\/$/, ''));
+      const index = webhooks.findIndex(item => item._id === id);
+      if (index < 0) { response.writeHead(404).end(); return; }
+      webhookWrites.push(`delete:${id}`);
+      webhooks.splice(index, 1);
       response.writeHead(204).end();
       return;
     }

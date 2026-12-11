@@ -24,9 +24,10 @@ public sealed class KafkaReadinessProbeWorker(
                     throw new InvalidOperationException("Input topic metadata is unavailable.");
                 var partitions = readiness.AssignedPartitions;
                 if (partitions.Length == 0) throw new InvalidOperationException("No assigned partitions.");
+                readiness.ConfigureProbe(TimeSpan.FromMilliseconds((long)input.ReadinessProbeIntervalMs + (long)input.ReadinessProbeTimeoutMs * (partitions.Length + 1L)));
                 foreach (var partition in partitions)
                     probeConsumer.QueryWatermarkOffsets(partition, TimeSpan.FromMilliseconds(input.ReadinessProbeTimeoutMs));
-                readiness.MarkProbeSucceeded();
+                readiness.MarkProbeSucceeded(partitions);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {

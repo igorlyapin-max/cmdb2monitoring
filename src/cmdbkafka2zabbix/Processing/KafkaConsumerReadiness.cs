@@ -7,6 +7,7 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
 {
     private int assigned;
     private TopicPartition[] partitions = [];
+    private readonly object assignmentLock = new();
     private int consecutiveErrors;
     private int fatal;
     private long lastProbeSuccessTicks;
@@ -16,17 +17,24 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
 
     public void MarkAssigned(IReadOnlyCollection<TopicPartition> assignedPartitions)
     {
+        lock (assignmentLock)
+        {
         MarkProbeFailed();
         Volatile.Write(ref partitions, assignedPartitions.ToArray());
         Volatile.Write(ref assigned, assignedPartitions.Count > 0 ? 1 : 0);
         Volatile.Write(ref consecutiveErrors, 0);
         Volatile.Write(ref fatal, 0);
+        }
     }
 
     public void MarkUnavailable()
     {
+        lock (assignmentLock)
+        {
         Volatile.Write(ref assigned, 0);
         Volatile.Write(ref partitions, []);
+        MarkProbeFailed();
+        }
     }
 
     public TopicPartition[] AssignedPartitions => Volatile.Read(ref partitions);
@@ -57,7 +65,14 @@ public sealed class KafkaConsumerReadiness : IReadinessCheck
     public void MarkProbeSucceeded()
     {
         Volatile.Write(ref lastProbeSuccessTicks, DateTimeOffset.UtcNow.UtcTicks);
-        if (Volatile.Read(ref fatal) == 0) Volatile.Write(ref consecutiveErrors, 0);
+    }
+
+    public void MarkProbeSucceeded(TopicPartition[] checkedPartitions)
+    {
+        lock (assignmentLock)
+        {
+            if (ReferenceEquals(partitions, checkedPartitions)) MarkProbeSucceeded();
+        }
     }
 
     public void MarkProbeFailed() => Volatile.Write(ref lastProbeSuccessTicks, 0);

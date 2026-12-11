@@ -6,8 +6,21 @@ import {
   isProfileScopedRule,
   matchesConditionExpression,
   profileBoundCondition,
+  requiredHostProfileName,
   validateRulesConditions
 } from '../public/lib/condition-expression.js';
+
+test('only mandatory profile determines scope and disabled profile is diagnosed', () => {
+  const rule = { when: { expression: { operator: 'all', items: [
+    { operator: 'equals', field: 'hostProfile', value: 'arm-main' },
+    { operator: 'any', items: [{ operator: 'equals', field: 'hostProfile', value: 'arm-second' }, { operator: 'always' }] }
+  ] } } };
+  assert.equal(requiredHostProfileName(rule), 'arm-main');
+  const rules = { hostProfiles: [{ name: 'arm-main', enabled: false, when: { expression: { operator: 'equals', field: 'className', value: 'ARM' } } }], templateSelectionRules: [rule] };
+  assert.ok(validateRulesConditions(rules).some(error => error.includes("disabled hostProfile 'arm-main'")));
+  rule.enabled = false;
+  assert.ok(!validateRulesConditions(rules).some(error => error.includes('disabled hostProfile')));
+});
 
 test('nested condition evaluates (A AND B) OR C', () => {
   const condition = {

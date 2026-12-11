@@ -2175,6 +2175,13 @@ static void ValidateProfileScopedRuleContract(List<string> errors)
     {
         errors.Add("Legacy unscoped rule was not marked as ignored.");
     }
+    if (ProfileScopedRulePolicy.FindReachabilityIssues(legacyRules) is not [{ Collection: "templateSelectionRules", Index: 0, Reason: "host_profile_required" }])
+    {
+        errors.Add("Reachability status must report an unscoped rule without exposing its contents.");
+    }
+    var disabledRules = JsonSerializer.Deserialize<ConversionRulesDocument>(validJson.Replace("\"name\": \"arm-main\"", "\"name\": \"arm-main\", \"enabled\": false", StringComparison.Ordinal), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+    if (disabledRules is null || !disabledRules.HostProfiles.Any(profile => !profile.Enabled) || !ProfileScopedRulePolicy.FindReachabilityIssues(disabledRules).Any(issue => issue.Reason == "host_profile_disabled"))
+        errors.Add("Reachability status must report a disabled host profile.");
 }
 
 static void ValidateEventRoutingRuleContract(List<string> errors)
@@ -2252,6 +2259,11 @@ static async Task ValidateKafkaConsumerReadiness(List<string> errors)
     if ((await readiness.CheckAsync(CancellationToken.None)).Ready)
     {
         errors.Add("Kafka consumer readiness must fail after three consecutive consume errors.");
+    }
+    readiness.MarkProbeSucceeded();
+    if ((await readiness.CheckAsync(CancellationToken.None)).Ready)
+    {
+        errors.Add("A successful independent probe must not clear consumer errors.");
     }
     readiness.MarkPollSucceeded();
     if (!(await readiness.CheckAsync(CancellationToken.None)).Ready)

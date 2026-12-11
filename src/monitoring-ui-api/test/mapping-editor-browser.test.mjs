@@ -119,6 +119,16 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
   const zabbixCatalog = browserTestZabbixCatalog();
   const runtimeScenario = {};
   addBrowserTemplateRule(rules);
+  const originalProfile = rules.hostProfiles.find(profile => profile.name === 'arm-main');
+  originalProfile.hostNameTemplate = '<#= Model.Field("customHost") #>';
+  originalProfile.visibleNameTemplate = 'Custom <#= Model.Code #>';
+  const secondProfile = structuredClone(rules.hostProfiles.find(profile => profile.name === 'arm-main'));
+  secondProfile.name = 'arm-second';
+  rules.hostProfiles.push(secondProfile);
+  const secondRule = structuredClone(rules.templateSelectionRules.find(rule => rule.name === 'browser-template-rule'));
+  secondRule.name = 'browser-second-profile-rule';
+  secondRule.when.expression.items[0].value = 'arm-second';
+  rules.templateSelectionRules.push(secondRule);
   await writeFile(activeRulesPath, `${JSON.stringify(rules, null, 2)}\n`, 'utf8');
 
   const server = startServer(port, directory, activeRulesPath);
@@ -143,9 +153,44 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     await page.locator('#profiles.active #mappingProfilesPanel').waitFor({ state: 'visible' });
     assert.deepEqual(await rulesNavigationOrder(page), ['profiles', 'eventRoutes', 'mapping']);
     await assertVisible(page, '#mappingProfilesPanel');
+    await page.locator('#mappingProfileClass').selectOption('ARM');
+    await page.locator('[data-profile-action="select"][data-profile-name="arm-main"]').click();
+    await page.locator('#mappingProfileSave').click();
+    await page.evaluate(() => {
+      window.savedProfileFiles = [];
+      window.showSaveFilePicker = async () => ({ name: 'test.json', createWritable: async () => ({
+        write: async content => window.savedProfileFiles.push(content), close: async () => {}
+      }) });
+    });
+    const acceptSaveDialog = dialog => dialog.accept();
+    page.on('dialog', acceptSaveDialog);
+    await page.locator('[data-view="mapping"]').click();
+    await page.locator('#mappingSaveAs').click();
+    await page.waitForFunction(() => window.savedProfileFiles?.length > 0);
+    const savedTemplates = await page.evaluate(() => {
+      const profile = JSON.parse(window.savedProfileFiles[0]).hostProfiles.find(item => item.name === 'arm-main');
+      return [profile.hostNameTemplate, profile.visibleNameTemplate];
+    });
+    assert.deepEqual(savedTemplates, ['<#= Model.Field("customHost") #>', 'Custom <#= Model.Code #>']);
+    page.off('dialog', acceptSaveDialog);
 
     await page.locator('[data-view="mapping"]').click();
     await page.locator('#mappingEditor').waitFor({ state: 'visible' });
+    await page.locator('#mappingEditAction').selectOption('modify');
+    await assertVisible(page, '#mappingRuleProfile');
+    assert.match(await page.locator('#mappingModifyRule').textContent(), /выберите профиль/i);
+    await page.locator('#mappingRuleProfile').selectOption('arm-second');
+    assert.equal(await page.locator('#mappingModifyRule option', { hasText: 'browser-second-profile-rule' }).count(), 1);
+    assert.equal(await page.locator('#mappingModifyRule option', { hasText: 'browser-template-rule' }).count(), 0);
+    await page.locator('#mappingEditAction').selectOption('delete');
+    await assertVisible(page, '#mappingRuleProfile');
+    assert.match(await page.locator('#mappingDeleteRules').textContent(), /browser-second-profile-rule/);
+    assert.doesNotMatch(await page.locator('#mappingDeleteRules').textContent(), /browser-template-rule/);
+    await page.locator('#mappingDeleteSelectAll').click();
+    await page.locator('#mappingRuleProfile').selectOption('arm-main');
+    assert.equal(await page.locator('.mapping-delete-checkbox:checked').count(), 0);
+    assert.match(await page.locator('#mappingDeleteRules').textContent(), /browser-template-rule/);
+    await page.locator('#mappingEditAction').selectOption('add');
     await page.locator('#mappingRuleProfile').selectOption('arm-main');
     await assertVisible(page, '#mappingConditionEditor');
     assert.equal(await page.locator('#mappingConditionProfileConstraint').textContent(), 'hostProfile = arm-main');

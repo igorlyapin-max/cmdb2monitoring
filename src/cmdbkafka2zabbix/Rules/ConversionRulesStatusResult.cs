@@ -17,4 +17,7 @@ public sealed record ConversionRulesStatusResult(
     string TrustedArtifactPath,
     bool RequireTrustedArtifactInProduction,
     DateTimeOffset? LastWriteTime,
-    DateTimeOffset CheckedAt);
+    DateTimeOffset CheckedAt,
+    IReadOnlyList<RulesReachabilityIssue>? ReachabilityIssues = null);
+
+public sealed record RulesReachabilityIssue(string Collection, int Index, string Reason);
