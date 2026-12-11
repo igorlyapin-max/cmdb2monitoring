@@ -1,5 +1,11 @@
 # Changelog
 
+## 00.00.00.18 - 2026-12-11
+
+### Added
+
+- Added profile-based Zabbix host name patterns, with Code as the default and ID-based rename handling.
+
 ## 00.00.00.17 - 2026-12-11
 
 ### Fixed

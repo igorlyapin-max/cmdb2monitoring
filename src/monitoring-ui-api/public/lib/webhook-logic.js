@@ -4,6 +4,7 @@ import {
   normalizeToken,
   uniqueTokens
 } from './mapping-logic.js';
+import { hostNameFields } from './host-naming.js';
 import {
   conditionFields,
   ruleMayApplyToClass
@@ -542,6 +543,9 @@ function sourceFieldsForRuleOwnScope(rule = {}) {
     }
   }
 
+  if (rule.hostNaming) {
+    fields.push(...(hostNameFields(rule.hostNaming.host) ?? []), ...(hostNameFields(rule.hostNaming.name) ?? []));
+  }
   return uniqueTokens(fields.map(canonicalSourceField));
 }
 

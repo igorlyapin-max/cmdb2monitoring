@@ -56,6 +56,7 @@ public sealed class ZabbixRequestReader
             SourceCardId = ReadString(metadata, "sourceCardId") ?? ReadString(metadata, "entityId") ?? key,
             SourceCode = ReadString(metadata, "sourceCode") ?? ReadString(metadata, "code"),
             IsMainProfile = isMainProfile,
+            ConfiguredHostNaming = ReadBool(metadata, "configuredHostNaming"),
             RulesVersion = ReadString(metadata, "rulesVersion"),
             SchemaVersion = ReadString(metadata, "schemaVersion"),
             FallbackForMethod = ReadString(metadata, "fallbackForMethod"),

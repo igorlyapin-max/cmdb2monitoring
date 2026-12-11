@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
+import { hostNameFields, renderHostNamePattern } from '../public/lib/host-naming.js';
 import test from 'node:test';
+
+test('host naming resolves text and fallback without inventing missing values', () => {
+  const pattern = 'edge-${brlCIName|Code}';
+  assert.deepEqual(hostNameFields(pattern), ['brlCIName', 'Code']);
+  assert.equal(renderHostNamePattern(pattern, field => ({ brlCIName: ' ', Code: 'Device-1' })[field]), 'edge-Device-1');
+  assert.equal(renderHostNamePattern(pattern, () => null), '');
+  assert.equal(hostNameFields('${Code||other}'), null);
+});
 
 import {
   classHasHostProfile,
@@ -274,7 +283,7 @@ test('ensureMinimalHostProfileForClass can explicitly create an additional profi
   assert.equal(result.profileName, 'serveri-mgmt');
   assert.equal(rules.hostProfiles.length, 2);
   assert.equal(rules.hostProfiles[1].isMainProfile, false);
-  assert.equal(rules.hostProfiles[1].hostNameTemplate, 'cmdb-<#= Model.ClassName #>-<#= Model.Code ?? Model.EntityId #>-<#= Model.HostProfileName #>');
+  assert.deepEqual(rules.hostProfiles[1].hostNaming, { host: '${Code}' });
   assert.deepEqual(rules.hostProfiles[1].when.expression, {
     operator: 'all',
     items: [

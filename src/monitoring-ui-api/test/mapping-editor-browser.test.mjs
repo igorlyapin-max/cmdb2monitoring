@@ -74,6 +74,16 @@ test('profile creation from starter requires explicit event route confirmation',
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
     await page.locator('[data-view="profiles"]').click();
     await page.locator('#mappingProfileClass').selectOption('ARM');
+    assert.equal(await page.locator('#mappingHostNamingHost').inputValue(), '${Code}');
+    assert.equal(await page.locator('#mappingHostNamingSame').isChecked(), true);
+    await page.locator('#mappingHostNamingSame').uncheck();
+    await assertVisible(page, '#mappingHostNamingVisible');
+    await page.locator('#mappingHostNamingVisible').fill('Visible ${Code}');
+    await page.locator('#mappingHostNamingHost').fill('');
+    await page.locator('#mappingHostNamingAttribute').selectOption('aRMCritical');
+    await page.locator('#mappingHostNamingFallback').selectOption('Code');
+    await page.locator('#mappingHostNamingInsert').click();
+    assert.equal(await page.locator('#mappingHostNamingHost').inputValue(), '${aRMCritical|Code}');
     await page.locator('#mappingProfileName').fill('arm-test');
     const field = page.locator('#mappingProfileField option:not([value=""])').first();
     await page.locator('#mappingProfileField').selectOption(await field.getAttribute('value'));
@@ -85,11 +95,13 @@ test('profile creation from starter requires explicit event route confirmation',
     page.once('dialog', dialog => dialog.accept());
     await page.locator('#mappingProfileCreate').click();
     assert.match(await page.locator('#mappingProfileStatus').textContent(), /загружен в форму/);
+    assert.equal(await page.locator('#mappingHostNamingVisible').inputValue(), 'Visible ${Code}');
     assert.ok((await page.locator('#mappingProfileStatus').boundingBox()).width > 0);
     await page.locator('[data-view="eventRoutes"]').click();
     await page.getByRole('checkbox', { name: 'update -> host.update' }).click();
-    assert.equal(await page.getByRole('checkbox', { name: 'update -> host.update' }).isChecked(), true);
-    assert.match(await page.locator('#eventRoutesStatus').textContent(), /необходим маршрут update/);
+    assert.equal(await page.getByRole('checkbox', { name: 'update -> host.update' }).isChecked(), false);
+    await page.getByRole('checkbox', { name: 'create -> host.create' }).click();
+    assert.equal(await page.getByRole('checkbox', { name: 'create -> host.create' }).isChecked(), true);
     const blocked = await page.evaluate(() => {
       const event = new Event('beforeunload', { cancelable: true });
       window.dispatchEvent(event);

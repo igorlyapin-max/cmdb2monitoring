@@ -1196,6 +1196,27 @@ static async Task ValidateC2MTestMultiProfileConversion(string repositoryRoot, L
             AddDefaultDirectives = true
         }));
     var results = await converter.ConvertAsync(source, rules, CancellationToken.None);
+    var namingFixture = JsonSerializer.SerializeToNode(rules, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.AsObject();
+    var mainNamingProfile = namingFixture["hostProfiles"]!.AsArray().First(node => node?["name"]?.GetValue<string>() == "main")!;
+    mainNamingProfile["hostNaming"] = new JsonObject { ["host"] = "${brlCIName|Code}", ["name"] = "Visible ${Code}" };
+    var namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var namedCreate = (await converter.ConvertAsync(source, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
+    if (!namedCreate.ShouldPublish || namedCreate.Host != source.Code)
+        errors.Add("Configured naming must use the original Code when the primary attribute is absent.");
+    if (namedCreate.Value is { } namedJson && JsonNode.Parse(namedJson)?["params"]?["name"]?.GetValue<string>() != $"Visible {source.Code}")
+        errors.Add("Configured naming must render the independent visible name.");
+
+    var missingId = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = null }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
+    if (missingId.ShouldPublish || missingId.SkipReason != "missing_zabbix_hostid")
+        errors.Add("Configured naming must not fall back to lookup or creation without the saved ID.");
+
+    namingFixture["renameExistingHosts"] = false;
+    namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var noRename = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = "10001" }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
+    var noRenameParams = noRename.Value is { } updateJson ? JsonNode.Parse(updateJson)?["params"]?.AsObject() : null;
+    if (noRenameParams is null || noRenameParams["hostid"]?.GetValue<string>() != "10001" || noRenameParams.ContainsKey("host") || noRenameParams.ContainsKey("name"))
+        errors.Add("Disabling rename must keep the update by ID and omit both name fields.");
+
     var publishedProfiles = results
         .Where(result => result.ShouldPublish)
         .Select(result => result.ProfileName ?? string.Empty)

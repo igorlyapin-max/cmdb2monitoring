@@ -6,6 +6,7 @@ import {
   replaceConditionField,
   ruleMayApplyToClass
 } from './condition-expression.js';
+import { defaultHostNamePattern, hostNameFields } from './host-naming.js';
 
 const profileScopedRuleCollections = [
   'groupSelectionRules',
@@ -145,12 +146,7 @@ export function ensureMinimalHostProfileForClass(rules, className, fieldKey, fie
     isMainProfile: !forceAdditional,
     createOnUpdateWhenMissing,
     when: { expression: allCondition(conditions) },
-    hostNameTemplate: forceAdditional
-      ? 'cmdb-<#= Model.ClassName #>-<#= Model.Code ?? Model.EntityId #>-<#= Model.HostProfileName #>'
-      : 'cmdb-<#= Model.ClassName #>-<#= Model.Code ?? Model.EntityId #>',
-    visibleNameTemplate: forceAdditional
-      ? '<#= Model.ClassName #> <#= Model.Code ?? Model.EntityId #> <#= Model.HostProfileName #>'
-      : '<#= Model.ClassName #> <#= Model.Code ?? Model.EntityId #>',
+    hostNaming: options.hostNaming ?? { host: defaultHostNamePattern },
     interfaces: [
       {
         name: `${profileName}-${normalizeRuleName(interfaceProfileRef) || 'interface'}-${mode}`,
@@ -563,6 +559,8 @@ function referencedSourceFields(rules) {
         conditionFields(item).forEach(field => fields.add(normalizeToken(field)));
       } else if (key === 'valueField' && item) {
         fields.add(normalizeToken(item));
+      } else if (key === 'hostNaming' && item) {
+        for (const field of [...(hostNameFields(item.host) ?? []), ...(hostNameFields(item.name) ?? [])]) fields.add(normalizeToken(field));
       } else {
         collect(item);
       }

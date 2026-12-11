@@ -34,6 +34,8 @@ public sealed class ZabbixRequestDocument
 
     public bool IsMainProfile { get; init; }
 
+    public bool ConfiguredHostNaming { get; init; }
+
     public string? RulesVersion { get; init; }
 
     public string? SchemaVersion { get; init; }

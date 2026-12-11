@@ -983,9 +983,23 @@ h2 {
   grid-template-areas:
     "class kind name address"
     "recognized mode interface create"
+    "naming naming naming naming"
     "actions actions actions actions"
     "status status status status";
   gap: 12px;
+  align-items: end;
+}
+
+.mapping-host-naming {
+  grid-area: naming;
+  min-width: 0;
+  border: 1px solid var(--line);
+}
+
+.mapping-host-naming-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
   align-items: end;
 }
 

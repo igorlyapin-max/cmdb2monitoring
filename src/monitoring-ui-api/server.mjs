@@ -34,6 +34,8 @@ import {
   matchesConditionExpression,
   validateRulesConditions
 } from './public/lib/condition-expression.js';
+import { ruleClassConditions } from './public/lib/mapping-logic.js';
+import { hostNameFields, renderHostNamePattern } from './public/lib/host-naming.js';
 
 const serviceRoot = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const repositoryRoot = resolve(serviceRoot, '../..');
@@ -3722,6 +3724,32 @@ async function validateRulesObject(rules) {
       + item.reason + profile + '.';
   }));
   errors.push(...validateActiveProfileRoutes(rules));
+  if (rules.renameExistingHosts !== undefined && typeof rules.renameExistingHosts !== 'boolean') {
+    errors.push('renameExistingHosts must be boolean.');
+  }
+  const hostPatterns = new Set();
+  for (const [index, profile] of (Array.isArray(rules.hostProfiles) ? rules.hostProfiles : []).entries()) {
+    if (profile?.hostNaming == null) continue;
+    const path = `hostProfiles[${index}].hostNaming`;
+    const classes = ruleClassConditions(profile);
+    const keys = Object.keys(rules.source?.fields ?? {});
+    for (const pattern of [profile.hostNaming.host, ...(profile.hostNaming.name == null ? [] : [profile.hostNaming.name])]) {
+      const fields = hostNameFields(pattern);
+      if (!fields || fields.some(field => {
+        if (equalsIgnoreCase(field, 'Code')) return false;
+        const key = keys.find(key => equalsIgnoreCase(key, field));
+        const owner = key && String(rules.source.fields[key]?.cmdbPath ?? '').split('.')[0];
+        return !key || (owner && !classes.some(name => equalsIgnoreCase(name, owner)));
+      })) errors.push(`${path} contains an invalid pattern or an unavailable source field.`);
+    }
+    if (profile.enabled !== false) {
+      for (const className of classes) {
+        const key = `${className}:${String(profile.hostNaming.host).trim()}`.toLowerCase();
+        if (hostPatterns.has(key)) errors.push(`${path} duplicates a technical name pattern for the class.`);
+        hostPatterns.add(key);
+      }
+    }
+  }
 
   for (const eventType of ['create', 'update', 'delete']) {
     if (!rules.eventRoutingRules?.some(route => equalsIgnoreCase(route.eventType, eventType))) {
@@ -5947,11 +5975,14 @@ function auditRuleMatches(rule = {}, source = {}, emptyMatches = true) {
 function buildQuickAuditExpectation({ rules, card, source, profile, profileName, isMainProfile, bindingMap }) {
   const interfaces = auditProfileInterfaces(rules, profile, source);
   const model = quickAuditTemplateModel(rules, source, profileName, interfaces[0]);
-  const host = stringOrDefault(
+  const readNameField = field => equalsIgnoreCase(field, 'Code') ? source.code : readSourceField(source, field);
+  const host = profile.hostNaming ? renderHostNamePattern(profile.hostNaming.host, readNameField) : stringOrDefault(
     profile.hostNameTemplate ? renderSimple(profile.hostNameTemplate, model) : '',
     normalizeHostName(rules, source.className, source.code || source.entityId || source.id || 'unknown', source)
   );
-  const visibleName = stringOrDefault(
+  const visibleName = profile.hostNaming
+    ? profile.hostNaming.name == null ? host : renderHostNamePattern(profile.hostNaming.name, readNameField)
+    : stringOrDefault(
     profile.visibleNameTemplate ? renderSimple(profile.visibleNameTemplate, { ...model, Host: host }) : '',
     `${source.className} ${source.code || source.entityId || source.id || ''}`.trim()
   );

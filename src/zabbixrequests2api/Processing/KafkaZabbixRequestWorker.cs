@@ -505,7 +505,13 @@ public sealed class KafkaZabbixRequestWorker(
             return protectedPayloadResult;
         }
 
-        if (IsDirectUpdateRequest(request) && HasMergeableHostUpdateFields(request.Params))
+        if (request.ConfiguredHostNaming && (request.Method is "host.create" or "host.update"))
+        {
+            var conflict = await ValidateConfiguredHostNamesAsync(request, cancellationToken);
+            if (conflict is not null) return conflict;
+        }
+
+        if (IsDirectUpdateRequest(request) && (request.ConfiguredHostNaming || HasMergeableHostUpdateFields(request.Params)))
         {
             logger.LogBasic(
                 debugLoggingOptions,
@@ -665,6 +671,31 @@ public sealed class KafkaZabbixRequestWorker(
 
         var updateResult = await zabbixClient.ExecuteAsync(updateRequest, cancellationToken);
         return ZabbixProcessingResult.FromApiResult(updateRequest, updateResult);
+    }
+
+    private async Task<ZabbixProcessingResult?> ValidateConfiguredHostNamesAsync(
+        ZabbixRequestDocument request, CancellationToken cancellationToken)
+    {
+        var hostId = ReadString(request.Params, "hostid");
+        foreach (var field in new[] { "host", "name" })
+        {
+            var value = ReadString(request.Params, field);
+            if (string.IsNullOrWhiteSpace(value)) continue;
+            var json = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                method = "host.get",
+                @params = new { output = new[] { "hostid" }, filter = new Dictionary<string, string[]> { [field] = [value] } },
+                id = request.Id
+            });
+            var lookup = requestReader.Read(request.EntityId, json);
+            var result = await zabbixClient.ExecuteAsync(lookup, cancellationToken);
+            if (!result.Success) return ZabbixProcessingResult.FromApiResult(request, result);
+            if (ReadHostLookupInfos(result.ResponseJson).Any(found => found.HostId != hostId))
+                return ZabbixProcessingResult.FromValidationError(request, "host_name_conflict",
+                    "The requested Zabbix name belongs to another host.", [], [], []);
+        }
+        return null;
     }
 
     private async Task<ZabbixProcessingResult> ProcessDirectUpdateAsync(

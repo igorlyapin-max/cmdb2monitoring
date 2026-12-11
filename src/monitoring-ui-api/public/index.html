@@ -362,6 +362,19 @@
                   <input id="mappingProfileCreateOnUpdate" type="checkbox" checked>
                   <span data-i18n="mapping.profileCreateOnUpdate">Создавать host при update, если он отсутствует</span>
                 </label>
+                <fieldset class="mapping-host-naming">
+                  <legend data-i18n="mapping.hostNaming">Имя узла Zabbix</legend>
+                  <label class="mapping-checkbox-row"><input id="mappingHostNamingEnabled" type="checkbox" checked><span data-i18n="mapping.hostNamingEnabled">Использовать конструктор имени</span></label>
+                  <div id="mappingHostNamingFields" class="mapping-host-naming-fields">
+                    <label><span data-i18n="mapping.hostNamingHost">Техническое имя</span><input id="mappingHostNamingHost" type="text" list="mappingHostNamingAttributes" maxlength="512" value="${Code}"></label>
+                    <label class="mapping-checkbox-row"><input id="mappingHostNamingSame" type="checkbox" checked><span data-i18n="mapping.hostNamingSame">Одинаковые имена</span></label>
+                    <label id="mappingHostNamingVisibleField" class="hidden"><span data-i18n="mapping.hostNamingVisible">Видимое имя</span><input id="mappingHostNamingVisible" type="text" list="mappingHostNamingAttributes" maxlength="512" value="${Code}"></label>
+                    <datalist id="mappingHostNamingAttributes"></datalist>
+                    <label><span data-i18n="mapping.hostNamingAttribute">Атрибут класса</span><select id="mappingHostNamingAttribute"></select></label>
+                    <label><span data-i18n="mapping.hostNamingFallback">Резервный атрибут</span><select id="mappingHostNamingFallback"></select></label>
+                    <button id="mappingHostNamingInsert" class="secondary" type="button" data-i18n="mapping.hostNamingInsert">Вставить атрибут</button>
+                  </div>
+                </fieldset>
                 <div class="mapping-profile-actions">
                   <button id="mappingProfileCreate" type="button" data-i18n="mapping.profileCreate">Создать профиль</button>
                   <button id="mappingProfileSave" class="secondary" type="button" disabled data-i18n="mapping.profileSave">Сохранить профиль</button>
@@ -423,6 +436,7 @@
             </div>
             <div id="mappingEditor" class="mapping-editor surface hidden">
               <div class="mapping-editor-toolbar">
+                <label class="mapping-checkbox-row"><input id="mappingRenameHosts" type="checkbox" checked><span data-i18n="mapping.renameHosts">Переименовывать существующие узлы</span></label>
                 <label>
                   <span data-i18n="mapping.action">Действие</span>
                   <select id="mappingEditAction">

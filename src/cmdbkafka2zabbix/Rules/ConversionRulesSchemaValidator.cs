@@ -37,6 +37,17 @@ public static class ConversionRulesSchemaValidator
         RejectLegacyProperties(document.RootElement, "$", errors);
         ValidateConditionRules(rules, errors);
         ValidateEventRoutingRules(rules, errors);
+        for (var index = 0; index < rules.HostProfiles.Length; index++)
+        {
+            if (rules.HostProfiles[index].HostNaming is not { } naming) continue;
+            foreach (var pattern in naming.Name is null ? new[] { naming.Host } : new[] { naming.Host, naming.Name })
+            {
+                var fields = HostNamePattern.Fields(pattern);
+                if (fields is null || fields.Any(field => !field.Equals("Code", StringComparison.OrdinalIgnoreCase)
+                    && !rules.Source.Fields.Keys.Any(key => key.Equals(field, StringComparison.OrdinalIgnoreCase))))
+                    errors.Add($"hostProfiles[{index}].hostNaming contains an invalid pattern or an unavailable source field.");
+            }
+        }
         return errors;
     }
 

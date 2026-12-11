@@ -47,11 +47,13 @@ public sealed class CmdbToZabbixConverter(
             var profileName = ProfileName(profile);
             var isMainProfile = IsMainProfile(profile);
             var profiledSource = AddHostProfileFields(source, profileName);
-            var zabbixHostId = ResolveProfileZabbixHostId(
+            var zabbixHostId = profile.HostNaming is not null && !isMainProfile ? null : ResolveProfileZabbixHostId(
                 profiledSource,
                 profile,
-                allowSourceHostId: profiles.Count == 1);
-            if (route.RequiresZabbixHostId && string.IsNullOrWhiteSpace(zabbixHostId))
+                allowSourceHostId: profile.HostNaming is null && profiles.Count == 1);
+            var requiresHostId = route.RequiresZabbixHostId || (profile.HostNaming is not null
+                && (route.Method is "host.update" or "host.delete"));
+            if (requiresHostId && string.IsNullOrWhiteSpace(zabbixHostId))
             {
                 zabbixHostId = await hostBindingResolver.ResolveHostIdAsync(
                     profiledSource,
@@ -64,9 +66,9 @@ public sealed class CmdbToZabbixConverter(
             var templateName = route.TemplateName;
             string? fallbackForMethod = null;
 
-            if (route.RequiresZabbixHostId && string.IsNullOrWhiteSpace(zabbixHostId))
+            if (requiresHostId && string.IsNullOrWhiteSpace(zabbixHostId))
             {
-                if (string.IsNullOrWhiteSpace(route.FallbackMethod) || string.IsNullOrWhiteSpace(route.FallbackTemplateName))
+                if (profile.HostNaming is not null || string.IsNullOrWhiteSpace(route.FallbackMethod) || string.IsNullOrWhiteSpace(route.FallbackTemplateName))
                 {
                     results.Add(ZabbixConversionResult.Skipped(
                         profiledSource,
@@ -82,6 +84,13 @@ public sealed class CmdbToZabbixConverter(
             }
 
             var model = BuildModel(profiledSource, rules, methodName, fallbackForMethod, profile, zabbixHostId);
+            var validNames = profile.HostNaming is null ||
+                (HostNamePattern.IsValidTechnicalName(model.Host) && HostNamePattern.IsValidVisibleName(model.VisibleName));
+            if (!validNames && string.Equals(methodName, "host.create", StringComparison.OrdinalIgnoreCase))
+            {
+                results.Add(ZabbixConversionResult.Skipped(profiledSource, methodName, "invalid_host_name", profileName));
+                continue;
+            }
             if (!string.Equals(profiledSource.EventType, "delete", StringComparison.OrdinalIgnoreCase)
                 && model.Templates.Count == 0)
             {
@@ -103,6 +112,23 @@ public sealed class CmdbToZabbixConverter(
 
             var request = await templateRenderer.RenderAsync(templateLines, model, cancellationToken, templateName);
             request = EnrichCmdb2MonitoringMetadata(request, model, rules, isMainProfile);
+            if (profile.HostNaming is not null || !rules.RenameExistingHosts || !validNames)
+            {
+                var document = JsonNode.Parse(request)!.AsObject();
+                if (profile.HostNaming is not null)
+                    document["cmdb2monitoring"]!["configuredHostNaming"] = true;
+                if ((!rules.RenameExistingHosts || !validNames) && string.Equals(methodName, "host.update", StringComparison.OrdinalIgnoreCase) && document["params"] is JsonObject update)
+                {
+                    update.Remove("host");
+                    update.Remove("name");
+                }
+                if ((!rules.RenameExistingHosts || !validNames) && document["cmdb2monitoring"]?["fallbackUpdateParams"] is JsonObject fallbackUpdate)
+                {
+                    fallbackUpdate.Remove("host");
+                    fallbackUpdate.Remove("name");
+                }
+                request = document.ToJsonString();
+            }
 
             using (JsonDocument.Parse(request))
             {
@@ -126,6 +152,16 @@ public sealed class CmdbToZabbixConverter(
             return [ZabbixConversionResult.Skipped(source, method, "no_host_profile_matched")];
         }
 
+        if (profiles.Any(profile => profile.HostNaming is not null))
+        {
+            var conflicts = results.Where(result => result.ShouldPublish && !string.IsNullOrWhiteSpace(result.Host)
+                    && (result.Method == "host.create" || (result.Method == "host.update" && rules.RenameExistingHosts)))
+                .GroupBy(result => result.Host, StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Count() > 1).SelectMany(group => group).ToHashSet();
+            return results.Select(result => conflicts.Contains(result)
+                ? ZabbixConversionResult.Skipped(source, result.Method, "host_name_profile_conflict", result.ProfileName)
+                : result).ToArray();
+        }
         return results;
     }
 
@@ -178,8 +214,11 @@ public sealed class CmdbToZabbixConverter(
             InventoryMode = rules.Defaults.Host.InventoryMode
         };
 
-        var host = BuildHostName(source, rules, initialModel, profile);
-        var visibleName = BuildVisibleName(source, rules, initialModel, profile);
+        string? NamingField(string field) => field.Equals("Code", StringComparison.OrdinalIgnoreCase) ? source.Code : ReadField(source, field);
+        var naming = profile.HostNaming;
+        var host = naming is null ? BuildHostName(source, rules, initialModel, profile) : HostNamePattern.Render(naming.Host, NamingField);
+        var visibleName = naming is null ? BuildVisibleName(source, rules, initialModel, profile)
+            : naming.Name is null ? host : HostNamePattern.Render(naming.Name, NamingField);
         var status = SelectHostStatus(source, rules) ?? rules.Defaults.Host.Status;
         var proxy = SelectProxy(source, rules);
         var proxyGroup = SelectProxyGroup(source, rules);

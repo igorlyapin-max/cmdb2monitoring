@@ -43,6 +43,7 @@ import {
   ruleMayApplyToClass,
   validateCondition
 } from './lib/condition-expression.js';
+import { defaultHostNamePattern, hostNameFields } from './lib/host-naming.js';
 
 const state = {
   currentRules: null,
@@ -700,6 +701,16 @@ const translations = {
     'mapping.actionDelete': 'Удаление правил',
     'mapping.modifyRule': 'Правило для изменения',
     'mapping.ruleProfile': 'Профиль мониторинга',
+    'mapping.hostNaming': 'Имя узла Zabbix',
+    'mapping.hostNamingEnabled': 'Использовать конструктор имени',
+    'mapping.hostNamingHost': 'Техническое имя',
+    'mapping.hostNamingSame': 'Одинаковые имена',
+    'mapping.hostNamingVisible': 'Видимое имя',
+    'mapping.hostNamingAttribute': 'Атрибут класса',
+    'mapping.hostNamingFallback': 'Резервный атрибут',
+    'mapping.hostNamingInsert': 'Вставить атрибут',
+    'mapping.renameHosts': 'Переименовывать существующие узлы',
+    'mapping.hostNamingInvalid': 'Проверьте выражение имени и доступность его атрибутов.',
     'mapping.cmdbClass': 'Класс CMDBuild',
     'mapping.classField': 'Атрибут класса',
     'mapping.dynamicValueField': 'Поле для динамического значения',
@@ -1541,6 +1552,16 @@ const translations = {
     'mapping.actionDelete': 'Delete rules',
     'mapping.modifyRule': 'Rule to modify',
     'mapping.ruleProfile': 'Monitoring profile',
+    'mapping.hostNaming': 'Zabbix host naming',
+    'mapping.hostNamingEnabled': 'Use the name builder',
+    'mapping.hostNamingHost': 'Technical name',
+    'mapping.hostNamingSame': 'Use the same names',
+    'mapping.hostNamingVisible': 'Visible name',
+    'mapping.hostNamingAttribute': 'Class attribute',
+    'mapping.hostNamingFallback': 'Fallback attribute',
+    'mapping.hostNamingInsert': 'Insert attribute',
+    'mapping.renameHosts': 'Rename existing hosts',
+    'mapping.hostNamingInvalid': 'Check the name expression and whether its attributes are available.',
     'mapping.cmdbClass': 'CMDBuild class',
     'mapping.classField': 'Class attribute field',
     'mapping.dynamicValueField': 'Field for dynamic value',
@@ -2658,6 +2679,29 @@ function bindForms() {
   });
   $('#mappingProfileInterfaceProfile')?.addEventListener('change', updateMappingProfilesPanel);
   $('#mappingProfileCreateOnUpdate')?.addEventListener('change', updateMappingProfilesPanel);
+  for (const id of ['mappingHostNamingEnabled', 'mappingHostNamingSame', 'mappingHostNamingHost', 'mappingHostNamingVisible']) {
+    $(`#${id}`).addEventListener('input', updateMappingProfilesPanel);
+  }
+  $('#mappingHostNamingInsert').addEventListener('click', () => {
+    const field = $('#mappingHostNamingAttribute').value;
+    if (!field) return;
+    const fallback = $('#mappingHostNamingFallback').value;
+    const input = !$('#mappingHostNamingSame').checked && state.hostNamingTarget === 'mappingHostNamingVisible'
+      ? $('#mappingHostNamingVisible') : $('#mappingHostNamingHost');
+    input.setRangeText('${' + field + (fallback && fallback !== field ? '|' + fallback : '') + '}', input.selectionStart, input.selectionEnd, 'end');
+    input.focus();
+    updateMappingProfilesPanel();
+  });
+  for (const id of ['mappingHostNamingHost', 'mappingHostNamingVisible']) {
+    $(`#${id}`).addEventListener('focus', () => { state.hostNamingTarget = id; });
+  }
+  $('#mappingRenameHosts').addEventListener('change', event => {
+    if (!state.mappingDraftRules) return;
+    const rules = cloneJson(state.mappingDraftRules);
+    rules.renameExistingHosts = event.target.checked;
+    pushMappingHistory(rules);
+    rerenderMappingDraft();
+  });
   $('#mappingProfileCreate')?.addEventListener('click', createMappingHostProfile);
   $('#mappingProfileSave')?.addEventListener('click', saveMappingHostProfile);
   $('#mappingProfileDelete')?.addEventListener('click', deleteMappingHostProfile);
@@ -5830,6 +5874,8 @@ function zabbixEventTypeFromCmdbEvent(eventName) {
 
 function updateMappingEditorControls() {
   const hasDraft = Boolean(state.mappingDraftRules);
+  $('#mappingRenameHosts').checked = state.mappingDraftRules?.renameExistingHosts !== false;
+  $('#mappingRenameHosts').disabled = !hasDraft;
   const editMode = state.mappingMode === 'edit';
   const action = $('#mappingEditAction')?.value ?? state.mappingEditAction ?? 'add';
   state.mappingEditAction = action;
@@ -8180,6 +8226,10 @@ function mappingProfileFormValues() {
   const mode = $('#mappingProfileMode')?.value === 'dns' ? 'dns' : 'ip';
   const interfaceProfileRef = $('#mappingProfileInterfaceProfile')?.value || 'agent';
   return {
+    hostNaming: $('#mappingHostNamingEnabled').checked ? {
+      host: $('#mappingHostNamingHost').value,
+      ...($('#mappingHostNamingSame').checked ? {} : { name: $('#mappingHostNamingVisible').value })
+    } : null,
     className,
     field,
     fieldRule,
@@ -8189,8 +8239,48 @@ function mappingProfileFormValues() {
     profileName,
     mode,
     interfaceProfileRef,
-    createOnUpdateWhenMissing: $('#mappingProfileCreateOnUpdate')?.checked !== false
+    createOnUpdateWhenMissing: !$('#mappingHostNamingEnabled').checked && $('#mappingProfileCreateOnUpdate')?.checked !== false
   };
+}
+
+function mappingHostNamingAttributes(className) {
+  const fields = currentMappingRules().source?.fields ?? {};
+  return ['Code', ...mappingEditorClassAttributes(className).map(item => item.name).filter(name =>
+    /^[a-z0-9_]+$/i.test(name) && !sameNormalized(name, 'Code')
+    && (!fields[name] || isMappingSourceFieldCompatibleWithClass(className, name, fields[name])))];
+}
+
+function renderMappingHostNaming() {
+  const enabled = $('#mappingHostNamingEnabled');
+  enabled.disabled = !selectedMappingHostProfile() || Boolean(selectedMappingHostProfile()?.hostNaming);
+  $('#mappingProfileCreateOnUpdate').disabled = enabled.checked;
+  if (enabled.checked) $('#mappingProfileCreateOnUpdate').checked = false;
+  $('#mappingHostNamingFields').classList.toggle('hidden', !enabled.checked);
+  $('#mappingHostNamingVisibleField').classList.toggle('hidden', $('#mappingHostNamingSame').checked);
+  const fields = mappingHostNamingAttributes(selectedMappingProfileClassName());
+  for (const id of ['mappingHostNamingAttribute', 'mappingHostNamingFallback']) {
+    const select = $(`#${id}`);
+    setSelectOptions(select, [{ value: '', label: '-' }, ...fields.map(value => ({ value, label: value }))], select.value);
+  }
+  $('#mappingHostNamingAttributes').replaceChildren(...fields.map(field => {
+    const option = document.createElement('option');
+    option.value = '${' + field + '}';
+    return option;
+  }));
+}
+
+function loadMappingHostNaming(profile) {
+  $('#mappingHostNamingEnabled').checked = !profile || Boolean(profile.hostNaming);
+  $('#mappingHostNamingHost').value = profile?.hostNaming?.host ?? defaultHostNamePattern;
+  $('#mappingHostNamingSame').checked = profile?.hostNaming?.name == null;
+  $('#mappingHostNamingVisible').value = profile?.hostNaming?.name ?? defaultHostNamePattern;
+}
+
+function ensureMappingHostNamingFields(rules, className, naming) {
+  if (!naming) return;
+  for (const field of [...hostNameFields(naming.host), ...(naming.name == null ? [] : hostNameFields(naming.name))]) {
+    if (!sameNormalized(field, 'Code')) ensureMappingProfileSourceField(rules, className, field);
+  }
 }
 
 function validateMappingProfileForm(options = {}) {
@@ -8199,6 +8289,15 @@ function validateMappingProfileForm(options = {}) {
   }
 
   const values = mappingProfileFormValues();
+  if (values.hostNaming) {
+    const attributes = mappingHostNamingAttributes(values.className);
+    for (const pattern of [values.hostNaming.host, ...(values.hostNaming.name == null ? [] : [values.hostNaming.name])]) {
+      const fields = hostNameFields(pattern);
+      if (!fields || fields.some(field => !attributes.includes(field) && !sameNormalized(field, 'Code'))) {
+        return { valid: false, message: t('mapping.hostNamingInvalid') };
+      }
+    }
+  }
   if (!values.className) {
     return { valid: false, message: t('mapping.status.profileClassRequired') };
   }
@@ -8404,6 +8503,7 @@ function handleMappingRuleProfileChange() {
 }
 
 function updateMappingProfileControls() {
+  renderMappingHostNaming();
   const hasDraft = Boolean(state.mappingDraftRules);
   const selected = Boolean(selectedMappingHostProfile());
   const validation = validateMappingProfileForm({ action: selected ? 'save' : 'create' });
@@ -8427,6 +8527,7 @@ function updateMappingProfileControls() {
 }
 
 function handleMappingProfileClassChange() {
+  loadMappingHostNaming(null);
   setMappingProfileClassName($('#mappingProfileClass')?.value ?? '');
   state.mappingProfileSelectedName = '';
   $('#mappingProfileName').value = '';
@@ -8487,6 +8588,7 @@ function loadMappingHostProfileIntoForm(profileName) {
   }
 
   const className = ruleClassConditions(profile)[0] ?? selectedMappingProfileClassName();
+  loadMappingHostNaming(profile);
   const item = mappingProfilePrimaryInterface(profile);
   const field = item.valueField || profile.valueField || '';
   setMappingProfileClassName(className);
@@ -8541,6 +8643,8 @@ function createMappingHostProfile() {
   }
   ensureMappingEditorClass(rules, values.className);
   ensureMappingProfileSourceField(rules, values.className, values.field);
+  const hostNaming = values.hostNaming ?? { host: defaultHostNamePattern };
+  ensureMappingHostNamingFields(rules, values.className, hostNaming);
   const fieldRule = rules.source?.fields?.[values.field] ?? values.fieldRule;
   const result = ensureMinimalHostProfileForClass(
     rules,
@@ -8551,6 +8655,7 @@ function createMappingHostProfile() {
     {
       forceAdditional: values.kind === 'additional',
       profileName: values.profileName,
+      hostNaming,
       interfaceProfileRef: values.interfaceProfileRef,
       createOnUpdateWhenMissing: values.createOnUpdateWhenMissing
     });
@@ -8587,6 +8692,7 @@ function saveMappingHostProfile() {
   }
   ensureMappingEditorClass(rules, values.className);
   ensureMappingProfileSourceField(rules, values.className, values.field);
+  ensureMappingHostNamingFields(rules, values.className, values.hostNaming);
   rules.hostProfiles[index] = buildUpdatedHostProfile(rules.hostProfiles[index], values);
   const renamedRefs = oldName && oldName !== values.profileName
     ? renameHostProfileReferences(rules, oldName, values.profileName)
@@ -8653,6 +8759,7 @@ function deleteMappingHostProfile() {
 }
 
 function resetMappingProfileForm(options = {}) {
+  loadMappingHostNaming(null);
   state.mappingProfileSelectedName = '';
   if (options.clearClass) {
     state.mappingProfileClassName = '';
@@ -8707,6 +8814,7 @@ function ensureMappingProfileSourceField(rules, className, field) {
 
 function buildUpdatedHostProfile(existing, values) {
   const profile = cloneJson(existing);
+  if (values.hostNaming) profile.hostNaming = values.hostNaming;
   profile.name = values.profileName;
   profile.isMainProfile = values.kind !== 'additional';
   profile.createOnUpdateWhenMissing = values.createOnUpdateWhenMissing;
