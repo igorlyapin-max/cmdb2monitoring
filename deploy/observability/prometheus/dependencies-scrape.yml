@@ -1,0 +1,6 @@
+# Merge this scrape job into Prometheus only when deploying the dependencies profile.
+scrape_configs:
+  - job_name: cmdbdependencies2kafka
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["cmdbdependencies2kafka:8080"]

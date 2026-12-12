@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 00.00.00.20 - 2026-12-12
+
+### Fixed
+
+- Require exact dependency request receipts, durable approval across reconciliation, group-based readiness and independent DLQ retries. Review related webhook changes against the current CMDBuild record and a trusted index.
+- Validate profile fields and lookup responses before changes, redact Zabbix diagnostics and check the configured external logging route. Drain in-flight requests and back up worker state before upgrading all components together.
+
+### Added
+
+- Optional related-card monitoring with explicit per-class decisions, separate CMDBuild webhooks, a persistent reverse index, throttled recalculation and end-to-end operation status. Disabled by default. See PROJECT_DOCUMENTATION.md and deploy/dependencies.env.example.
+
 ## 00.00.00.19 - 2026-12-12
 
 ### Fixed

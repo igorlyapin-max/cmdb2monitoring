@@ -49,6 +49,7 @@ public sealed class ZabbixRequestReader
             Method = method,
             RequestId = ReadScalar(id),
             CorrelationId = ReadString(metadata, "correlationId"),
+            RecalculationId = ReadString(metadata, "recalculationId"),
             EntityId = key,
             Host = hostOverride ?? ReadHost(method, parameters) ?? ReadString(metadata, "host"),
             HostProfileName = hostProfileName,

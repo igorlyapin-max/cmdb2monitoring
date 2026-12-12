@@ -24,6 +24,7 @@ public class KafkaOutputOptions : KafkaClientOptions
     {
         var config = new ProducerConfig
         {
+            AllowAutoCreateTopics = false,
             BootstrapServers = BootstrapServers,
             ClientId = ClientId,
             SecurityProtocol = GetSecurityProtocol(),

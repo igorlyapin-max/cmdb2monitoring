@@ -16,6 +16,14 @@ flowchart TD
     ui -->|HTTP :8090| cmdb[CMDBuild :8090]
     cmdb -->|POST :5080 /webhooks/cmdbuild| wh[cmdbwebhooks2kafka :5080]
     wh -->|cmdbuild.webhooks.* :9092| kafka[(Kafka :9092)]
+    wh -->|related :9092| kafka
+    monui -->|решения и подтверждение :5084| dep[cmdbdependencies2kafka :5084]
+    kafka -->|изменения и результаты :9092| dep
+    dep -->|чтение проекции :8090| cmdb
+    rules --> dep
+    dep -->|update корня или DLQ :9092| kafka
+    conv -->|сводка пересчёта :9092| kafka
+    dep -->|логи :9092| logs
     kafka -->|consume cmdbuild.webhooks.* :9092| conv[cmdbkafka2zabbix :5081]
     conv -->|resolve cmdbPath reference/domain leaf :8090| cmdb
     rules --> conv
@@ -43,6 +51,7 @@ flowchart TD
         sp8[SP-008 conversion rules add/delete + reference/domain drill-down + save-as]
         sp9[SP-009 UI language ru/en + Help/tooltips]
         sp11[SP-011 binding event + CMDBuild reverse write]
+        sp12[SP-012 индекс связей и пересчёт корневых КЕ]
     end
 
     subgraph fallback[Fallback для update/delete без zabbix_hostid]

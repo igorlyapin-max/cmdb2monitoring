@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>cmdb2monitoring</title>
     <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/dependencies.css">
   </head>
   <body>
     <header class="topbar">
@@ -130,6 +131,7 @@
             <div class="nav-section-items">
               <button class="nav-item active" data-view="dashboard" data-i18n="nav.dashboard">Dashboard</button>
               <button class="nav-item" data-view="events" data-i18n="nav.events">Events</button>
+              <button class="nav-item" data-view="dependencies" data-i18n="dep.journal"></button>
               <button class="nav-item" data-view="systemAudit" data-i18n="nav.systemAudit">Аудит</button>
             </div>
           </details>
@@ -172,7 +174,42 @@
             </div>
             <p id="dashboardActionStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
             <div id="queueMonitor" class="queue-monitor" aria-live="polite"></div>
+            <section id="dependencyDashboard" class="dep-block" aria-labelledby="dependencyHeading">
+              <div class="dep-heading">
+                <h2 id="dependencyHeading" data-i18n="dep.index"></h2>
+                <span id="dependencyState" class="dep-badge" role="status"></span>
+                <div class="actions">
+                  <button type="button" class="secondary" id="dependencyJournalLink" data-i18n="dep.journal" hidden></button>
+                  <button type="button" class="secondary" data-dep-command="sync" data-i18n="dep.sync" hidden></button>
+                  <button type="button" class="secondary" data-dep-command="rebuild" data-i18n="dep.rebuild" hidden></button>
+                </div>
+              </div>
+              <dl id="dependencyCounts" class="dep-counts"></dl>
+              <div class="dep-heading">
+                <span id="dependencyLastSync" class="dep-muted"></span>
+                <button type="button" class="link-button" id="dependencyDecisionsLink" hidden></button>
+              </div>
+              <div id="dependencyWarnings"></div>
+              <p class="mapping-editor-status" data-dep-feedback role="status"></p>
+            </section>
             <div class="metrics-grid" id="healthGrid"></div>
+          </section>
+
+          <section class="view" id="dependencies">
+            <div class="view-header">
+              <h1 data-i18n="dep.journal"></h1>
+              <button type="button" id="dependencyRefreshJournal" data-i18n="common.refresh"></button>
+            </div>
+            <p class="mapping-editor-status" data-dep-feedback role="status"></p>
+            <div id="dependencyOperations"></div>
+            <section id="dependencyDetails" class="dep-block" hidden aria-labelledby="dependencyDetailsTitle">
+              <div class="dep-heading">
+                <h2 id="dependencyDetailsTitle" tabindex="-1"></h2>
+                <button type="button" class="secondary" id="dependencyCloseDetails" data-i18n="dep.close"></button>
+              </div>
+              <div id="dependencyOperationSummary"></div>
+              <div id="dependencyCards"></div>
+            </section>
           </section>
 
           <section class="view" id="events">
@@ -324,6 +361,7 @@
             <p id="controlVersion" class="mapping-editor-status"></p>
             <p id="mappingValidationStatus" class="mapping-editor-status" aria-live="polite" data-i18n="mapping.validationNotRun">Проверка еще не запускалась.</p>
             <div id="mappingValidationSummary" class="mapping-validation-summary"></div>
+            <div id="dependencyRuleWarnings"></div>
           </section>
 
           <section class="view" id="general">
@@ -344,6 +382,14 @@
             </div>
             <p id="generalWriteNotice" class="mapping-editor-status is-warning" hidden data-i18n="eventRoutes.readOnly"></p>
             <p id="generalStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
+            <section id="dependencyGeneral" class="dep-block" hidden>
+              <div class="dep-heading">
+                <h2 data-i18n="dep.recalculation"></h2>
+                <button type="button" class="secondary" data-dep-refresh data-i18n="common.refresh"></button>
+              </div>
+              <label class="dep-check"><input type="checkbox" id="dependencyEnabled" disabled><span data-i18n="dep.enable"></span></label>
+              <p class="mapping-editor-status" data-dep-feedback role="status"></p>
+            </section>
           </section>
 
           <section class="view" id="eventRoutes">
@@ -519,7 +565,7 @@
                     <button id="mappingAddRule" type="button" data-i18n="mapping.addRule">Добавить правило конвертации</button>
                   </div>
                   <p id="mappingEditorFormState" class="mapping-editor-form-state wide-field"></p>
-                  <p class="mapping-reference-warning wide-field" data-i18n="mapping.referenceWarning">Изменения связанной карточки не запускают мониторинг автоматически. Для повторного чтения атрибутов reference/domain измените исходную карточку КЕ.</p>
+                  <p class="mapping-reference-warning wide-field" data-i18n="mapping.referenceWarning">По умолчанию атрибуты reference/domain перечитываются при изменении исходной карточки. Для автоматического пересчёта по связанной карточке нужны включённый пересчёт, индекс зависимостей и webhook одобренного класса.</p>
                 </div>
               </div>
               <p id="mappingEditorStatus" class="mapping-editor-status" aria-live="polite"></p>
@@ -552,7 +598,14 @@
           <section class="view" id="webhooks">
             <div class="view-header">
               <h1 data-i18n="nav.webhooks">Настройка webhooks</h1>
-              <div class="actions">
+            </div>
+            <div id="webhookTabs" class="dep-tabs" role="tablist" data-i18n-aria="nav.webhooks">
+              <button type="button" role="tab" id="webhookLifecycleTab" aria-controls="webhookLifecycle" aria-selected="true" data-i18n="dep.lifecycle"></button>
+              <button type="button" role="tab" id="dependencyCandidatesTab" aria-controls="dependencyCandidates" aria-selected="false" tabindex="-1" data-i18n="dep.candidates"></button>
+              <button type="button" role="tab" id="dependencyPlanTab" aria-controls="dependencyPlan" aria-selected="false" tabindex="-1" data-i18n="dep.provision"></button>
+            </div>
+            <div id="webhookLifecycle" role="tabpanel" aria-labelledby="webhookLifecycleTab">
+              <div class="actions dep-toolbar">
                 <button id="webhooksUndo" class="secondary" type="button" disabled data-i18n="common.undo">Отменить</button>
                 <button id="webhooksRedo" class="secondary" type="button" disabled data-i18n="common.redo">Вернуть</button>
                 <button id="webhooksAnalyze" class="secondary" type="button" data-i18n="webhooks.analyze">Проанализировать rules</button>
@@ -562,7 +615,6 @@
                 <button id="webhooksDeleteSelected" class="danger" type="button" disabled data-i18n="webhooks.deleteSelected">Удалить выбранные</button>
                 <button id="webhooksApplyCmdb" class="danger" type="button" disabled data-i18n="webhooks.applyToCmdb">Загрузить в CMDB</button>
               </div>
-            </div>
             <div id="webhooksSummary" class="surface validation-summary"></div>
             <p class="settings-note webhooks-ownership-note" data-i18n="webhooks.ownershipNote">Операции create/update/delete применяются только к owned managed webhooks cmdb2monitoring; чужие webhooks остаются вне плана.</p>
             <div class="webhooks-layout">
@@ -596,6 +648,41 @@
               </div>
             </div>
             <p id="webhooksStatus" class="mapping-editor-status" aria-live="polite"></p>
+            </div>
+            <div id="dependencyCandidates" role="tabpanel" aria-labelledby="dependencyCandidatesTab" hidden>
+              <div class="dep-heading">
+                <h2 data-i18n="dep.candidates"></h2>
+                <div class="actions">
+                  <button type="button" class="secondary" data-dep-refresh data-i18n="common.refresh"></button>
+                  <button type="button" data-dep-command="sync" data-i18n="dep.sync" hidden></button>
+                </div>
+              </div>
+              <p class="mapping-editor-status" data-dep-feedback role="status"></p>
+              <div id="dependencyFilters" class="dep-filters" role="group" data-i18n-aria="dep.status"></div>
+              <div class="dep-toolbar">
+                <input type="search" id="dependencySearch" data-i18n-placeholder="dep.search" data-i18n-aria="dep.search">
+                <select id="dependencyRoot" data-i18n-aria="dep.roots"></select>
+                <div class="actions" id="dependencyBulk" hidden>
+                  <span class="dep-muted" id="dependencySelected" role="status"></span>
+                  <button type="button" id="dependencyAccept" data-i18n="dep.accept"></button>
+                  <button type="button" class="secondary" id="dependencyReject" data-i18n="dep.reject"></button>
+                </div>
+              </div>
+              <div id="dependencyClasses"></div>
+            </div>
+            <div id="dependencyPlan" role="tabpanel" aria-labelledby="dependencyPlanTab" hidden>
+              <div class="dep-heading">
+                <h2 data-i18n="dep.provision"></h2>
+                <button type="button" class="secondary" id="dependencyAnalyze" data-i18n="dep.analyze"></button>
+              </div>
+              <p class="mapping-editor-status" data-dep-feedback role="status"></p>
+              <div class="dep-toolbar" id="dependencyPlanActions" hidden>
+                <span id="dependencyPlanCount" class="dep-muted" role="status"></span>
+                <button type="button" id="dependencyApply" data-i18n="dep.apply"></button>
+                <button type="button" class="danger" id="dependencyDelete" data-i18n="webhooks.deleteSelected"></button>
+              </div>
+              <div id="dependencyWebhookOperations"></div>
+            </div>
           </section>
 
           <section class="view" id="cmdbuild">
@@ -666,6 +753,18 @@
               </div>
             </div>
             <p id="runtimeSettingsStatus" class="mapping-editor-status" aria-live="polite"></p>
+            <details id="dependencyTuning" class="dep-block" hidden>
+              <summary data-i18n="dep.tuning"></summary>
+              <p class="mapping-editor-status" data-dep-feedback role="status"></p>
+              <form id="dependencySettings">
+                <fieldset id="dependencyFields" disabled></fieldset>
+                <div class="actions">
+                  <button type="submit" id="dependencySave" data-i18n="dep.save" disabled></button>
+                  <button type="button" class="secondary" id="dependencyReset" data-i18n="dep.reset" disabled></button>
+                  <button type="button" class="secondary" data-dep-refresh data-i18n="common.refresh"></button>
+                </div>
+              </form>
+            </details>
             <form id="runtimeSettingsForm" class="surface settings-stack">
               <h2 data-i18n="settings.runtimeConnections">Runtime-настройки подключений</h2>
               <div class="settings-grid">
@@ -989,6 +1088,15 @@
                   <li data-i18n="help.mapping.18">Правило template проверяется по Метаданные Zabbix: конфликт item key, LLD rule key или inventory link подсвечивается красным и блокирует сохранение до исправления templateConflictRules или выбора совместимого template set.</li>
                   <li data-i18n="help.mapping.19">При сохранении правило автоматически получает условие hostProfile. Вручную редактируются только условия объекта.</li>
                   <li data-i18n="help.mapping.20">Профили мониторинга создаются, изменяются и удаляются в Правила мониторинга -> Профили. После создания выберите профиль в форме правила и назначайте templates/groups/tags отдельными правилами с условиями объекта по полям класса профиля.</li>
+                </ul>
+              </div>
+              <div class="surface">
+                <h2 data-i18n="dep.recalculation">Пересчёт зависимостей</h2>
+                <ul>
+                  <li data-i18n="help.dependencies.1">Пересчёт зависимостей выключен по умолчанию. Администратор может синхронизировать список связанных классов на панели без построения индекса.</li>
+                  <li data-i18n="help.dependencies.2">В разделе «Настройка webhooks» проверьте пути и корневые классы. Новый или изменённый класс требует решения администратора.</li>
+                  <li data-i18n="help.dependencies.3">Включите пересчёт в разделе «Общее». На вкладке «Webhook зависимостей» сравните план с CMDBuild и подтвердите применение. Удаление подтверждается отдельно.</li>
+                  <li data-i18n="help.dependencies.4">Состояние индекса, циклы и предупреждения об исключениях видны на панели. Журнал пересчётов доступен редактору и администратору. Только администратор управляет операциями и сохраняет параметры пересчёта в Runtime-настройках.</li>
                 </ul>
               </div>
               <div class="surface">

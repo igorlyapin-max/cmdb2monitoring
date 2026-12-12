@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, open, readFile, writeFile, stat, unlink, rename } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { Kafka, logLevel } from 'kafkajs';
 import { Client as LdapClient } from 'ldapts';
 import { SAML, ValidateInResponseTo, generateServiceProviderMetadata } from '@node-saml/node-saml';
@@ -33,7 +34,9 @@ import {
 } from './lib/outbound-endpoints.mjs';
 import {
   ignoredProfileScopedRules,
+  isWebhookTriggerKey,
   matchesConditionExpression,
+  payloadAliases,
   validateRulesConditions
 } from './public/lib/condition-expression.js';
 import { ruleClassConditions } from './public/lib/mapping-logic.js';
@@ -69,6 +72,7 @@ const serviceCounters = new Map();
 const sessionStore = await createSessionStore('session');
 const oauthStateStore = await createSessionStore('oauth');
 const runActiveRulesOperation = createSerialExecutor();
+const runWebhookMutation = createSerialExecutor();
 let cmdbuildCatalogSyncJob = createCmdbuildCatalogSyncJob();
 let samlMetadataCache = null;
 
@@ -83,13 +87,13 @@ const roles = {
     key: 'editor',
     label: 'Редактирование правил',
     legacy: ['operator'],
-    views: ['dashboard', 'events', 'systemAudit', 'mapping', 'webhooks', 'cmdbuild', 'about', 'help']
+    views: ['dashboard', 'events', 'systemAudit', 'dependencies', 'mapping', 'webhooks', 'cmdbuild', 'about', 'help']
   },
   admin: {
     key: 'admin',
     label: 'Администрирование',
     legacy: ['administrator'],
-    views: ['dashboard', 'events', 'systemAudit', 'mapping', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help']
+    views: ['dashboard', 'events', 'systemAudit', 'dependencies', 'mapping', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help']
   }
 };
 
@@ -750,6 +754,28 @@ async function routeApi(request, response, url, path) {
     return;
   }
 
+  if (path.startsWith('/api/dependencies/')) {
+    const route = path.slice('/api/dependencies/'.length);
+    const read = request.method === 'GET';
+    if (!(read && /^(status|operations(?:\/[a-f0-9-]+)?)$/.test(route)
+        || request.method === 'PUT' && /^(settings|decisions)$/.test(route)
+        || request.method === 'POST' && /^(sync|rebuild|operations\/[a-f0-9-]+\/(start|pause|resume|cancel|retry))$/.test(route))) {
+      throw httpError(404, 'unknown_dependency_operation', 'Unknown dependency operation.');
+    }
+    requireRole(session, response, !read ? ['admin'] : route === 'status' ? ['viewer', 'editor', 'admin'] : ['editor', 'admin']);
+    if (response.writableEnded) return;
+    if (route === 'status' && (!process.env.DEPENDENCIES_URL || !process.env.DEPENDENCIES_ADMIN_TOKEN)) {
+      sendJson(response, 200, { available: false, index: { state: 'disabled' } });
+      return;
+    }
+    const body = read ? undefined : JSON.stringify(await readJsonBody(request, config.Rules.MaxUploadBytes));
+    const { status, data } = await requestDependencyAdmin(route, request.method, body, url.searchParams);
+    if (route === 'status' && !session.roles.some(role => ['admin', 'editor'].includes(normalizeRoleKey(role)))) {
+      sendJson(response, status, viewerDependencyStatus(data));
+    } else sendJson(response, status, data);
+    return;
+  }
+
   if (request.method === 'GET' && path === '/api/services/health') {
     requireRole(session, response, ['viewer', 'editor', 'admin']);
     if (response.writableEnded) {
@@ -1056,7 +1082,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await applyCmdbuildWebhookOperations(session, payload));
+    sendJson(response, 200, await runWebhookMutation(() => applyCmdbuildWebhookOperations(session, payload)));
     return;
   }
 
@@ -1067,7 +1093,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await syncCmdbuildWebhookAuthorization(session, payload));
+    sendJson(response, 200, await runWebhookMutation(() => syncCmdbuildWebhookAuthorization(session, payload)));
     return;
   }
 
@@ -3910,13 +3936,24 @@ async function dryRunRules(payload) {
   const cmdbuildCatalog = await tryReadCatalogCache(config.Cmdbuild.Catalog.CacheFilePath);
   const normalized = resolveLookupFieldsFromCatalog(normalizeSourcePayload(source, rules), rules, cmdbuildCatalog);
   const route = (rules.eventRoutingRules ?? []).find(item => equalsIgnoreCase(item.eventType, normalized.eventType));
-  const model = buildDryRunModel(rules, normalized, route);
-  const skipReason = !route
-    ? `event type '${normalized.eventType || ''}' is not routed`
-    : route.publish === false
-      ? `event type '${route.eventType}' is disabled for publishing`
-      : null;
-  const results = skipReason ? [] : [model];
+  const profiles = auditHostProfilesForSource(rules, normalized)
+    .filter(profile => isBlank(normalized.hostProfile) || equalsIgnoreCase(profile.name, normalized.hostProfile));
+  const models = profiles.map(profile => {
+    const name = isBlank(profile.name) ? 'default' : profile.name;
+    return buildDryRunModel(rules, { ...normalized, hostProfile: name, outputProfile: name }, route, profile);
+  });
+  const create = equalsIgnoreCase(normalized.eventType, 'create');
+  const suppression = create && auditSuppressionForSource(rules, normalized);
+  const publishable = create ? models.filter(model => model.templates.length > 0) : models;
+  const preview = publishable[0] ?? models[0] ?? buildDryRunModel(rules, normalized, route);
+  let skipReason = null;
+  if (!route) skipReason = `event type '${normalized.eventType || ''}' is not routed`;
+  else if (route.publish === false) skipReason = `event type '${route.eventType}' is disabled for publishing`;
+  else if (suppression) {
+    skipReason = `monitoring_suppressed:${firstNonBlank(suppression.name, 'unnamed')}:${firstNonBlank(suppression.reason, 'matched')}`;
+  } else if (!models.length && (create || rules.hostProfiles?.length)) skipReason = 'no_host_profile_matched';
+  else if (create && !publishable.length) skipReason = 'no_template_rule_matched';
+  const results = skipReason ? [] : publishable.length ? publishable : [preview];
 
   return {
     validation,
@@ -3934,7 +3971,7 @@ async function dryRunRules(payload) {
     },
     result: results[0] ?? null,
     results,
-    preview: model
+    preview
   };
 }
 
@@ -5061,6 +5098,49 @@ function normalizeCmdbuildDomain(item = {}) {
   };
 }
 
+async function requestDependencyAdmin(route, method = 'GET', body, searchParams) {
+  const base = process.env.DEPENDENCIES_URL;
+  const token = process.env.DEPENDENCIES_ADMIN_TOKEN;
+  if (!base || !token) throw httpError(503, 'dependencies_not_configured', 'Сервис зависимостей не настроен.');
+  const path = '/admin/' + route;
+  const endpoint = URL.canParse(path, base) && new URL(path, base);
+  if (!endpoint || endpoint.username || endpoint.password || !['http:', 'https:'].includes(endpoint.protocol)
+      || environment === 'Production' && endpoint.origin !== 'http://cmdbdependencies2kafka:8080') {
+    throw httpError(503, 'dependencies_invalid_origin', 'Некорректный адрес сервиса зависимостей.');
+  }
+  for (const key of ['limit', 'offset']) {
+    if (searchParams?.has(key)) endpoint.searchParams.set(key, searchParams.get(key));
+  }
+  let upstream;
+  try {
+    upstream = await fetch(endpoint, {
+      method, redirect: 'error', signal: AbortSignal.timeout(10000),
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body
+    });
+  } catch {
+    throw httpError(503, 'dependencies_unavailable', 'Сервис зависимостей недоступен.');
+  }
+  const data = await safeJson(upstream);
+  if (!data || upstream.status >= 500 || upstream.status === 401 || (route === 'status' && upstream.status !== 200)) {
+    throw httpError(502, 'dependencies_error', 'Не удалось получить ответ сервиса зависимостей.');
+  }
+  return { status: upstream.status, data };
+}
+
+function viewerDependencyStatus(data) {
+  const states = ['disabled', 'missing', 'building', 'recovering', 'stale', 'ready', 'error'];
+  const index = { state: states.includes(data.index?.state) ? data.index.state : 'error' };
+  for (const key of ['entities', 'cards', 'edges', 'queued', 'pending', 'failed']) {
+    const value = data.index?.[key];
+    if (Number.isSafeInteger(value) && value >= 0) index[key] = value;
+  }
+  const lastSync = data.index?.lastSync;
+  if (typeof lastSync === 'string' && Number.isFinite(Date.parse(lastSync))) {
+    index.lastSync = new Date(lastSync).toISOString();
+  }
+  return { available: data.available === true, settings: { enabled: data.settings?.enabled === true }, index };
+}
+
 async function readCmdbuildWebhooks(session) {
   const credentials = requireCmdbuildSessionCredentials(session);
   const baseUrl = withoutTrailingSlash(credentials.baseUrl || config.Cmdbuild.BaseUrl);
@@ -5070,12 +5150,86 @@ async function readCmdbuildWebhooks(session) {
     loadedAt: new Date().toISOString(),
     cmdbuildEndpoint: baseUrl,
     managedPrefix: managedCmdbuildWebhookPrefix,
-    items: normalizeCmdbuildList(result).map(normalizeCmdbuildWebhook).filter(item => item.code)
-      .map(({ raw, ...webhook }) => ({
-        ...webhook,
-        headers: setCmdbuildWebhookAuthorization(webhook.headers, '')
-      }))
+    items: normalizeCmdbuildList(result).map(webhookSnapshot).filter(item => item.code)
   };
+}
+
+function hasDependencyWebhookCode(hook) {
+  return [hook?.code, hook?._id, hook?.id, hook?.name]
+    .some(code => normalizeCmdbuildWebhookCode(code).startsWith('cmdbwebhooks2kafka-dependency-'));
+}
+
+function webhookTriggerType(hook) {
+  const triggers = Object.entries(parseJsonObject(hook?.body))
+    .filter(([key]) => isWebhookTriggerKey(key));
+  if (!triggers.length) return 'direct';
+  if (triggers.length !== 1 || typeof triggers[0][1] !== 'string') return null;
+  const type = triggers[0][1].trim().toLowerCase();
+  return type === 'direct' || type === 'related' ? type : null;
+}
+
+function isRelatedWebhook(hook) {
+  return hasDependencyWebhookCode(hook) || webhookTriggerType(hook) !== 'direct';
+}
+
+function assertWebhookRouting(desired, existing) {
+  const type = webhookTriggerType(desired);
+  const { body, target, event } = desired;
+  if (!type || (hasDependencyWebhookCode(desired) && type !== 'related')
+      || (!existing && type === 'related' && !hasDependencyWebhookCode(desired))) {
+    throw httpError(400, 'invalid_webhook_trigger', 'Invalid webhook trigger for the managed code.');
+  }
+  if (existing && webhookTriggerType(existing) !== type) {
+    throw httpError(409, 'dependency_webhook_conflict', 'Cannot change the webhook trigger type.');
+  }
+  if (type === 'related') {
+    if (typeof target !== 'string' || !target.trim() || target !== target.trim() || target.length > 128
+        || /[\x00-\x1f\x7f]/.test(target) || body.className !== target
+        || !['create', 'update', 'delete'].includes(body.eventType) || event !== `card_${body.eventType}_after`) {
+      throw httpError(400, 'invalid_dependency_webhook', 'Related webhook class and event must match its target and event.');
+    }
+    if (existing && (existing.target !== target || existing.body.className !== body.className
+        || existing.event !== event || existing.body.eventType !== body.eventType)) {
+      throw httpError(409, 'dependency_webhook_conflict', 'Cannot change the class or event of a related webhook.');
+    }
+  }
+}
+
+function requireWebhookAdmin(session) {
+  if (!session.roles.some(role => normalizeRoleKey(role) === 'admin')) {
+    throw httpError(403, 'admin_required', 'Настройка связанных объектов доступна администратору.');
+  }
+}
+
+function webhookSnapshot(hook) {
+  const { raw, ...snapshot } = normalizeCmdbuildWebhook(hook);
+  snapshot.headers = setCmdbuildWebhookAuthorization(snapshot.headers, '');
+  return snapshot;
+}
+
+function assertCurrentWebhook(current, existing) {
+  if (typeof current?.active !== 'boolean' || !isDeepStrictEqual(webhookSnapshot(current), webhookSnapshot(existing))) {
+    throw httpError(409, 'webhook_plan_stale', 'Reload the webhook list and confirm the new plan.');
+  }
+}
+
+async function assertRelatedDeletionsAllowed(webhooks) {
+  // Read a fresh decision from the worker, never from the submitted plan.
+  const { data } = await requestDependencyAdmin('status');
+  if (data.available !== true || data.settings?.enabled !== true || data.index?.state !== 'ready'
+      || data.index.error || !Array.isArray(data.candidates)) {
+    throw httpError(409, 'dependency_index_not_ready', 'A ready dependency index is required.');
+  }
+  for (const hook of webhooks) {
+    const classNames = Object.entries(hook.body).filter(([key]) => key.toLowerCase() === 'classname');
+    const matches = data.candidates.filter(item => typeof item?.className === 'string'
+      && equalsIgnoreCase(item.className, hook.target));
+    if (typeof hook.target !== 'string' || isBlank(hook.target)
+        || classNames.some(([, name]) => typeof name !== 'string' || !equalsIgnoreCase(name, hook.target))
+        || matches.length !== 1 || matches[0].enabled !== false || !['rejected', 'unused'].includes(matches[0].status)) {
+      throw httpError(409, 'dependency_deletion_not_confirmed', 'No confirmed rejection or unused class for this webhook.');
+    }
+  }
 }
 
 async function applyCmdbuildWebhookOperations(session, payload) {
@@ -5095,6 +5249,7 @@ async function applyCmdbuildWebhookOperations(session, payload) {
 
   for (const operation of operations) {
     const action = String(operation?.action ?? '').trim().toLowerCase();
+    if ([operation, operation?.current, operation?.desired].some(isRelatedWebhook)) requireWebhookAdmin(session);
     if (action === 'create' || action === 'update') {
       assertDeploymentOwnedCmdbuildWebhookTarget(operation?.desired);
     }
@@ -5103,104 +5258,71 @@ async function applyCmdbuildWebhookOperations(session, payload) {
   const credentials = requireCmdbuildSessionCredentials(session);
   const baseUrl = withoutTrailingSlash(credentials.baseUrl || config.Cmdbuild.BaseUrl);
   const existingByCode = await readCmdbuildWebhooksByCode(baseUrl, credentials);
+  const prepared = [];
+  const seen = new Set();
+  const relatedDeletes = [];
   for (const operation of operations) {
     const action = String(operation?.action ?? '').trim().toLowerCase();
-    const desired = action === 'delete' ? null : normalizeCmdbuildWebhookPayload(isPlainObject(operation?.desired) ? operation.desired : {});
-    const code = firstNonBlank(operation.desired?.code, operation.desired?._id, operation.desired?.id, operation.code, operation.current?.code);
-    if (!String(code).startsWith(managedCmdbuildWebhookPrefix)) throw httpError(400, 'unsafe_webhook_operation', 'Webhook is outside the managed prefix.');
-    if (!['create', 'update', 'delete'].includes(action)) throw httpError(400, 'unsupported_webhook_operation', 'Unsupported webhook operation.');
-    if (action === 'update') {
+    if (!['create', 'update', 'delete'].includes(action)) {
+      throw httpError(400, 'unsupported_webhook_operation', 'Unsupported webhook operation.');
+    }
+    let desired = action === 'delete' ? null : normalizeCmdbuildWebhookPayload(operation.desired);
+    const code = firstNonBlank(desired?.code, operation.code, operation.current?.code);
+    if (typeof code !== 'string' || !code.startsWith(managedCmdbuildWebhookPrefix)) {
+      throw httpError(400, 'unsafe_webhook_operation', 'Webhook is outside the managed prefix.');
+    }
+    const key = normalizeCmdbuildWebhookCode(code);
+    const existing = existingByCode.get(key);
+    const related = isRelatedWebhook(existing);
+    if (related) requireWebhookAdmin(session);
+    if (seen.has(key)) throw httpError(400, 'duplicate_webhook_operation', 'Webhook operations must have distinct codes.');
+    seen.add(key);
+    if (desired) {
       const target = webhookAuthorizationSyncTarget(config.Cmdbuild?.Webhooks?.TargetUrl);
-      if (!target || (environment === 'Production' && !normalizeAllowedOutboundHosts(config.Security?.OutboundAllowedHosts ?? []).includes(new URL(target).hostname)))
-        throw httpError(400, 'webhook_authorization_target_not_configured', 'Configure an allowed CMDBuild webhook target URL before updating webhooks.');
-      requireManagedCmdbuildWebhookPayload(desired, code); requireExistingManagedCmdbuildWebhook(existingByCode, code, desired);
-    }
-    if (action === 'delete') requireExistingManagedCmdbuildWebhook(existingByCode, code);
-  }
-  const creates = operations.filter(operation => String(operation?.action ?? '').trim().toLowerCase() === 'create');
-  let createAuthorization = '';
-  if (creates.length > 0) {
-    createAuthorization = configuredCmdbuildWebhookAuthorization();
-    if (isBlank(createAuthorization)) {
-      throw httpError(400, 'webhook_authorization_not_configured', 'CMDBuild webhook Bearer token is not configured.');
-    }
-    const target = config.Cmdbuild?.Webhooks?.TargetUrl;
-    const targetUrl = typeof target === 'string' && URL.canParse(target) ? new URL(target) : null;
-    if (!targetUrl || !['http:', 'https:'].includes(targetUrl.protocol) || targetUrl.username || targetUrl.password || targetUrl.search || targetUrl.hash
-      || (environment === 'Production' && !normalizeAllowedOutboundHosts(config.Security?.OutboundAllowedHosts ?? []).includes(targetUrl.hostname))) {
-      throw httpError(400, 'webhook_authorization_target_not_configured', 'Configure an allowed CMDBuild webhook target URL before creating webhooks.');
-    }
-    const seen = new Set();
-    for (const operation of creates) {
-      const desired = normalizeCmdbuildWebhookPayload(isPlainObject(operation.desired) ? operation.desired : {});
-      const desiredUrl = URL.canParse(desired.url) ? new URL(desired.url) : null;
-      if (!desiredUrl || desiredUrl.href.replace(/\/+$/, '') !== targetUrl.href.replace(/\/+$/, '')) {
-        throw httpError(400, 'webhook_target_url_not_runtime_owned', 'CMDBuild webhook URL must match the Runtime Settings target URL.');
+      if (!target || (environment === 'Production' && !normalizeAllowedOutboundHosts(config.Security?.OutboundAllowedHosts ?? []).includes(new URL(target).hostname))) {
+        throw httpError(400, 'webhook_authorization_target_not_configured', 'Configure an allowed CMDBuild webhook target URL before writing webhooks.');
       }
-      const code = firstNonBlank(operation.desired?.code, operation.desired?._id, operation.desired?.id, operation.code, operation.current?.code);
-      requireManagedCmdbuildWebhookPayload(desired, code);
-      rejectConflictingForeignCmdbuildWebhook(existingByCode, code);
-      const normalizedCode = normalizeCmdbuildWebhookCode(code);
-      if (seen.has(normalizedCode)) throw httpError(400, 'duplicate_webhook_operation', 'Webhook create operations must have distinct codes.');
-      seen.add(normalizedCode);
-    }
-  }
-  const results = [];
-  try {
-  for (const operation of operations) {
-    const action = String(operation?.action ?? '').trim().toLowerCase();
-    const desiredInput = isPlainObject(operation?.desired) ? operation.desired : {};
-    const current = normalizeCmdbuildWebhook(operation?.current ?? {});
-    const code = firstNonBlank(desiredInput.code, desiredInput._id, desiredInput.id, operation?.code, current.code);
-    if (!String(code).startsWith(managedCmdbuildWebhookPrefix)) {
-      throw httpError(400, 'unsafe_webhook_operation', `Webhook '${code}' is outside managed prefix '${managedCmdbuildWebhookPrefix}'.`);
+      requireManagedCmdbuildWebhookPayload(desired, operation.code || code);
     }
 
     if (action === 'create') {
-      const desired = normalizeCmdbuildWebhookPayload(desiredInput);
-      desired.headers = setCmdbuildWebhookAuthorization(desired.headers, createAuthorization);
-      requireManagedCmdbuildWebhookPayload(desired, code);
       rejectConflictingForeignCmdbuildWebhook(existingByCode, code);
-      await cmdbuildRequest(baseUrl, '/etl/webhook/', credentials, {
-        method: 'POST',
-        pathScope: 'administration',
-        body: desired,
-        redirect: 'error'
-      });
-      results.push({ action, code, status: 'applied' });
-      continue;
+      if (existing) throw httpError(409, 'webhook_plan_stale', 'Webhook already exists. Reload the webhook list.');
+      assertWebhookRouting(desired, null);
+      const authorization = configuredCmdbuildWebhookAuthorization();
+      if (isBlank(authorization)) {
+        throw httpError(400, 'webhook_authorization_not_configured', 'CMDBuild webhook Bearer token is not configured.');
+      }
+      desired.headers = setCmdbuildWebhookAuthorization(desired.headers, authorization);
+    } else {
+      requireExistingManagedCmdbuildWebhook(existingByCode, code, desired);
+      if (related || isRelatedWebhook(desired) || operation.current != null) {
+        assertCurrentWebhook(operation.current, existing);
+      }
+      if (desired) {
+        assertWebhookRouting(desired, existing);
+        desired = preserveExistingCmdbuildWebhookAuthorization(desired, existing);
+      } else if (related) {
+        relatedDeletes.push(existing);
+      }
     }
-
-    if (action === 'update') {
-      let desired = normalizeCmdbuildWebhookPayload(desiredInput);
-      requireManagedCmdbuildWebhookPayload(desired, code);
-      const existing = requireExistingManagedCmdbuildWebhook(existingByCode, code, desired);
-      desired = preserveExistingCmdbuildWebhookAuthorization(desired, existing);
-      const id = encodeURIComponent(firstNonBlank(existing._id, existing.id, code));
-      await cmdbuildRequest(baseUrl, `/etl/webhook/${id}/`, credentials, {
-        method: 'PUT',
-        pathScope: 'administration',
-        body: desired,
-        redirect: 'error'
-      });
-      results.push({ action, code, status: 'applied' });
-      continue;
-    }
-
-    if (action === 'delete') {
-      const existing = requireExistingManagedCmdbuildWebhook(existingByCode, code);
-      const id = encodeURIComponent(firstNonBlank(existing._id, existing.id, code));
-      await cmdbuildRequest(baseUrl, `/etl/webhook/${id}/`, credentials, {
-        method: 'DELETE',
-        pathScope: 'administration'
-      });
-      results.push({ action, code, status: 'applied' });
-      continue;
-    }
-
-    throw httpError(400, 'unsupported_webhook_operation', `Unsupported webhook operation '${action}'.`);
+    prepared.push({ action, code, desired, existing });
   }
-  } catch (error) {
+  if (relatedDeletes.length) await assertRelatedDeletionsAllowed(relatedDeletes);
+
+  const results = [];
+  try {
+    for (const { action, code, desired, existing } of prepared) {
+      const path = existing ? `/etl/webhook/${encodeURIComponent(existing._id)}/` : '/etl/webhook/';
+      await cmdbuildRequest(baseUrl, path, credentials, {
+        method: action === 'create' ? 'POST' : action === 'update' ? 'PUT' : 'DELETE',
+        pathScope: 'administration',
+        body: desired ?? undefined,
+        redirect: 'error'
+      });
+      results.push({ action, code, status: 'applied' });
+    }
+  } catch {
     throw httpError(502, 'webhook_operations_partial', 'Webhook operation outcome may be incomplete; reload the list before retrying.', { results, uncertain: true, remaining: operations.length - results.length });
   }
 
@@ -5256,9 +5378,12 @@ async function syncCmdbuildWebhookAuthorization(session, payload = {}) {
   const candidates = [...existingByCode.values()]
     .filter(webhook => isOwnedCmdbuildWebhook(webhook))
     .filter(webhook => requestedCodes.size === 0 || requestedCodes.has(normalizeCmdbuildWebhookCode(webhook.code)));
+  if (requestedCodes.size && candidates.some(isRelatedWebhook)) requireWebhookAdmin(session);
+  const admin = session.roles.some(role => normalizeRoleKey(role) === 'admin');
   const results = [];
 
   for (const existing of candidates) {
+    if (!admin && isRelatedWebhook(existing)) continue;
     const code = existing.code;
     if (webhookAuthorizationSyncTarget(existing.url) !== targetUrl) {
       results.push({ action: 'syncAuthorization', code, status: 'skipped_target' });
@@ -5312,10 +5437,16 @@ function webhookAuthorizationSyncTarget(value) {
 
 async function readCmdbuildWebhooksByCode(baseUrl, credentials) {
   const result = await cmdbuildGet(baseUrl, cmdbuildRestPath('/etl/webhook/?detailed=true', 'administration'), credentials);
-  return new Map(normalizeCmdbuildList(result)
-    .map(normalizeCmdbuildWebhook)
-    .filter(item => item.code)
-    .map(item => [normalizeCmdbuildWebhookCode(item.code), item]));
+  const byCode = new Map();
+  for (const item of normalizeCmdbuildList(result).map(normalizeCmdbuildWebhook)) {
+    if (!item.code) continue;
+    const key = normalizeCmdbuildWebhookCode(item.code);
+    if (byCode.has(key) && key.startsWith(managedCmdbuildWebhookPrefix)) {
+      throw httpError(409, 'webhook_code_conflict', 'Ambiguous managed webhook code.');
+    }
+    byCode.set(key, item);
+  }
+  return byCode;
 }
 
 function requireManagedCmdbuildWebhookPayload(payload, expectedCode) {
@@ -6023,7 +6154,7 @@ function auditRuleMatches(rule = {}, source = {}, emptyMatches = true) {
 }
 
 function buildQuickAuditExpectation({ rules, card, source, profile, profileName, isMainProfile, bindingMap }) {
-  const interfaces = auditProfileInterfaces(rules, profile, source);
+  const interfaces = selectProfileInterfaces(rules, profile, source);
   const model = quickAuditTemplateModel(rules, source, profileName, interfaces[0]);
   const readNameField = field => equalsIgnoreCase(field, 'Code') ? source.code : readSourceField(source, field);
   const host = profile.hostNaming ? renderHostNamePattern(profile.hostNaming.host, readNameField) : stringOrDefault(
@@ -6083,39 +6214,34 @@ function quickAuditTemplateModel(rules, source, profileName, firstInterface = {}
   };
 }
 
-function auditProfileInterfaces(rules = {}, profile = {}, source = {}) {
-  const profileRules = Array.isArray(profile.interfaces) ? profile.interfaces.filter(rule => rule.enabled !== false) : [];
-  if (profileRules.length === 0) {
-    const fallback = selectInterface(rules, source);
-    return fallback ? [fallback] : [];
-  }
-
-  const matched = profileRules
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .filter(rule => auditRuleMatches(rule, source, true));
-  return matched
-    .map(rule => auditInterfaceFromProfileRule(rules, rule, source))
-    .filter(Boolean);
+function selectProfileInterfaces(rules, profile = {}, source) {
+  const matched = (profile.interfaces ?? [])
+    .filter(rule => rule.enabled !== false && auditRuleMatches(rule, source, true))
+    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000));
+  // Match the converter: inherit the field and mode together, independently of the interface settings.
+  return (matched.length ? matched : [{}]).map(rule => {
+    const ref = firstNonBlank(rule.interfaceProfileRef, rule.interfaceRef, profile.interfaceProfileRef, profile.interfaceRef);
+    const settings = ref ? resolveInterfaceProfile(rules, ref) : selectInterfaceSettings(rules, source);
+    const { valueField, mode } = isBlank(rule.valueField) ? profile : rule;
+    let address;
+    if (isBlank(valueField)) {
+      address = selectInterfaceAddress(rules, source);
+    } else {
+      const value = Object.hasOwn(source, valueField) ? source[valueField] : readSourceField(source, valueField);
+      const inferred = canonicalSourceField(valueField) === 'dnsName' ? 'dns' : 'ip';
+      address = isBlank(value) ? null : { mode: firstNonBlank(mode, inferred), value };
+    }
+    const mapped = applyInterfaceAddress(settings, address, source);
+    if (!matched.length) return mapped;
+    return {
+      ...mapped, name: rule.name ?? '', sourceField: valueField,
+      mode: address?.mode ?? (mapped.useip === 0 ? 'dns' : 'ip'),
+      address: address?.value ?? firstNonBlank(mapped.ip, mapped.dns)
+    };
+  }).filter(item => !isBlank(item.ip) || !isBlank(item.dns));
 }
 
-function auditInterfaceFromProfileRule(rules = {}, rule = {}, source = {}) {
-  const valueField = rule.valueField || rule.field || rule.mode;
-  const value = readSourceField(source, valueField);
-  if (isBlank(value)) {
-    return null;
-  }
-  const mode = rule.mode || (canonicalSourceField(valueField) === 'dnsName' ? 'dns' : 'ip');
-  const profile = resolveAuditInterfaceProfile(rules, rule.interfaceProfileRef || rule.interfaceRef);
-  return {
-    ...applyInterfaceAddress(profile, { mode, value }, source),
-    name: rule.name ?? '',
-    sourceField: valueField,
-    mode,
-    address: value
-  };
-}
-
-function resolveAuditInterfaceProfile(rules = {}, profileRef = '') {
+function resolveInterfaceProfile(rules = {}, profileRef = '') {
   if (!isBlank(profileRef)) {
     const key = String(profileRef).trim();
     if (rules.defaults?.interfaceProfiles?.[key]) {
@@ -6124,7 +6250,7 @@ function resolveAuditInterfaceProfile(rules = {}, profileRef = '') {
     if (equalsIgnoreCase(key, 'agent') || equalsIgnoreCase(key, 'agentInterface')) {
       return rules.defaults?.agentInterface ?? {};
     }
-    if (equalsIgnoreCase(key, 'snmp') || equalsIgnoreCase(key, 'snmpInterface')) {
+    if (equalsIgnoreCase(key, 'snmpInterface')) {
       return rules.defaults?.snmpInterface ?? {};
     }
   }
@@ -8167,7 +8293,7 @@ function normalizeEventTopics(topics) {
     .filter(topic => !isBlank(topic.name));
 }
 
-function buildDryRunModel(rules, source, route) {
+function buildDryRunModel(rules, source, route, profile) {
   const className = source.className || source.entityType || 'unknown';
   const hostInput = source.code || source.id || source.entityId || 'unknown';
   const host = normalizeHostName(rules, className, hostInput, source);
@@ -8193,7 +8319,7 @@ function buildDryRunModel(rules, source, route) {
   const proxyGroup = selectedOutputs(rules, source, 'proxyGroups', 'proxyGroupSelectionRules')[0] ?? rules.defaults?.proxyGroup ?? null;
   const tlsPsk = selectedOutputs(rules, source, 'tlsPskModes', 'tlsPskSelectionRules')[0]
     ?? rules.defaults?.tlsPsk;
-  model.Interface = selectInterface(rules, source);
+  model.Interface = selectProfileInterfaces(rules, profile, source)[0] ?? { ip: '', dns: '' };
 
   return {
     host,
@@ -8205,7 +8331,7 @@ function buildDryRunModel(rules, source, route) {
     proxyGroup,
     tlsPsk,
     groups: selectLookupItems(rules, source, 'hostGroups', 'groupSelectionRules', model),
-    templates: selectLookupItems(rules, source, 'templates', 'templateSelectionRules', model),
+    templates: dryRunTemplates(rules, source, model),
     interface: model.Interface,
     tags: selectTags(rules, source, model),
     macros: selectRenderedItems(rules, source, 'hostMacros', 'hostMacroSelectionRules', model, 'macro'),
@@ -8240,6 +8366,20 @@ function selectedOutputs(rules, source, key, collection, model = {}) {
     });
 }
 
+function dryRunTemplates(rules, source, model) {
+  const templates = selectLookupItems(rules, source, 'templates', 'templateSelectionRules', model);
+  if (!equalsIgnoreCase(source.eventType, 'create') || !rules.templateConflictRules?.length) return templates;
+  const id = item => String(item.templateid ?? item.templateId).toLowerCase();
+  const selected = new Set(templates.map(id));
+  const removed = new Set();
+  for (const rule of rules.templateConflictRules) {
+    if (rule.whenTemplateIds?.some(value => selected.has(String(value).toLowerCase()))) {
+      for (const value of rule.removeTemplateIds ?? []) removed.add(String(value).toLowerCase());
+    }
+  }
+  return templates.filter(item => !removed.has(id(item)));
+}
+
 function selectLookupItems(rules, source, key, collection, model) {
   const items = selectedOutputs(rules, source, key, collection, model);
 
@@ -8248,6 +8388,7 @@ function selectLookupItems(rules, source, key, collection, model) {
     unique.set(
       item.groupid
         || item.templateid
+        || item.templateId
         || item.proxyid
         || item.proxy_groupid
         || item.maintenanceid
@@ -8279,11 +8420,10 @@ function selectRenderedItems(rules, source, propertyName, collection, model, key
   return [...unique.values()];
 }
 
-function selectInterface(rules, source) {
-  const profile = selectedOutputs(rules, source, 'interfaceProfiles', 'interfaceProfileSelectionRules')[0]
+function selectInterfaceSettings(rules, source) {
+  return selectedOutputs(rules, source, 'interfaceProfiles', 'interfaceProfileSelectionRules')[0]
     ?? selectedOutputs(rules, source, 'interfaceProfiles', 'interfaceSelectionRules')[0]
     ?? rules.defaults?.agentInterface;
-  return applyInterfaceAddress(profile, selectInterfaceAddress(rules, source), source);
 }
 
 function selectInterfaceAddress(rules, source) {
@@ -8361,7 +8501,8 @@ function normalizeSourcePayload(payload, rules = null) {
   };
 
   for (const [fieldName, fieldRule] of Object.entries(rules?.source?.fields ?? {})) {
-    const value = sourceFieldSources(fieldRule)
+    if (isWebhookTriggerKey(fieldName)) delete normalized[fieldName];
+    const value = payloadAliases(fieldName, fieldRule)
       .map(sourceName => readPayloadProperty(data, sourceName) ?? readPayloadProperty(payload, sourceName))
       .find(value => !isBlank(value));
     if (!isBlank(value)) {
@@ -8499,15 +8640,9 @@ function readPayloadProperty(payload, propertyName) {
   }
 
   const wanted = String(propertyName).toLowerCase();
+  if (wanted === 'triggertype') return null;
   const key = Object.keys(payload).find(item => item.toLowerCase() === wanted);
   return key ? payload[key] : null;
-}
-
-function sourceFieldSources(fieldRule = {}) {
-  return [
-    fieldRule.source,
-    ...(Array.isArray(fieldRule.sources) ? fieldRule.sources : [])
-  ].filter(value => !isBlank(value));
 }
 
 function canonicalSourceField(field) {

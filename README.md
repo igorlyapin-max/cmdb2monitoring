@@ -19,6 +19,7 @@ Run .NET commands through the repository wrapper:
 ## Services
 
 - `cmdbwebhooks2kafka`: receives CMDBuild webhook payloads on `POST /webhooks/cmdbuild` and publishes normalized events to Kafka.
+- `cmdbdependencies2kafka` (optional): indexes related cards and schedules bounded source updates. Disabled by default. See [setup and operation](PROJECT_DOCUMENTATION.en.md#related-card-recalculation).
 - `cmdbkafka2zabbix`: reads CMDB events from Kafka, applies JSON/T4 conversion rules including `hostProfiles[]`, and publishes one or more Zabbix JSON-RPC requests.
 - `zabbixrequests2api`: reads Zabbix JSON-RPC requests from Kafka, validates them, calls Zabbix API, and publishes responses.
 - `zabbixbindings2cmdbuild`: reads Zabbix binding events and writes `zabbix_main_hostid` / `ZabbixHostBinding` back to CMDBuild.
@@ -30,6 +31,7 @@ Dev HTTP ports:
 - `cmdbkafka2zabbix`: `http://localhost:5081`.
 - `zabbixrequests2api`: `http://localhost:5082`.
 - `zabbixbindings2cmdbuild`: `http://localhost:5083`.
+- `cmdbdependencies2kafka`: `http://127.0.0.1:5084` (development only).
 - `monitoring-ui-api`: `http://localhost:5090`.
 
 Tested dev compatibility:
@@ -96,7 +98,11 @@ Architecture artifacts under `aa/` are not translated by default. Non-architectu
 
 ## Checks
 
+Use Node.js >=22.13 for the SQLite-backed dependency worker.
+
 ```bash
+npm ci --prefix src/monitoring-ui-api
+npm ci --prefix src/cmdbdependencies2kafka
 ./scripts/test-configs.sh
 ./scripts/dotnet build src/cmdbwebhooks2kafka/cmdbwebhooks2kafka.csproj
 ./scripts/dotnet build src/cmdbkafka2zabbix/cmdbkafka2zabbix.csproj
@@ -105,8 +111,11 @@ Architecture artifacts under `aa/` are not translated by default. Non-architectu
 ./scripts/dotnet run --project tests/zabbixbindings/zabbixbindings.csproj
 npm --prefix src/monitoring-ui-api test
 ./scripts/validate-production-runtime.sh
+node scripts/validate-dependencies-runtime.mjs
 ./scripts/validate-observability.sh
 ```
+
+Optional broker test: run `node src/cmdbdependencies2kafka/test/broker.mjs` only inside an isolated test network with a disposable plaintext broker at `127.0.0.1:9092`. It creates temporary topics and groups. Do not point it at a shared broker.
 
 Run the frontend slice:
 

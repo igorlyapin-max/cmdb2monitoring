@@ -14,6 +14,12 @@ import {
 const defaultManagedPrefix = 'cmdbwebhooks2kafka-';
 const defaultManagedIdentifier = 'cmdb2monitoring-zabbix-host-lifecycle';
 const defaultManagedCodeSegment = 'zabbix-host';
+const dependencyPrefix = 'cmdbwebhooks2kafka-dependency-';
+
+export function isDependencyWebhook(hook) {
+  return String(hook?.code ?? hook?._id ?? hook?.id ?? '').toLowerCase().startsWith(dependencyPrefix)
+    || hook?.body?.triggerType === 'related';
+}
 
 const ruleCollections = [
   { key: 'eventRoutingRules', label: 'Event routing' },
@@ -89,10 +95,54 @@ export function buildDesiredCmdbuildWebhooks(rules = {}, cmdbuildCatalog = {}, c
 
 export function buildCmdbuildWebhookOperations(rules = {}, cmdbuildCatalog = {}, currentHooks = [], options = {}) {
   const desired = buildDesiredCmdbuildWebhooks(rules, cmdbuildCatalog, currentHooks, options);
-  const currentItems = currentHooks.map(normalizeWebhookItem);
-  const currentByCode = new Map(currentItems
-    .filter(hook => isManagedWebhook(hook, options))
-    .map(hook => [normalizeWebhookCode(hook.code), hook]));
+  const currentItems = currentHooks.map(normalizeWebhookItem).filter(hook => isManagedWebhook(hook, options));
+  const currentByCode = new Map(currentItems.map(hook => [normalizeWebhookCode(hook.code), hook]));
+  return planOperations(desired, currentItems, currentByCode);
+}
+
+// Related triggers share the endpoint and owner, never the lifecycle plan.
+export function buildDependencyWebhookOperations(status, currentHooks, options = {}) {
+  if (status?.available !== true || !Array.isArray(status.candidates) || typeof status.settings?.enabled !== 'boolean') {
+    throw new Error('dependency_status_unavailable');
+  }
+  const url = requiredWebhookUrl(options);
+  const current = currentHooks.map(normalizeWebhookItem)
+    .filter(hook => hook.code.toLowerCase().startsWith(dependencyPrefix));
+  const owned = current.filter(hook => hook.code.startsWith(dependencyPrefix)
+    && hook.body.managedIdentifier === defaultManagedIdentifier);
+  const currentByCode = new Map(owned.map(hook => [hook.code.toLowerCase(), hook]));
+  const occupied = new Set(current.map(hook => hook.code.toLowerCase()));
+  const desired = [];
+  const seen = new Set();
+  const removableClasses = new Set();
+  const canDelete = status.settings.enabled && status.index?.state === 'ready' && !status.index.error;
+  for (const candidate of status.candidates) {
+    const { className, enabled } = candidate;
+    const slug = normalizeRuleName(className);
+    if (!className || !slug || seen.has(slug)) throw new Error('dependency_code_conflict');
+    seen.add(slug);
+    // Missing classes are not evidence of a removal decision, even after a successful sync.
+    if (canDelete && ['rejected', 'unused'].includes(candidate.status)) removableClasses.add(className.toLowerCase());
+    if (!status.settings.enabled || candidate.status !== 'enabled' || enabled !== true) continue;
+    for (const eventType of ['create', 'update', 'delete']) {
+      const code = `${dependencyPrefix}${slug}-${eventType}`;
+      const existing = currentByCode.get(code);
+      if ((!existing && occupied.has(code)) || (existing && !equalsIgnoreCase(existing.target, className))) {
+        throw new Error('dependency_code_conflict');
+      }
+      desired.push(normalizeWebhookItem({
+        code, target: className, eventType, event: cmdbuildWebhookEventName(eventType),
+        description: existing?.description || `cmdb2monitoring dependency ${className} ${eventType}`,
+        method: 'post', url, active: true, language: existing?.language,
+        body: { managedIdentifier: defaultManagedIdentifier, triggerType: 'related', className, id: '{card:Id}', eventType }
+      }));
+    }
+  }
+  const removable = owned.filter(hook => removableClasses.has(hook.target.toLowerCase()));
+  return planOperations(desired, removable, currentByCode);
+}
+
+function planOperations(desired, currentItems, currentByCode) {
   const desiredByCode = new Map(desired.map(hook => [normalizeWebhookCode(hook.code), normalizeWebhookItem(hook)]));
   const operations = [];
 
@@ -135,7 +185,7 @@ export function buildCmdbuildWebhookOperations(rules = {}, cmdbuildCatalog = {},
   }
 
   for (const currentHook of currentItems) {
-    if (!isManagedWebhook(currentHook, options) || desiredByCode.has(normalizeWebhookCode(currentHook.code))) {
+    if (desiredByCode.has(normalizeWebhookCode(currentHook.code))) {
       continue;
     }
 
@@ -762,6 +812,7 @@ function normalizeWebhookUrl(value) {
 }
 
 function isManagedWebhook(hook, options) {
+  if (isDependencyWebhook(hook)) return false;
   if (!String(hook?.code ?? '').startsWith(options.managedPrefix ?? defaultManagedPrefix)) {
     return false;
   }

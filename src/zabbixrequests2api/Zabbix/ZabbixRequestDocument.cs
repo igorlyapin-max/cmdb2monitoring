@@ -20,6 +20,8 @@ public sealed class ZabbixRequestDocument
 
     public string? CorrelationId { get; set; }
 
+    public string? RecalculationId { get; init; }
+
     public string? EntityId { get; init; }
 
     public string? Host { get; init; }

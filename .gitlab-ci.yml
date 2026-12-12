@@ -3,6 +3,7 @@ stages:
   - build
   - test
   - security
+  - delivery
 
 variables:
   DOTNET_ROOT: "$CI_PROJECT_DIR/.dotnet"
@@ -23,6 +24,11 @@ cache:
 .node_job:
   image: node:22-bookworm
 
+.dependencies_install: &dependencies_install
+  - node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 13)) throw Error("Node >=22.13 required"); require("node:sqlite")'
+  - npm ci --prefix src/cmdbdependencies2kafka
+  - node --check src/cmdbdependencies2kafka/server.mjs
+
 .install_dotnet: &install_dotnet
   - apt-get update
   - apt-get install -y --no-install-recommends ca-certificates curl
@@ -36,6 +42,7 @@ node_config:
     - apt-get update
     - apt-get install -y --no-install-recommends chromium
   script:
+    - *dependencies_install
     - npm ci --prefix src/monitoring-ui-api
     - node --check src/monitoring-ui-api/server.mjs
     - node --check src/monitoring-ui-api/public/app.js
@@ -54,6 +61,8 @@ production_compose_contract:
   script:
     - docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml config -q
     - SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml -f deploy/compose.logging-syslog.yml config -q
+    - apk add --no-cache nodejs
+    - node scripts/validate-dependencies-runtime.mjs
 
 whitespace:
   extends: .node_job
@@ -71,10 +80,11 @@ dotnet_build:
     - ./scripts/dotnet build src/zabbixrequests2api/zabbixrequests2api.csproj -v minimal
     - ./scripts/dotnet build src/zabbixbindings2cmdbuild/zabbixbindings2cmdbuild.csproj -v minimal
     - ./scripts/dotnet build tests/configvalidation/configvalidation.csproj -v minimal
+    - ./scripts/dotnet build tests/dependencycontracts/dependencycontracts.csproj -v minimal
 
 gkm_runtime_delivery:
   image: docker:27-cli
-  stage: build
+  stage: delivery
   services:
     - name: docker:27-dind
   rules:
@@ -86,7 +96,7 @@ gkm_runtime_delivery:
     DOCKER_TLS_VERIFY: "1"
     DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
   before_script:
-    - apk add --no-cache bash
+    - apk add --no-cache bash curl git
   script:
     - test -n "$GKM_REGISTRY"
     - test -n "$GKM_NODE_RUNTIME_IMAGE"
@@ -107,8 +117,11 @@ repository_validation:
   stage: test
   before_script: *install_dotnet
   script:
+    - *dependencies_install
     - npm ci --prefix src/monitoring-ui-api
-    - ./scripts/test-configs.sh
+    - apt-get install -y --no-install-recommends chromium
+    # Includes cmdbdependencies2kafka and tests/dependencycontracts.
+    - BROWSER_EXECUTABLE_PATH=/usr/bin/chromium ./scripts/test-configs.sh
     - ./scripts/validate-production-runtime.sh
     - ./scripts/validate-observability.sh
 
@@ -126,6 +139,8 @@ monitoring_ui_container_smoke:
     - apk add --no-cache bash
   script:
     - ./scripts/smoke-monitoring-ui-image.sh
+    - docker build --target gkm-runtime -f deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile -t cmdbdependencies2kafka:ci .
+    - IMAGE=cmdbdependencies2kafka:ci SERVICE=cmdbdependencies2kafka EXPECTED_PROVENANCE=unverified-local ./scripts/smoke-service-image.sh
 
 secret_scan:
   image:

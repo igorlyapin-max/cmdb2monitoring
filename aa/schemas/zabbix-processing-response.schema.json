@@ -2,6 +2,20 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cmdb2monitoring.local/schemas/zabbix-processing-response.schema.json",
   "title": "Zabbix processing response",
+  "$defs": {
+    "uuid": { "type": "string", "description": "Nonzero UUID (D or N)", "pattern": "^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$" }
+  },
+  "if": { "required": ["recalculationId"] },
+  "then": {
+    "required": ["correlationId", "attemptId", "requestId", "hostProfile"],
+    "properties": {
+      "correlationId": { "$ref": "#/$defs/uuid" },
+      "requestId": { "$ref": "#/$defs/uuid" },
+      "errorMessage": { "type": "null" },
+      "zabbixResponse": false
+    }
+  },
+  "else": { "not": { "required": ["attemptId"] } },
   "type": "object",
   "required": [
     "source",
@@ -13,6 +27,9 @@
   ],
   "additionalProperties": true,
   "properties": {
+    "recalculationId": { "$ref": "#/$defs/uuid" },
+    "attemptId": { "$ref": "#/$defs/uuid" },
+    "hostProfile": { "type": ["string", "null"] },
     "source": {
       "type": "string",
       "const": "zabbixrequests2api"
@@ -36,6 +53,7 @@
       ]
     },
     "requestId": {
+      "description": "Dependency receipt: requestId UUID copied from Kafka headers. Direct: original JSON-RPC ID as text or null.",
       "type": [
         "string",
         "null"

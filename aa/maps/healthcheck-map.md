@@ -10,7 +10,9 @@
 | HC-003 | H0 | zabbixrequests2api | `GET http://localhost:5082/health` | `{"service":"zabbixrequests2api-dev","status":"ok"}` | Готовность вызова Zabbix API |
 | HC-003A | H0 | zabbixbindings2cmdbuild | `GET http://localhost:5083/health` | `{"service":"zabbixbindings2cmdbuild-dev","status":"ok"}` | Готовность обратной записи binding-ов в CMDBuild |
 | HC-004 | H0 | monitoring-ui-api | `GET http://localhost:5090/health` | `{"service":"monitoring-ui-api-dev","status":"ok"}` | Готовность frontend/BFF |
+| HC-005 | H1 | cmdbdependencies2kafka | `GET http://127.0.0.1:5084/health`, Docker `http://cmdbdependencies2kafka:8080/health` | HTTP 200, `status=ok` и идентичность сборки | Процесс запущен |
+| HC-006 | H1 | cmdbdependencies2kafka | `GET http://127.0.0.1:5084/ready`, Docker `http://cmdbdependencies2kafka:8080/ready` | HTTP 200 `ok` при выключенной обработке либо после Kafka GROUP_JOIN с готовым индексом; иначе HTTP 503 `unavailable` | Профиль `dependencies`, без секрета. REBALANCING, CRASH и DISCONNECT сбрасывают `dependency_consumer_ready`. Ошибка DLQ сама по себе не снимает readiness: проверять `dependency_dlq_error` отдельно |
 
-Для Docker healthcheck и production readiness используется `GET /ready`. Ожидаемый успешный ответ содержит `status:"ready"`, `startedAt`, `checkedAt` и массив `checks[]`; при неготовности возвращается HTTP `503` и `status:"not_ready"`. У Kafka worker-ов readiness проверяет запись в state volume, у `monitoring-ui-api` - runtime/cache/state paths и Redis session store, если он включен.
+Для Docker healthcheck используется `GET /ready`. Для H0 успешный ответ содержит `status:"ready"`, `startedAt`, `checkedAt` и массив `checks[]`; при неготовности возвращается HTTP `503` и `status:"not_ready"`. У .NET worker-ов readiness проверяет запись в state volume, у `monitoring-ui-api` - runtime/cache/state paths и Redis session store, если он включен. Для H1 действует отдельный контракт HC-006.
 
 `/health` остается lightweight liveness и не проверяет внешние зависимости глубоко. Проверки Kafka/Zabbix выполняются отдельными smoke-тестами или мониторингом.

@@ -295,6 +295,159 @@ test('webhook create batch rejects missing token or a foreign operation before w
   });
 });
 
+test('actual related webhook requires admin even with a lifecycle code and a forged current record', async () => {
+  const receiver = 'https://webhooks.example.test/webhooks/cmdbuild';
+  const direct = {
+    _id: 'direct', code: 'cmdbwebhooks2kafka-lifecycle', url: receiver, target: 'Asset', active: true,
+    body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle', TriggerType: 'related' }
+  };
+  const related = {
+    ...direct, _id: 'other', code: 'cmdbwebhooks2kafka-ordinary',
+    body: JSON.stringify({ ...direct.body, triggerType: 'Related', className: 'Asset' })
+  };
+  await withWebhookAuthorizationFixture({ CMDBUILD_WEBHOOK_BEARER_TOKEN: 'test-token' }, [direct, related],
+    async ({ call, cmdbuild, loginAs }) => {
+      await configureWebhookReceiver(call, receiver);
+      const editor = await loginAs('editor');
+      const forged = { ...related, body: direct.body };
+      for (const action of ['create', 'update', 'delete']) {
+        const result = await editor('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations: [
+          { action: 'update', desired: direct },
+          { action, code: related.code, current: forged, desired: action === 'delete' ? null : forged }
+        ] } });
+        assert.equal(result.status, 403);
+        assert.equal(result.body.error, 'admin_required');
+      }
+      const sync = body => editor('/api/cmdbuild/webhooks/sync-authorization', { method: 'POST', body });
+      assert.equal((await sync({ codes: [direct.code, related.code] })).status, 403);
+      assert.deepEqual(cmdbuild.webhookWrites, []);
+      assert.equal((await sync({})).status, 200);
+      assert.deepEqual(cmdbuild.webhookWrites, ['direct']);
+    });
+});
+
+test('webhook routing cannot switch kind, class or event even for admin; TriggerType remains card data', async () => {
+  const receiver = 'https://webhooks.example.test/webhooks/cmdbuild';
+  const direct = {
+    code: 'cmdbwebhooks2kafka-asset-update', url: receiver, target: 'Asset', event: 'card_update_after', active: true,
+    body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle', className: 'Asset', eventType: 'update',
+      id: '{card:Id}', TriggerType: 'related' }
+  };
+  const related = {
+    ...direct, code: 'cmdbwebhooks2kafka-dependency-asset-update',
+    body: { ...direct.body, triggerType: 'related', TriggerType: 'direct' }
+  };
+  const records = [];
+  await withWebhookAuthorizationFixture({ CMDBUILD_WEBHOOK_BEARER_TOKEN: 'test-token' }, records,
+    async ({ call, cmdbuild, loginAs }) => {
+      await configureWebhookReceiver(call, receiver);
+      const apply = (caller, operations) => caller('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations } });
+      const editor = await loginAs('editor');
+      assert.equal((await apply(editor, [{ action: 'create', desired: direct }])).status, 200);
+      for (const key of ['triggerType', 'TRIGGERTYPE', 'triggertype', 'TriGGerTYPE']) {
+        const desired = { ...direct, code: 'cmdbwebhooks2kafka-extra', body: { ...direct.body, [key]: 'related' } };
+        assert.equal((await apply(editor, [{ action: 'create', desired }])).status, 403);
+      }
+      const invalid = [
+        { ...related, body: direct.body },
+        { ...related, body: { ...related.body, triggerType: 'direct' } },
+        { ...related, body: { ...related.body, triggerType: '{card:TriggerType}' } },
+        { ...related, body: { ...related.body, TRIGGERTYPE: 'direct' } },
+        { ...related, body: { ...related.body, className: 'Other' } },
+        { ...related, target: 'Other' },
+        { ...related, body: { ...related.body, eventType: 'delete' } },
+        { ...related, event: 'card_create_after' },
+        { ...related, event: 'card_unknown_after', body: { ...related.body, eventType: 'unknown' } }
+      ];
+      for (const desired of invalid) {
+        const rejected = await apply(call, [{ action: 'create', desired }]);
+        assert.equal(rejected.status, 400, JSON.stringify(desired));
+      }
+      assert.equal((await apply(call, [{ action: 'create', desired: related }])).status, 200);
+      const [currentDirect, current] = (await call('/api/cmdbuild/webhooks')).body.items;
+      const update = (current, desired) => ({ action: 'update', current, desired });
+      for (const desired of invalid) {
+        const rejected = await apply(call, [update(currentDirect, direct), update(current, desired)]);
+        assert.equal(rejected.status, 400, JSON.stringify(desired));
+      }
+      for (const operation of [
+        update(currentDirect, { ...direct, body: related.body }),
+        update(current, { ...related, target: 'Other', body: { ...related.body, className: 'Other' } }),
+        update(current, { ...related, event: 'card_create_after', body: { ...related.body, eventType: 'create' } })
+      ]) {
+        assert.equal((await apply(call, [operation])).status, 409);
+      }
+      assert.deepEqual(cmdbuild.webhookWrites, ['create:' + direct.code, 'create:' + related.code]);
+      const directWithBoth = { ...direct, body: { ...direct.body, triggerType: 'direct' } };
+      assert.equal((await apply(editor, [update(currentDirect, directWithBoth)])).status, 200);
+      assert.equal(records[0].body.TriggerType, 'related');
+      const cardAttribute = { ...direct, code: 'cmdbwebhooks2kafka-attribute',
+        body: { ...direct.body, TriggerType: '{card:TriggerType}' } };
+      assert.equal((await apply(editor, [{ action: 'create', desired: cardAttribute }])).status, 200);
+      assert.equal(records[2].body.TriggerType, '{card:TriggerType}');
+      assert.equal((await apply(call, [update(current, { ...related, description: 'Changed' })])).status, 200);
+    });
+});
+
+test('related updates require fresh snapshots; deletes require ready worker decisions for the stored target', async () => {
+  const receiver = 'https://webhooks.example.test/webhooks/cmdbuild';
+  const hook = {
+    _id: 'related', code: 'cmdbwebhooks2kafka-ordinary', url: receiver, target: 'Asset', active: true,
+    headers: { Authorization: 'Bearer private-token' }, event: 'card_update_after',
+    body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle', triggerType: 'related', className: 'Asset', eventType: 'update' }
+  };
+  const records = [hook, { ...hook, _id: 'another', code: 'cmdbwebhooks2kafka-dependency-asset-create',
+    event: 'card_create_after', body: { ...hook.body, eventType: 'create' } }];
+  await withWebhookAuthorizationFixture({}, records, async ({ call, cmdbuild }) => {
+    await configureWebhookReceiver(call, receiver);
+    const list = async () => (await call('/api/cmdbuild/webhooks')).body.items;
+    const [current] = await list();
+    const apply = operations => call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations } });
+    const desired = { ...current, description: 'Changed' };
+    const downgraded = await apply([{ action: 'update', current,
+      desired: { ...desired, body: { ...desired.body, triggerType: undefined, TriggerType: 'related' } } }]);
+    assert.equal(downgraded.status, 409);
+    for (const action of ['update', 'delete']) {
+      for (const snapshot of [undefined, { ...current, active: undefined }, { ...current, active: false },
+        { ...current, body: {} }, { ...current, _id: 'old' }, { ...current, target: 'Other' }]) {
+        const stale = await apply([{ action, code: current.code, current: snapshot, desired: action === 'update' ? desired : null }]);
+        assert.equal(stale.status, 409);
+        assert.equal(stale.body.error, 'webhook_plan_stale');
+      }
+    }
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+    assert.equal((await apply([{ action: 'update', current, desired }])).status, 200);
+    assert.equal(records[0].headers.Authorization, hook.headers.Authorization);
+
+    const [fresh, another] = await list();
+    const rejected = { className: 'Asset', enabled: false, status: 'rejected' };
+    const ready = { available: true, settings: { enabled: true }, index: { state: 'ready' }, candidates: [rejected] };
+    const deletion = { action: 'delete', code: fresh.code, current: fresh, target: 'Other', status: ready };
+    const batch = [{ action: 'update', current: another, desired: another }, deletion];
+    for (const status of [
+      { ...ready, available: false }, { ...ready, settings: { enabled: false } },
+      ...['stale', 'building', 'disabled', 'error', 'missing'].map(state => ({ ...ready, index: { state } })),
+      { ...ready, index: { state: 'ready', error: 'sync_failed' } },
+      ...[[], [{ ...rejected, className: 'Other' }], [rejected, rejected], [{ ...rejected, enabled: true }],
+        ...['new', 'changed', 'enabled', undefined].map(status => [{ ...rejected, status }])]
+        .map(candidates => ({ ...ready, candidates }))
+    ]) {
+      cmdbuild.setDependencyStatus(status);
+      const result = await apply(batch);
+      assert.equal(result.status, 409, JSON.stringify(status));
+    }
+    cmdbuild.setDependencyStatus(ready, 403);
+    assert.equal((await apply(batch)).status, 502);
+    assert.deepEqual(cmdbuild.webhookWrites, ['related']);
+    cmdbuild.setDependencyStatus(ready);
+    assert.equal((await apply([deletion])).status, 200);
+    cmdbuild.setDependencyStatus({ ...ready, candidates: [{ ...rejected, status: 'unused' }] });
+    assert.equal((await apply([{ action: 'delete', code: another.code, current: another }])).status, 200);
+    assert.deepEqual(cmdbuild.webhookWrites, ['related', 'delete:related', 'delete:another']);
+    assert.deepEqual(records, []);
+  });
+});
+
 async function configureWebhookReceiver(call, webhookTargetUrl) {
   const settings = await call('/api/settings/runtime', {
     method: 'PUT', body: { cmdbuild: { webhookTargetUrl } }
@@ -308,13 +461,15 @@ async function withWebhookAuthorizationFixture(overrides, records, run) {
   const port = await reservePort();
   const usersPath = join(directory, 'users.json');
   const password = 'webhook-fixture-admin';
-  await writeFile(usersPath, JSON.stringify({ version: 1, users: [{
-    username: 'admin', displayName: 'Test Admin', role: 'admin',
+  await writeFile(usersPath, JSON.stringify({ version: 1, users: ['admin', 'editor'].map(role => ({
+    username: role, displayName: role, role,
     password: passwordHash(password), mustChangePassword: false
-  }] }), 'utf8');
+  })) }), 'utf8');
   const child = startServer(port, directory, join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'),
     usersPath, {
       CMDBUILD_BASE_URL: cmdbuild.baseUrl + '/cmdbuild/services/rest/v4',
+      DEPENDENCIES_URL: cmdbuild.baseUrl,
+      DEPENDENCIES_ADMIN_TOKEN: 'worker-fixture-token',
       MONITORING_UI_OUTBOUND_ALLOWED_HOSTS: '127.0.0.1,webhooks.example.test',
       MONITORING_UI_DEBUG_LOGGING_ENABLED: 'true',
       MONITORING_UI_DEBUG_LOGGING_LEVEL: 'Verbose',
@@ -326,12 +481,14 @@ async function withWebhookAuthorizationFixture(overrides, records, run) {
   child.stderr.on('data', chunk => { output += chunk.toString(); });
   try {
     await waitForReady(port, child);
-    const login = await request(port, '/api/auth/login', { method: 'POST', body: { username: 'admin', password } });
-    assert.equal(login.status, 200);
-    const headers = { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken };
-    assert.equal((await saveCmdbuildCredentials(port, headers, 'reader', 'fixture-password')).status, 200);
-    await run({ call: (path, options = {}) => request(port, path, { ...options, headers }),
-      cmdbuild, output: () => output });
+    const loginAs = async username => {
+      const login = await request(port, '/api/auth/login', { method: 'POST', body: { username, password } });
+      assert.equal(login.status, 200);
+      const headers = { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken };
+      assert.equal((await saveCmdbuildCredentials(port, headers, 'reader', 'fixture-password')).status, 200);
+      return (path, options = {}) => request(port, path, { ...options, headers });
+    };
+    await run({ call: await loginAs('admin'), loginAs, cmdbuild, output: () => output });
   } finally {
     child.kill('SIGTERM');
     await onceExit(child);
@@ -376,9 +533,15 @@ async function startCmdbuildStub(webhooks = []) {
   let readerStatus = 200;
   let responseDelayMs = 0;
   let failWebhookId;
+  let dependencyStatus;
   const webhookWrites = [];
   const webhookPath = '/cmdbuild/services/rest/v4/administration/etl/webhook/';
   const server = createServer(async (request, response) => {
+    if (request.method === 'GET' && request.url === '/admin/status' && dependencyStatus
+        && request.headers.authorization === 'Bearer worker-fixture-token') {
+      response.writeHead(dependencyStatus.code, { 'content-type': 'application/json' }).end(JSON.stringify(dependencyStatus.data));
+      return;
+    }
     if (request.method === 'GET' && request.url === webhookPath + '?detailed=true') {
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: webhooks }));
       return;
@@ -457,6 +620,7 @@ async function startCmdbuildStub(webhooks = []) {
     server,
     baseUrl: `http://127.0.0.1:${server.address().port}`,
     webhookWrites,
+    setDependencyStatus: (data, code = 200) => { dependencyStatus = { data, code }; },
     failWebhookUpdate: id => { failWebhookId = id; },
     setReaderStatus: status => { readerStatus = status; },
     setResponseDelay: delayMs => { responseDelayMs = delayMs; }

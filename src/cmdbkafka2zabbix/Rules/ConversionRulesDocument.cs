@@ -164,6 +164,18 @@ public sealed class SourceFieldRule
 
     public string[] Sources { get; init; } = [];
 
+    internal IEnumerable<string> PayloadAliases(string fieldKey)
+    {
+        var explicitAlias = false;
+        foreach (var alias in Sources.Prepend(Source))
+        {
+            if (string.IsNullOrWhiteSpace(alias)) continue;
+            explicitAlias = true;
+            yield return alias.Trim();
+        }
+        if (!explicitAlias) yield return fieldKey.Trim();
+    }
+
     public string CmdbAttribute { get; init; } = string.Empty;
 
     public string CmdbPath { get; init; } = string.Empty;

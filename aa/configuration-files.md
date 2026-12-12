@@ -8,6 +8,21 @@
 Production/base конфиги не должны содержать реальные секреты. Development конфиги могут содержать локальные dev-значения, если они не используются в продуктивном контуре.
 Для сервисных учетных записей поддерживается корпоративный provider `Secrets:Provider=IndeedPamAapm`: в чувствительном строковом поле можно хранить `secret://id`, а фактическое значение будет считано из Indeed PAM/AAPM при старте сервиса и подставлено только в память процесса.
 
+## Пересчёт зависимостей
+
+`deploy/compose.production.yml` и `deploy/production.env.example` задают базу. `deploy/dependencies.env.example` подключается вторым файлом для профиля `dependencies`. Настройки обработки и решения хранятся в SQLite. При первой инициализации `enabled=false`.
+
+| Контракт | Настройка |
+| --- | --- |
+| Node, H1/M1 | Локально `HOST=127.0.0.1`, `PORT=5084`. Контейнер: `HOST=0.0.0.0`, `PORT=8080`. |
+| IF5 | `STATE_DIR=/app/state`, `RULES_PATH=/app/${CONVERSION_RULES_FILE_PATH}`; путь в env относительно `/app`, начинается с `rules/`. |
+| OAPI11 | `DEPENDENCIES_URL=http://cmdbdependencies2kafka:8080` задан BFF. `DEPENDENCIES_ADMIN_TOKEN` одинаковый с обеих сторон. Пустое значение отключает admin API, но не запуск или ранее включённую обработку. |
+| OAPI12 | `CMDBUILD_BASE_URL` до REST v4 (`:443`), `CMDBUILD_SOURCE_ID` как у конвертера. `CMDBUILD_TOKEN` либо `CMDBUILD_USERNAME` и `CMDBUILD_PASSWORD` только для чтения. |
+| Защита от обратной записи | `CMDBUILD_MAIN_HOST_ID_ATTRIBUTE=zabbix_main_hostid`, `CMDBUILD_BINDING_CLASS=ZabbixHostBinding` согласованы с конвертером и writer. `CMDB_WEBHOOK_TECHNICAL_FIELDS` → `CmdbWebhook__TechnicalFields`: CSV, по умолчанию основной атрибут. При переопределении включить его в список. |
+| AAPI0, AAPI2, AAPI5–8 | `CMDB_WEBHOOKS_TOPIC` и `ZABBIX_RESPONSES_TOPIC` общие. `CMDB_DEPENDENCIES_TOPIC` → `Kafka__DependenciesTopic`, `DEPENDENCY_RESULTS_TOPIC` → `Kafka__DependencyResultsTopic`: вне профиля пусто. `DEPENDENCIES_GROUP_ID` и `DEPENDENCIES_DLQ_TOPIC` выделены worker. |
+| KafkaJS | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SECURITY_PROTOCOL` (обычно `SaslSsl`, `Ssl` без SASL, `Plaintext`/`SaslPlaintext` только для изолированного dev), `KAFKA_SASL_MECHANISM` (`Plain` по умолчанию поверх TLS, `ScramSha256` или `ScramSha512`), `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SSL_CA_LOCATION`. |
+| L1 | `DEBUG_ENABLED=false`, `DEBUG_LEVEL=Basic` или временно `Verbose` с маскированием. `LOGS_ENABLED=false`: stdout/stderr и внешний сбор платформы. `true` добавляет `LOGS_KAFKA_TOPIC` при подключённом транспорте. |
+
 ## Общие правила
 
 | Случай | Что менять |

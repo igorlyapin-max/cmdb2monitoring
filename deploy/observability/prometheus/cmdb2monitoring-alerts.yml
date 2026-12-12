@@ -51,6 +51,77 @@ groups:
           summary: monitoring-ui-api metrics are missing
           description: monitoring-ui-api has not exposed its base metrics for more than 3 minutes.
 
+      # No target when the optional profile is absent. A disabled index still exports 0.
+      - alert: Cmdb2MonitoringDependencyMetricsMissing
+        expr: |
+          (up{job="cmdbdependencies2kafka"} == 0)
+          or (up{job="cmdbdependencies2kafka"} unless on(job, instance) (
+            dependency_index_ready{job="cmdbdependencies2kafka"}
+            and on(job, instance) dependency_processing_enabled{job="cmdbdependencies2kafka"}
+            and on(job, instance) dependency_consumer_ready{job="cmdbdependencies2kafka"}
+            and on(job, instance) dependency_dlq_error{job="cmdbdependencies2kafka"}
+          ))
+        for: 3m
+        labels:
+          severity: critical
+          service: cmdbdependencies2kafka
+        annotations:
+          summary: Dependency worker scrape failed or is missing status metrics
+
+      - alert: Cmdb2MonitoringDependencyConsumerNotReady
+        expr: |
+          (dependency_consumer_ready{job="cmdbdependencies2kafka"} == 0)
+          and on(job, instance) (dependency_processing_enabled{job="cmdbdependencies2kafka"} == 1)
+        for: 3m
+        labels:
+          severity: critical
+          service: cmdbdependencies2kafka
+        annotations:
+          summary: Dependency consumer has not joined its Kafka group
+
+      - alert: Cmdb2MonitoringDependencyIndexNotReady
+        expr: |
+          (dependency_index_ready{job="cmdbdependencies2kafka"} == 0)
+          and on(job, instance) (dependency_processing_enabled{job="cmdbdependencies2kafka"} == 1)
+          and on(job, instance) (dependency_consumer_ready{job="cmdbdependencies2kafka"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+          service: cmdbdependencies2kafka
+        annotations:
+          summary: Dependency index is not ready despite consumer group membership
+
+      - alert: Cmdb2MonitoringDependencyDlqUnavailable
+        expr: |
+          (dependency_dlq_error{job="cmdbdependencies2kafka"} == 1)
+          and on(job, instance) (dependency_processing_enabled{job="cmdbdependencies2kafka"} == 1)
+        for: 1m
+        labels:
+          severity: critical
+          service: cmdbdependencies2kafka
+        annotations:
+          summary: Dependency DLQ publication failed
+          description: Check topic access and broker availability. Unsent records remain in the local SQLite outbox.
+
+      - alert: Cmdb2MonitoringDependencyBacklog
+        expr: |
+          (dependency_queue_oldest_age_seconds{job="cmdbdependencies2kafka"} > 300)
+          and on(job, instance) (dependency_processing_enabled{job="cmdbdependencies2kafka"} == 1)
+        for: 5m
+        labels:
+          severity: warning
+          service: cmdbdependencies2kafka
+        annotations:
+          summary: Dependency recalculation queue is not draining
+
+      - alert: Cmdb2MonitoringDependencyFailures
+        expr: delta(dependency_recalculations_failed{job="cmdbdependencies2kafka"}[5m]) > 0
+        labels:
+          severity: warning
+          service: cmdbdependencies2kafka
+        annotations:
+          summary: Failed dependency task count increased
+
       - alert: Cmdb2MonitoringQueueCritical
         expr: max by (pipeline, topic, mode) (cmdb2monitoring_queue_status{service="monitoring-ui-api"} == 3) > 0
         for: 5m

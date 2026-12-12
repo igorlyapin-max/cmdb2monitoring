@@ -18,15 +18,16 @@ public sealed class KafkaEventPublisher(
 
     public async Task PublishAsync(CmdbWebhookEnvelope envelope, CancellationToken cancellationToken)
     {
-        var topic = options.Value.Topic;
-        var key = envelope.EntityId ?? envelope.EventType;
-        var value = JsonSerializer.Serialize(envelope, JsonOptions);
+        var topic = options.Value.TopicFor(envelope.IsRelated);
+        if (string.IsNullOrWhiteSpace(topic) && envelope.IsRelated) return;
+        var key = envelope.IsRelated ? $"{envelope.EntityType}:{envelope.EntityId}" : envelope.EntityId ?? envelope.EventType;
+        var value = envelope.IsRelated ? envelope.Payload.GetRawText() : JsonSerializer.Serialize(envelope, JsonOptions);
         logger.LogVerbose(
             debugLoggingOptions,
-            "Publishing CMDBuild envelope to Kafka topic {Topic}, key {KafkaKey}, payload {KafkaPayload}",
+            "Publishing CMDBuild event to Kafka topic {Topic}, key {KafkaKey}, payload {PayloadBytes} byte(s)",
             topic,
             key,
-            value);
+            Encoding.UTF8.GetByteCount(value));
 
         var result = await producer.ProduceAsync(topic, new Message<string, string>
         {

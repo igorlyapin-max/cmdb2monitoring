@@ -14,22 +14,28 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '>=22.13.0 <23'
           cache: npm
-          cache-dependency-path: src/monitoring-ui-api/package-lock.json
+          cache-dependency-path: |
+            src/monitoring-ui-api/package-lock.json
+            src/cmdbdependencies2kafka/package-lock.json
 
       - name: Install .NET SDK
         run: |
           curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
           bash /tmp/dotnet-install.sh --jsonfile global.json --install-dir .dotnet
 
-      - name: Install UI dependencies
-        run: npm ci --prefix src/monitoring-ui-api
+      - name: Install Node dependencies
+        run: |
+          node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 13)) throw Error("Node >=22.13 required"); require("node:sqlite")'
+          npm ci --prefix src/cmdbdependencies2kafka
+          npm ci --prefix src/monitoring-ui-api
 
       - name: Validate Node syntax and config
         run: |
           node --check src/monitoring-ui-api/server.mjs
           node --check src/monitoring-ui-api/public/app.js
+          node --check src/cmdbdependencies2kafka/server.mjs
           BROWSER_EXECUTABLE_PATH=/usr/bin/google-chrome npm --prefix src/monitoring-ui-api test
 
       - name: Build .NET services
@@ -39,8 +45,11 @@ jobs:
           ./scripts/dotnet build src/zabbixrequests2api/zabbixrequests2api.csproj -v minimal
           ./scripts/dotnet build src/zabbixbindings2cmdbuild/zabbixbindings2cmdbuild.csproj -v minimal
           ./scripts/dotnet build tests/configvalidation/configvalidation.csproj -v minimal
+          ./scripts/dotnet build tests/dependencycontracts/dependencycontracts.csproj -v minimal
 
-      - name: Run repository validation
+      - name: Run repository validation including cmdbdependencies2kafka and dependencycontracts
+        env:
+          BROWSER_EXECUTABLE_PATH: /usr/bin/google-chrome
         run: ./scripts/test-configs.sh
 
       - name: Validate production runtime contract
@@ -50,6 +59,12 @@ jobs:
         run: |
           docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml config -q
           SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml -f deploy/compose.logging-syslog.yml config -q
+          node scripts/validate-dependencies-runtime.mjs
+
+      - name: Dependency worker image smoke (isolated, no registry push)
+        run: |
+          docker build --target gkm-runtime -f deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile -t cmdbdependencies2kafka:ci .
+          IMAGE=cmdbdependencies2kafka:ci SERVICE=cmdbdependencies2kafka EXPECTED_PROVENANCE=unverified-local ./scripts/smoke-service-image.sh
 
       - name: Validate observability contract
         run: ./scripts/validate-observability.sh

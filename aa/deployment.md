@@ -10,6 +10,7 @@
 | Workstation/Dev host | `cmdbkafka2zabbix` | `http://localhost:5081` |
 | Workstation/Dev host | `zabbixrequests2api` | `http://localhost:5082` |
 | Workstation/Dev host | `zabbixbindings2cmdbuild` | `http://localhost:5083` |
+| Workstation/Dev host | `cmdbdependencies2kafka` (опционально) | `http://127.0.0.1:5084` |
 | Workstation/Dev host | Node.js frontend/BFF `monitoring-ui-api` | `http://localhost:5090` |
 | Docker host | Kafka | host `localhost:9092`, docker network `kafka:29092` |
 | Docker host | CMDBuild | `http://localhost:8090/cmdbuild` |
@@ -28,6 +29,7 @@
 | Zabbix DB | PostgreSQL `16.13` | Внутренняя БД Zabbix; наши сервисы не подключаются напрямую |
 | .NET | SDK `10.0.203`, target `net10.0` | Сборка и запуск .NET-сервисов |
 | Node.js | `>=22` | `monitoring-ui-api` |
+| Node.js | Требование `>=22.13`, `node:sqlite` | `cmdbdependencies2kafka`, `node:22-alpine` или подготовленная база |
 
 Для test/prod допускается перенос на другие patch/minor версии только после проверки контрактов: CMDBuild REST v4/webhook, Zabbix JSON-RPC, Kafka protocol/security, catalog sync и smoke create/update/delete.
 
@@ -69,6 +71,24 @@
 | Production Zabbix | JSON-RPC API | HTTPS `:443` |
 | Production IdP / MS AD | SAML2/OAuth2 или LDAP/LDAPS | HTTPS `:443`, LDAP `:389`, LDAPS `:636` |
 | Production ELK | Log storage | HTTPS `:9200` или утвержденный порт лог-шиппера |
+
+### Профиль dependencies для Тест ИТ, Бизнес Тест и Продуктива
+
+Проверка шаблонов ниже не подтверждает конфигурацию площадки. Перед вводом в эксплуатацию выполните [проверку маршрута логов](../SYSTEM_ADMIN_GUIDE.md#зоны-ответственности) с итоговой моделью Compose. Обновляйте компоненты одновременно после завершения отправленных запросов, с резервной копией SQLite/WAL, без сброса Kafka offsets.
+
+Базовый Compose не запускает worker. Передать второй защищённый env-файл по образцу `deploy/dependencies.env.example` целиком, **не только** `--profile dependencies`: профиль запускает контейнер, а имена тем одновременно включают маршруты ingress и конвертера. ACL предварительно настроить по `maps/kafka-access-map.md`. Проверка без запуска:
+
+```bash
+docker compose --env-file deploy/production.env.example --env-file deploy/dependencies.env.example -f deploy/compose.production.yml config -q
+node scripts/validate-dependencies-runtime.mjs
+```
+
+- `deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile`: `gkm-runtime-canonical` для CI, `gkm-runtime` для локальной непроверенной сборки. Для поставки сверять digest, OCI labels и `/health`. На хосте не нужны npm и .NET SDK.
+- Для этого worker допустима подготовленная база с Node ≥22.13, npm, `node:sqlite`, `groupadd` и `useradd`, например `docker build --target gkm-runtime --build-arg NODE_RUNTIME_IMAGE=node:22-bookworm-slim -f deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile -t cmdbdependencies2kafka:local .`. На Alpine при отсутствии этих утилит требуется доступ к репозиторию пакетов для установки `shadow`. Healthcheck использует сам Node. Стадии зависимостей нужен доступ к разрешённому npm registry.
+- Один процесс UID/GID `10001:10001`. Новый том наследует права `/app/state` из образа. Для существующего тома проверить владельца и доступ на запись. SQLite создаёт схему автоматически; резервировать согласованную копию БД с учётом WAL. Не делить том между репликами. Общий каталог правил `/app/rules` подключён только для чтения.
+- Только доверенная сеть: BFF `:5090` → `http://cmdbdependencies2kafka:8080` (H1, OAPI11); Prometheus → `:8080/metrics` (M1). Не публиковать `/admin` через ingress. Для шифрования внутри сети использовать защищённый транспорт платформы. Дополнительного host port нет.
+- Доверие Docker daemon к registry `:443` проверяется отдельно от TLS Node. KafkaJS → bootstrap и advertised listeners `:9093`: доверенная база Node либо `KAFKA_SSL_CA_LOCATION` (читаемый PEM в подготовленном образе/защищённом ro-mount). Fetch → CMDBuild REST v4 `:443`: доверенная база Node. Для единого CA задать `NODE_EXTRA_CA_CERTS` в подготовленной базе. Проверка: успешная синхронизация индекса (CMDBuild), готовность consumer и прохождение контрольного события (Kafka).
+- Проверить `GET /health`, `GET /ready`, `GET /metrics` на `:8080` и структурированные логи. Профиль не включает обработку в новой БД. После настройки через BFF подтвердить `dependency_index_ready 1` и AAPI5 → AAPI6 → AAPI7/AAPI2 в журнале. При отключении сначала выключить обработку через BFF, проверить очередь, остановить worker средствами платформы и убрать второй env-файл. SQLite сохраняет настройки между запусками.
 
 ## Общие требования для Test/Prod
 

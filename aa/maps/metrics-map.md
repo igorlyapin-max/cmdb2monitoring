@@ -14,6 +14,14 @@ Prometheus выполняет pull-сбор с `GET /metrics` всех backend-�
 
 `/metrics` не заменяет `/health` и `/ready`: отсутствие scrape означает недоступность наблюдаемости, но не является проверкой доступности внешних Kafka, CMDBuild или Zabbix. Их ошибки отражаются сервисными метриками и отдельными smoke-проверками.
 
+### MC-006. Пересчёт зависимостей (M1)
+
+Только для профиля `dependencies` добавить job из `deploy/observability/prometheus/dependencies-scrape.yml`. Prometheus читает `GET http://cmdbdependencies2kafka:8080/metrics` (dev `http://127.0.0.1:5084/metrics`). Ответ HTTP 200, Prometheus text 0.0.4. Период и retention: Требует согласования. Через 3 минуты недоступности цели или отсутствия любой из четырёх серий состояния (M-023, M-042, M-043, M-045) срабатывает `Cmdb2MonitoringDependencyMetricsMissing`. Без scrape target опционального профиля тревоги нет.
+
+При `dependency_processing_enabled=1` проверяются отсутствие членства в группе 3 минуты, неготовность индекса при активном consumer 5 минут, ошибка отправки в DLQ 1 минуту и возраст активной очереди свыше 300 секунд в течение 5 минут. Согласование и пауза не увеличивают возраст активной очереди. Рост числа неуспешных задач проверяется как изменение gauge за 5 минут. `correlationId`, `recalculationId`, `attemptId`, `requestId` не являются метками.
+
+`dependency_*` не добавляют метки приложения; `job` и `instance` назначает Prometheus. Длительность отражает обработку в worker, не полное применение в Zabbix. Вне активного Kafka consumer лаг не подтверждает доступность брокера. Счётчики сбрасываются при старте процесса. Категории ошибок Kafka, длительность HTTP и build-info остаются плановыми, идентичность сборки доступна в H1.
+
 ## Правила проектирования
 
 - Counter используется для накопленных событий, gauge - для текущего состояния или величины, histogram - для длительности в секундах.
@@ -48,4 +56,29 @@ Prometheus alert rules находятся в `deploy/observability/prometheus/cm
 | M-019 | AAPI0, AAPI1, AAPI2, AAPI3, M0 | Kafka consumers | `cmdb2monitoring_queue_oldest_event_age_seconds`, gauge, секунды | `service`, `pipeline` | Возраст самого старого необработанного события в поддерживаемом pipeline | Требует alert по допустимому возрасту | Требуется реализация |
 | M-020 | OAPI4, OAPI5, OAPI6, OAPI8, OAPI9, M0 | monitoring-ui-api / cmdbkafka2zabbix / zabbixbindings2cmdbuild | `cmdb2monitoring_external_request_duration_seconds`, histogram, секунды; `cmdb2monitoring_external_requests_total`, counter, запросы | `service`, `dependency`, `operation`, `result` | Длительность и результат вызовов CMDBuild и Zabbix API | Требует alert/dashboard по SLO | Требуется реализация |
 | M-021 | M0 | Все сервисы | `cmdb2monitoring_build_info`, gauge, `1` | `service`, `version`, `revision`, `provenance` | Идентификация развернутой сборки и происхождения образа | Требует dashboard release inventory | Требуется реализация |
-| M-022 | M0 | Все сервисы | `cmdb2monitoring_service_started_at_seconds`, gauge, Unix seconds | `service` | Время старта сервиса и базовый признак доступности метрик | `Cmdb2MonitoringServiceMetricsMissing`; Grafana `Service metrics availability` | Реализовано |
+| M-022 | M0 | Сервисы M0 | `cmdb2monitoring_service_started_at_seconds`, gauge, Unix seconds | `service` | Время старта сервиса и базовый признак доступности метрик | `Cmdb2MonitoringServiceMetricsMissing`; Grafana `Service metrics availability` | Реализовано |
+| M-023 | M1 | cmdbdependencies2kafka | `dependency_index_ready`, gauge, 0/1 | Нет | Индекс готов к работе. При отключении 0 | Cmdb2MonitoringDependencyIndexNotReady | Реализовано |
+| M-024 | M1 | cmdbdependencies2kafka | `dependency_index_entities`, gauge, КЕ | Нет | Размер индекса корней | Dependency index size | Реализовано |
+| M-025 | M1 | cmdbdependencies2kafka | `dependency_index_edges`, gauge, связи | Нет | Размер обратного индекса | Dependency index size | Реализовано |
+| M-026 | M1 | cmdbdependencies2kafka | `dependency_index_age_seconds`, gauge, секунды | Нет | Возраст последней синхронизации | Dependency timings | Реализовано |
+| M-027 | M1 | cmdbdependencies2kafka | `dependency_events_total`, counter, события | Нет | Прочитанные корневые и связанные события | Dependency activity, 5m | Реализовано |
+| M-028 | M1 | cmdbdependencies2kafka | `dependency_events_merged_total`, counter, события | Нет | Объединённые изменения | Dependency activity, 5m | Реализовано |
+| M-029 | M1 | cmdbdependencies2kafka | `dependency_events_ignored_total`, counter, события | Нет | Игнорированные события | Dependency activity, 5m | Реализовано |
+| M-030 | M1 | cmdbdependencies2kafka | `dependency_cycles_total`, counter, циклы | Нет | Циклы при обходе графа | Dependency activity, 5m | Реализовано |
+| M-031 | M1 | cmdbdependencies2kafka | `dependency_queue_depth`, gauge, задачи | Нет | Активная очередь без ожидания согласования, паузы и заблокированных ими КЕ | Dependency work queues | Реализовано |
+| M-032 | M1 | cmdbdependencies2kafka | `dependency_queue_oldest_age_seconds`, gauge, секунды | Нет | Возраст старейшей задачи активной очереди, 0 при пустой очереди | Cmdb2MonitoringDependencyBacklog | Реализовано |
+| M-033 | M1 | cmdbdependencies2kafka | `dependency_recalculations_total`, counter, пересчёты | Нет | Количество выполнений обработчика | Dependency activity, 5m | Реализовано |
+| M-034 | M1 | cmdbdependencies2kafka | `dependency_recalculation_duration_seconds_sum`, counter, секунды | Нет | Суммарная длительность обработки задач | Dependency timings | Реализовано |
+| M-035 | M1 | cmdbdependencies2kafka | `dependency_recalculation_duration_seconds_count`, counter, измерения | Нет | Число замеров длительности | Dependency timings | Реализовано |
+| M-036 | M1 | cmdbdependencies2kafka | `dependency_bulk_pending`, gauge, операции | Нет | Массовые операции в состоянии pending, не количество задач | Dependency work queues | Реализовано |
+| M-037 | M1 | cmdbdependencies2kafka | `dependency_recalculations_failed`, gauge, задачи | Нет | Задачи со статусом failed в журнале | Cmdb2MonitoringDependencyFailures | Реализовано |
+| M-038 | M1 | cmdbdependencies2kafka | `dependency_inbox_depth`, gauge, события | Нет | Необработанные записи SQLite | Dependency delivery backlog | Реализовано |
+| M-039 | M1 | cmdbdependencies2kafka | `dependency_kafka_lag`, gauge, сообщения | Нет | Сумма последних offsetLag по разделам, сброс при GROUP_JOIN | Dependency delivery backlog | Реализовано |
+| M-040 | M1 | cmdbdependencies2kafka | `dependency_queue_waiting`, gauge, задачи | Нет | Задачи операций pending до явного запуска | Dependency work queues | Реализовано |
+| M-041 | M1 | cmdbdependencies2kafka | `dependency_queue_paused`, gauge, задачи | Нет | Задачи приостановленных операций paused | Dependency work queues | Реализовано |
+| M-042 | M1 | cmdbdependencies2kafka | `dependency_processing_enabled`, gauge, 0/1 | Нет | Включена обработка зависимостей | Dependency readiness and DLQ status | Реализовано |
+| M-043 | M1 | cmdbdependencies2kafka | `dependency_consumer_ready`, gauge, 0/1 | Нет | Членство в группе Kafka после GROUP_JOIN; 0 при rebalance, crash и disconnect | Cmdb2MonitoringDependencyConsumerNotReady | Реализовано |
+| M-044 | M1 | cmdbdependencies2kafka | `dependency_dlq_depth`, gauge, записи | Нет | Неотправленные записи в SQLite, не глубина Kafka topic | Dependency delivery backlog | Реализовано |
+| M-045 | M1 | cmdbdependencies2kafka | `dependency_dlq_error`, gauge, 0/1 | Нет | Ошибка записи в DLQ сохраняется до успешной публикации | Cmdb2MonitoringDependencyDlqUnavailable | Реализовано |
+| M-046 | M1 | cmdbdependencies2kafka | `dependency_dlq_failures_total`, counter, ошибки | Нет | Неудачные попытки публикации в DLQ | Dependency activity, 5m | Реализовано |
+| M-047 | M1 | cmdbdependencies2kafka | `dependency_retries_total`, counter, попытки | Нет | Повторы чтения входящих событий и ошибки отправки пересчётов | Dependency activity, 5m | Реализовано |

@@ -142,11 +142,31 @@ export function conditionExpression(condition = {}) {
   return condition?.expression ?? null;
 }
 
+export function payloadAliases(key, field) {
+  const sources = Array.isArray(field?.sources) ? field.sources : [];
+  const aliases = [field?.source, ...sources]
+    .filter(value => typeof value === 'string' && value.trim())
+    .map(value => value.trim());
+  return aliases.length ? aliases : [key.trim()];
+}
+
+// CmdbWebhookEnvelope reserves the routing discriminator except for the exact CMDBuild attribute.
+export function isWebhookTriggerKey(key) {
+  return key !== 'TriggerType' && key.toLowerCase() === 'triggertype';
+}
+
 export function validateRulesConditions(rules = {}) {
   const errors = [];
-  rejectLegacyShape(rules, '$', errors);
+  validateRuleProperties(rules, '$', errors);
   if (rules?.defaults && Object.hasOwn(rules.defaults, 'templates')) {
     errors.push('defaults.templates is not supported; declare every monitoring template in templateSelectionRules.');
+  }
+
+  for (const [key, field] of Object.entries(rules.source?.fields ?? {})) {
+    const reserved = payloadAliases(key, field).find(isWebhookTriggerKey);
+    if (reserved) {
+      errors.push(`source.fields.${key} uses reserved payload alias '${reserved}'.`);
+    }
   }
 
   for (const [collection, entries] of conditionCollections(rules)) {
@@ -225,16 +245,28 @@ function conditionCollections(rules) {
 }
 
 function validateRuleCondition(rule, path, errors) {
+  if (rule?.enabled !== undefined && typeof rule.enabled !== 'boolean') {
+    errors.push(`${path}.enabled must be boolean.`);
+  }
   validateExpression(rule?.when?.expression, `${path}.when.expression`, errors);
 }
 
 function validateProfileScopedRules(rules, errors) {
+  const names = new Map();
   for (const [index, profile] of (rules.hostProfiles ?? []).entries()) {
     const path = `hostProfiles[${index}]`;
-    validateProfileFields(profile?.when, profile, path, rules, errors);
+    const name = normalizeValue(profile?.name);
+    if (!name) {
+      errors.push(`${path}.name is required.`);
+    } else if (names.has(name)) {
+      errors.push(`${path}.name is a duplicate of hostProfiles[${names.get(name)}].name.`);
+    } else {
+      names.set(name, index);
+    }
+    validateProfileFields(profile, profile, path, rules, errors);
     if (Array.isArray(profile?.interfaces)) {
       profile.interfaces.forEach((item, i) =>
-        validateProfileFields(item?.when, profile, `${path}.interfaces[${i}]`, rules, errors));
+        validateProfileFields(item, profile, `${path}.interfaces[${i}]`, rules, errors));
     }
   }
   for (const collection of profileScopedRuleCollections) {
@@ -269,23 +301,25 @@ function validateProfileScopedRule(rule, path, rules, errors) {
     errors.push(`${path} references disabled hostProfile '${profile.name}'.`);
   }
 
-  validateProfileFields(rule.when, profile, path, rules, errors, [...fields, rule.valueField]);
+  validateProfileFields(rule, profile, path, rules, errors, fields);
 }
 
-function validateProfileFields(when, profile, path, rules, errors, selectionFields) {
-  const dependencies = new Set(conditionOperandFields(when?.expression));
-  if (!selectionFields && !dependencies.size) return;
+function validateProfileFields(rule, profile, path, rules, errors, selectionFields) {
+  const dependencies = new Set(conditionOperandFields(rule?.when?.expression));
+  const fields = new Set(selectionFields ?? conditionFields(rule?.when));
+  fields.add(rule?.valueField);
+  if (rule === profile) fields.add(profile?.zabbixHostIdField);
   for (const field of dependencies) {
     if (field.toLowerCase() !== 'code' && !Object.hasOwn(rules.source?.fields ?? {}, field)) {
       errors.push(`${path} references unknown source field '${field}' in a substitution.`);
     }
   }
-  const profileClasses = requiredProfileValues(profile.when?.expression, 'className');
+  const profileClasses = requiredProfileValues(profile?.when?.expression, 'className');
   if (selectionFields && profileClasses.length !== 1) {
     errors.push(`${path}.when.expression cannot derive exactly one CMDBuild class from hostProfile '${profile.name}'.`);
     return;
   }
-  for (const field of selectionFields ?? dependencies) {
+  for (const field of fields) {
     if (!field) continue;
     if (!dependencies.has(field) && ['eventType', 'hostProfile', 'className', 'outputProfile'].some(name => sameField(field, name))) continue;
     const sourceField = dependencies.has(field) ? rules.source?.fields?.[field] : sourceFieldRule(rules, field);
@@ -336,6 +370,7 @@ function requiredProfileValues(expression, fieldName, values = []) {
 }
 
 function sourceFieldRule(rules, fieldName) {
+  if (Object.hasOwn(rules?.source?.fields ?? {}, fieldName)) return rules.source.fields[fieldName];
   return Object.entries(rules?.source?.fields ?? {})
     .find(([field]) => sameField(field, fieldName))?.[1];
 }
@@ -415,22 +450,25 @@ function validateExpression(expression, path, errors) {
   }
 }
 
-function rejectLegacyShape(value, path, errors) {
+function validateRuleProperties(value, path, errors) {
   if (Array.isArray(value)) {
-    value.forEach((item, index) => rejectLegacyShape(item, `${path}[${index}]`, errors));
+    value.forEach((item, index) => validateRuleProperties(item, `${path}[${index}]`, errors));
     return;
   }
   if (!value || typeof value !== 'object') {
     return;
   }
   for (const [key, item] of Object.entries(value)) {
+    if (key.toLowerCase() === 'enabled' && key !== 'enabled' && path.toLowerCase() !== '$.source.fields') {
+      errors.push(`${path}.${key} must be spelled enabled.`);
+    }
     if (legacyProperties.has(key)) {
       errors.push(`${path}.${key} is not supported; use when.expression.`);
     }
     if (key === 'templatesRef' && item === 'defaults.templates') {
       errors.push(`${path}.${key} is not supported; declare every monitoring template in templateSelectionRules.`);
     }
-    rejectLegacyShape(item, `${path}.${key}`, errors);
+    validateRuleProperties(item, `${path}.${key}`, errors);
   }
 }
 
@@ -440,7 +478,7 @@ function collectConditionFields(expression, fields) {
   }
   const operator = normalizeOperator(expression.operator);
   if (groupOperators.has(operator)) {
-    (expression.items ?? []).forEach(item => collectConditionFields(item, fields));
+    if (Array.isArray(expression.items)) expression.items.forEach(item => collectConditionFields(item, fields));
   } else if (operator !== 'always' && expression.field) {
     fields.push(expression.field, ...conditionOperandFields(expression));
   }

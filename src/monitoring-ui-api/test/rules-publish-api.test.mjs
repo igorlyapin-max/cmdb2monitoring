@@ -634,6 +634,134 @@ test('Event Browser API returns a diagnostic id that is written to structured lo
   }
 });
 
+test('profile dry-run renders firstMatch from the converter interface and publish rejects ambiguous scopes', async t => {
+  const directory = await mkdtemp(join(serviceRoot, 'state', '.profile-scope-'));
+  const port = await reservePort();
+  const activeRulesPath = join(directory, 'rules.json');
+  const usersPath = join(directory, 'users.json');
+  const initial = await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'));
+  const password = 'test-local-admin-password';
+  await writeFile(activeRulesPath, initial);
+  await writeFile(usersPath, JSON.stringify({ version: 1, users: [{
+    username: 'admin', displayName: 'Test Admin', role: 'admin', password: passwordHash(password), mustChangePassword: false
+  }] }));
+  const child = startServer(port, directory, activeRulesPath, usersPath, { MONITORING_UI_HEALTH_ENDPOINTS_JSON: '[]' });
+  t.after(async () => {
+    child.kill('SIGTERM');
+    await onceExit(child);
+    await rm(directory, { recursive: true, force: true });
+  });
+  await waitForReady(port, child);
+  const login = await request(port, '/api/auth/login', { method: 'POST', body: { username: 'admin', password } });
+  assert.equal(login.status, 200);
+  const headers = { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken };
+  const post = (path, body) => request(port, '/api/rules/' + path, { method: 'POST', headers, body });
+  const rules = JSON.parse(initial);
+  rules.eventRoutingRules.find(item => item.eventType === 'create').publish = true;
+  rules.source.fields.managementDns = { cmdbPath: 'Asset.Dns', source: 'managementDns' };
+  rules.source.fields.Enabled = { cmdbPath: 'Asset.Enabled', source: 'Enabled' };
+  rules.source.fields.triggerType = { cmdbPath: 'Asset.TriggerType', source: 'TriggerType' };
+  rules.source.fields.otherIp = { cmdbPath: 'Other.Ip', source: 'otherIp' };
+  const condition = { operator: 'equals', field: 'className', value: 'Asset' };
+  const always = { expression: { operator: 'always' } };
+  const profile = {
+    name: 'asset-dns', when: { expression: condition }, priority: 10, selectionStrategies: { inventoryFields: 'firstMatch' },
+    interfaceProfileRef: 'snmp', valueField: 'managementDns', mode: 'dns',
+    interfaces: [
+      { priority: 30, when: always, valueField: 'ipAddress', mode: 'ip' },
+      { priority: 10, when: always, valueField: 'ipAddress', enabled: false },
+      { priority: 20, when: { expression: { operator: 'exists', field: 'managementDns' } } }
+    ]
+  };
+  const ipProfile = { name: 'asset-ip', when: { expression: condition }, priority: 20, valueField: 'ipAddress' };
+  rules.hostProfiles = [ipProfile, profile];
+  rules.templateSelectionRules = rules.hostProfiles.map(({ name }) => ({
+    when: { expression: { operator: 'all', items: [{ operator: 'equals', field: 'hostProfile', value: name }] } },
+    templates: [{ templateid: '10564' }]
+  }));
+  rules.inventorySelectionRules = rules.hostProfiles.flatMap(({ name }) => ['Ip', 'Dns'].map((key, priority) => ({
+    priority, when: { expression: { operator: 'all', items: [{ operator: 'equals', field: 'hostProfile', value: name }] } },
+    inventoryFields: [{ field: 'location', valueTemplate: '<#= Model.Interface.' + key + ' #>' }]
+  })));
+  const payload = { className: 'Asset', eventType: 'create', id: '5', ipAddress: '192.0.2.4',
+    managementDns: 'dns.example.test', TriggerType: 'business', triggerType: 'direct' };
+  const dry = await post('dry-run', { rules, payload });
+  assert.equal(dry.status, 200);
+  assert.deepEqual(dry.body.validation.errors, []);
+  assert.equal(dry.body.source.triggerType, 'business');
+  const withoutAttribute = await post('dry-run', { rules, payload: { ...payload, TriggerType: undefined } });
+  assert.equal(Object.hasOwn(withoutAttribute.body.source, 'triggerType'), false);
+  assert.equal(dry.body.result.interface.type, 2);
+  assert.equal(dry.body.result.interface.ip, '');
+  assert.deepEqual(dry.body.results.map(model => model.inventory.map(item => item.value)), [[payload.managementDns], [payload.ipAddress]]);
+  const explicit = await post('dry-run', { rules, payload: { ...payload, hostProfile: 'ASSET-DNS', managementDns: '' } });
+  assert.equal(explicit.body.results.length, 1);
+  assert.equal(explicit.body.result.inventory[0].value, payload.ipAddress);
+
+  await t.test('create keeps only profiles with an effective template', async () => {
+    const partial = await post('dry-run', { rules: { ...rules, templateSelectionRules: [rules.templateSelectionRules[0]] }, payload });
+    assert.deepEqual(partial.body.summary, { resultCount: 1, skipReason: null });
+    assert.equal(partial.body.result.interface.ip, payload.ipAddress);
+    assert.deepEqual(partial.body.preview, partial.body.result);
+    for (const change of [
+      { templateSelectionRules: [] },
+      { templateSelectionRules: rules.templateSelectionRules.map(rule => ({ ...rule, enabled: false })) },
+      { templateConflictRules: [{ whenTemplateIds: ['10564'], removeTemplateIds: ['10564'] }] }
+    ]) {
+      const { body } = await post('dry-run', { rules: { ...rules, ...change }, payload });
+      assert.deepEqual(body.summary, { resultCount: 0, skipReason: 'no_template_rule_matched' });
+      assert.deepEqual(body.results, []);
+      assert.equal(body.result, null);
+      assert.equal(body.preview.interface.dns, payload.managementDns);
+      assert.deepEqual(body.preview.templates, []);
+    }
+  });
+
+  await t.test('create honors suppression priority before template and profile selection', async () => {
+    const monitoringSuppressionRules = [
+      { priority: 1, name: 'disabled', enabled: false, when: always },
+      { priority: 30, name: 'later', when: always },
+      { priority: 10, name: 'maintenance', reason: 'offline', when: { expression: condition } }
+    ];
+    for (const change of [{}, { templateSelectionRules: [] }, { hostProfiles: [] }]) {
+      const { body } = await post('dry-run', { rules: { ...rules, ...change, monitoringSuppressionRules }, payload });
+      assert.deepEqual(body.summary, { resultCount: 0, skipReason: 'monitoring_suppressed:maintenance:offline' });
+      assert.deepEqual(body.results, []);
+      assert.equal(body.result, null);
+      assert.ok(body.preview);
+    }
+  });
+
+  const foreign = { operator: 'exists', field: 'otherIp' };
+  const invalid = [
+    [r => { r.source.fields.businessTrigger = { source: 'triggerType' }; }, /reserved payload alias 'triggerType'/],
+    [r => { r.source.fields.triggerType.sources = ['other', ' triggerType ']; }, /reserved payload alias 'triggerType'/],
+    [r => { r.source.fields.triggerType = { cmdbAttribute: 'TriggerType' }; }, /reserved payload alias 'triggerType'/],
+    [r => { r.source.fields.business = { source: 'TRIGGERTYPE' }; }, /reserved payload alias 'TRIGGERTYPE'/],
+    [r => { r.source.fields.triggerType.sources = ['TriggerType', ' TriGGerTYPE ']; }, /reserved payload alias 'TriGGerTYPE'/],
+    [r => { r.source.fields.triggertype = { source: ' ' }; }, /reserved payload alias 'triggertype'/],
+    [r => r.hostProfiles.push({ ...profile, name: ' ASSET-DNS ', enabled: false }), /duplicate of hostProfiles/],
+    [r => { r.hostProfiles[1].name = ' '; }, /name is required/],
+    [r => { r.hostProfiles[1].Enabled = false; }, /Enabled must be spelled enabled/],
+    [r => { r.hostProfiles[1].interfaces[0].ENABLED = false; }, /ENABLED must be spelled enabled/],
+    [r => { r.inventorySelectionRules[0].Enabled = true; }, /Enabled must be spelled enabled/],
+    [r => { r.eventRoutingRules[0].Enabled = true; }, /Enabled must be spelled enabled/],
+    [r => { r.hostProfiles[1].enabled = 'false'; }, /enabled must be boolean/],
+    [r => { r.hostProfiles[1].when.expression = { operator: 'all', items: [condition, foreign] }; }, /field 'otherIp' belongs/],
+    [r => { r.hostProfiles[1].interfaces[0].when = { expression: foreign }; }, /interfaces\[0\] field 'otherIp' belongs/],
+    [r => { r.hostProfiles[1].interfaces[0].valueField = 'otherIp'; }, /interfaces\[0\] field 'otherIp' belongs/]
+  ];
+  for (const [mutate, expected] of invalid) {
+    const candidate = structuredClone(rules);
+    mutate(candidate);
+    const result = await post('publish', { rules: candidate, expectedRevision: createHash('sha256').update(initial).digest('hex') });
+    assert.equal(result.status, 422);
+    assert.equal(result.body.error, 'rules_validation_failed');
+    assert.match(result.body.validation.errors.join('\n'), expected);
+    assert.deepEqual(await readFile(activeRulesPath), initial);
+  }
+});
+
 test('production rules starter validates as a safe no-op', async () => {
   const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-production-starter-'));
   const port = await reservePort();
@@ -828,6 +956,68 @@ function startServer(port, directory, activeRulesPath, usersPath, overrides = {}
   child.stderr.on('data', chunk => { child.output += chunk.toString(); });
   return child;
 }
+
+test('dependency API: server-owned token, viewer redaction, editor read only, admin requires CSRF', async t => {
+  const directory = await mkdtemp(join(serviceRoot, 'state', '.dependency-api-'));
+  const port = await reservePort();
+  const workerPort = await reservePort();
+  const usersPath = join(directory, 'users.json');
+  const password = 'temporary-test-password';
+  const secret = randomBytes(32).toString('hex');
+  const calls = [];
+  const starter = await readFile(join(repositoryRoot,'rules/cmdbuild-to-zabbix-host-create.production-empty.json'));
+  await writeFile(join(directory,'rules.json'),starter);
+  const worker = createServer((req,res) => {
+    calls.push([req.method, req.url, req.headers.authorization === 'Bearer ' + secret]);
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url === '/admin/status'
+      ? {available:true,settings:{enabled:false,rate:20},index:{
+        state:'disabled', entities:3, lastSync:'2026-01-01T00:00:00.000Z',
+        exclusionWarnings:['private path'], cycles:['private cycle'], error:'internal detail', cards:{private:true}
+      },candidates:[{className:'IP'}]}
+      : {ok:true}));
+  });
+  await listen(worker,workerPort);
+  await writeFile(usersPath,JSON.stringify({version:1,users:['admin','editor','viewer'].map(role => ({
+    username:role, displayName:role, role, password:passwordHash(password), mustChangePassword:false
+  }))}));
+  const server = startServer(port,directory,join(directory,'rules.json'),usersPath,{
+    DEPENDENCIES_URL:'http://127.0.0.1:' + workerPort, DEPENDENCIES_ADMIN_TOKEN:secret
+  });
+  t.after(async () => {
+    server.kill('SIGTERM');
+    await onceExit(server);
+    await close(worker);
+    await rm(directory,{recursive:true,force:true});
+  });
+  await waitForReady(port,server);
+  for (const username of ['viewer','editor','admin']) {
+    const login = await request(port,'/api/auth/login',{method:'POST',body:{username,password}});
+    assert.equal(login.status,200);
+    const cookie = login.headers.get('set-cookie');
+    const headers = {cookie,'x-csrf-token':login.body.csrfToken};
+    const status = await request(port,'/api/dependencies/status',{headers});
+    assert.equal(status.status,200);
+    assert.equal(JSON.stringify(status.body).includes(secret),false);
+    assert.equal(Boolean(status.body.candidates),username !== 'viewer');
+    if (username === 'viewer') assert.deepEqual(status.body, {
+      available:true, settings:{enabled:false}, index:{state:'disabled', entities:3, lastSync:'2026-01-01T00:00:00.000Z'}
+    });
+    const journal = await request(port,'/api/dependencies/operations?limit=10&token=test',{headers});
+    assert.equal(journal.status,username==='viewer' ? 403 : 200);
+    const write = {method:'PUT',body:{enabled:true}};
+    assert.equal((await request(port,'/api/dependencies/settings',{...write,headers:{cookie}})).status,403);
+    assert.equal((await request(port,'/api/dependencies/settings',{...write,headers})).status,username==='admin'?200:403);
+    if (username==='editor') {
+      const result = await request(port,'/api/cmdbuild/webhooks/apply',{method:'POST',headers,body:{
+        operations:[{action:'delete',desired:{id:'cmdbwebhooks2kafka-dependency-ip-delete'}}]
+      }});
+      assert.equal(result.status,403);
+    }
+  }
+  assert.equal(calls.filter(([method]) => method==='PUT').length,1);
+  assert.ok(calls.every(([,path,auth]) => auth && !path.includes('token=')));
+});
 
 async function reservePort() {
   const server = createServer();

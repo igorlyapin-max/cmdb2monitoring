@@ -27,6 +27,29 @@ public sealed record ZabbixProcessingResult(
 {
     public string? CorrelationId { get; init; }
 
+    public string? RecalculationId { get; init; }
+
+    internal string? PublicErrorCode => RecalculationId is null ? ErrorCode : DiagnosticErrorCode;
+
+    internal string? DiagnosticErrorCode => Success ? null : SafeErrorCode(ErrorCode);
+
+    // Never forward arbitrary JSON-RPC error text as a join status or Kafka header.
+    private static string SafeErrorCode(string? code) => code switch
+    {
+        "invalid_json" or "invalid_jsonrpc_payload" or "missing_jsonrpc_version" or "missing_method" or
+        "missing_request_id" or "unsupported_method" or "missing_params" or "missing_host" or
+        "missing_interfaces" or "missing_host_group" or "missing_template" or "missing_hostid" or
+        "invalid_hostid" or "missing_host_filter" or "invalid_tags" or "invalid_tag" or "invalid_host_status" or
+        "invalid_macros" or "invalid_macro" or "invalid_inventory" or "invalid_tls_connect" or
+        "invalid_tls_accept" or "invalid_tls_psk" or "invalid_host_group" or "auto_expand_disabled" or
+        "missing_template_group" or "template_conflict" or "missing_update_payload" or "missing_create_payload" or
+        "missing_host_identity" or "invalid_host_identity" or "reserved_host_tag" or "host_identity_ambiguous" or
+        "host_not_found" or "host_identity_conflict" or "host_name_conflict" or "host_lookup_failed" or
+        "invalid_host_lookup" or "invalid_host_response" or "protected_aggregate_host" or "zabbix_api_endpoint_not_configured" or
+        "zabbix_http_error" or "-32700" or "-32600" or "-32601" or "-32602" or "-32603" => code,
+        _ => "zabbix_api_error"
+    };
+
     public bool IsCreateReplay { get; private init; }
 
     internal static ZabbixProcessingResult FromCreateReplay(ZabbixRequestDocument request, string hostId, string host)
@@ -71,7 +94,8 @@ public sealed record ZabbixProcessingResult(
             ZabbixResponseJson: null,
             ProcessedAt: DateTimeOffset.UtcNow)
         {
-            CorrelationId = request?.CorrelationId
+            CorrelationId = request?.CorrelationId,
+            RecalculationId = request?.RecalculationId
         };
     }
 
@@ -90,7 +114,8 @@ public sealed record ZabbixProcessingResult(
             IsMainProfile: request.IsMainProfile,
             RulesVersion: request.RulesVersion,
             SchemaVersion: request.SchemaVersion,
-            ZabbixHostId: ReadZabbixHostId(apiResult.ResponseJson) ?? ReadRequestHostId(request),
+            ZabbixHostId: apiResult.ErrorCode == "invalid_host_response" ? null
+                : ReadZabbixHostId(apiResult.ResponseJson) ?? ReadRequestHostId(request),
             ErrorCode: apiResult.ErrorCode,
             ErrorMessage: apiResult.ErrorMessage,
             MissingHostGroups: [],
@@ -100,7 +125,8 @@ public sealed record ZabbixProcessingResult(
             ZabbixResponseJson: apiResult.ResponseJson,
             ProcessedAt: DateTimeOffset.UtcNow)
         {
-            CorrelationId = request.CorrelationId
+            CorrelationId = request.CorrelationId,
+            RecalculationId = request.RecalculationId
         };
     }
 
@@ -129,7 +155,8 @@ public sealed record ZabbixProcessingResult(
             ZabbixResponseJson: null,
             ProcessedAt: DateTimeOffset.UtcNow)
         {
-            CorrelationId = request?.CorrelationId
+            CorrelationId = request?.CorrelationId,
+            RecalculationId = request?.RecalculationId
         };
     }
 

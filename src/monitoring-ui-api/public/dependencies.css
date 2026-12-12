@@ -1,0 +1,408 @@
+/* Keep lifecycle and related-card operations in separate, keyboard-accessible views. */
+#webhooks [hidden],
+#dependencies [hidden],
+.dep-block[hidden],
+.dep-block [hidden],
+[data-dep-feedback]:empty,
+.dep-counts:empty {
+  display: none;
+}
+
+.dep-block {
+  margin: 0 0 16px;
+  padding: 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+#dependencyGeneral,
+#dependencyDetails {
+  margin-top: 20px;
+}
+
+.dep-heading,
+.dep-toolbar,
+.dep-pager,
+.dep-filters,
+.dep-tabs,
+#dependencyOperationSummary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dep-heading h2 {
+  margin: 0;
+}
+
+.dep-heading .actions,
+.dep-heading > button:last-child,
+.dep-toolbar .actions,
+#dependencyPlanCount {
+  margin-inline-start: auto;
+}
+
+#dependencyPlanCount {
+  margin: 0 auto 0 0;
+}
+
+#dependencyPlanCount .status-warn {
+  display: block;
+}
+
+.dep-muted,
+.dep-counts dt {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.dep-counts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 12px;
+  margin: 14px 0;
+  padding: 12px 0;
+  border-block: 1px solid var(--line);
+}
+
+.dep-counts > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.dep-counts dd {
+  margin: 2px 0 0;
+  font-size: 20px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.dep-badge {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 5px;
+  color: #46545b;
+  background: #edf1f3;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.dep-badge:is([data-state="enabled"], [data-state="ready"], [data-state="completed"], [data-state="applied"], [data-state="create"]) {
+  color: var(--ok);
+  background: #e5f5ec;
+}
+
+.dep-badge:is([data-state="changed"], [data-state="stale"], [data-state="paused"], [data-state="pending"], [data-state="offline"]) {
+  color: #884800;
+  background: #fff1da;
+}
+
+.dep-badge:is([data-state="error"], [data-state="failed"], [data-state="delete"]) {
+  color: var(--danger);
+  background: #feebe9;
+}
+
+.dep-badge:is([data-state="new"], [data-state="building"], [data-state="processing"], [data-state="recovering"], [data-state="update"]) {
+  color: var(--accent-strong);
+  background: #e2f3f9;
+}
+
+.dep-warning {
+  margin-top: 10px;
+  color: var(--warn);
+}
+
+.dep-warning ul {
+  max-height: 180px;
+  overflow: auto;
+}
+
+.dep-block summary,
+.dep-payload summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.dep-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.dep-check span {
+  color: var(--text);
+  margin: 0;
+}
+
+.dep-check input,
+.dep-table input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  min-height: 17px;
+  accent-color: var(--accent);
+  flex: none;
+  margin: 0;
+}
+
+#dependencyFields {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 14px 0;
+}
+
+#dependencyFields h3 {
+  margin: 16px 0 8px;
+  font-size: 14px;
+}
+
+.dep-fields {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  align-items: end;
+}
+
+.dep-fields textarea {
+  min-height: 70px;
+}
+
+.dep-tabs {
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 16px;
+}
+
+.dep-tabs button {
+  min-height: 40px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  border-bottom: 3px solid transparent;
+  font-weight: 600;
+}
+
+.dep-tabs button[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--accent);
+}
+
+.dep-tabs button:hover,
+.dep-filters button:hover {
+  background: #edf6f5;
+}
+
+.dep-toolbar,
+.dep-filters,
+#dependencyOperationSummary {
+  margin: 14px 0;
+}
+
+.dep-filters {
+  gap: 6px;
+}
+
+.dep-filters button {
+  border-color: var(--line);
+  font-size: 13px;
+  padding: 4px 10px;
+  color: var(--text);
+}
+
+.dep-filters button[aria-pressed="true"] {
+  background: #e8f3f1;
+  border-color: var(--accent);
+  color: #0b4f4b;
+}
+
+.dep-filters button span {
+  font-weight: 650;
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+#dependencySearch,
+#dependencyRoot {
+  width: min(270px, 100%);
+  appearance: auto;
+}
+
+.dep-scroll {
+  max-width: 100%;
+  margin-top: 12px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.dep-table {
+  table-layout: auto;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dep-table th,
+.dep-table td {
+  vertical-align: middle;
+  padding: 10px;
+  overflow-wrap: break-word;
+}
+
+.dep-table th {
+  background: #edf2f4;
+  white-space: nowrap;
+}
+
+#dependencyCards td {
+  overflow-wrap: anywhere;
+}
+
+.dep-table tr:last-child td {
+  border: none;
+}
+
+.dep-table tbody tr:hover,
+.dep-table tr:has(input:checked) {
+  background: #f1f9f7;
+}
+
+.dep-table td:has(> input) {
+  width: 40px;
+}
+
+.dep-stack {
+  display: grid;
+  gap: 3px;
+  min-width: 110px;
+}
+
+.dep-stack,
+.dep-payload {
+  max-width: 44ch;
+  overflow-wrap: anywhere;
+}
+
+.dep-payload pre {
+  white-space: pre-wrap;
+}
+
+.dep-payload summary {
+  color: var(--accent-strong);
+}
+
+.dep-row-actions {
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.dep-row-actions button {
+  padding: 0 8px;
+  min-height: 30px;
+}
+
+.dep-pager {
+  margin-top: 10px;
+  justify-content: flex-end;
+}
+
+.dep-empty {
+  color: var(--muted);
+  padding: 22px 0;
+  text-align: center;
+  border-block: 1px solid var(--line);
+}
+
+@media (max-width: 980px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #dependencies .view-header,
+  #webhooks .view-header,
+  #runtimeSettings .view-header {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 680px) {
+  .dep-heading .actions,
+  .dep-heading > button:last-child,
+  .dep-toolbar .actions {
+    margin-inline-start: 0;
+  }
+
+  .dep-tabs button {
+    padding-inline: 6px;
+    font-size: 13px;
+  }
+
+  .dep-table,
+  .dep-table tbody,
+  .dep-table tr,
+  .dep-table thead {
+    display: block;
+  }
+
+  .dep-table th:not(:has(input)) {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .dep-table th:has(input) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dep-table th:has(input)::after {
+    content: attr(data-caption);
+  }
+
+  .dep-table tr + tr {
+    border-top: 1px solid var(--line);
+  }
+
+  .dep-table td,
+  .dep-table td:has(> input) {
+    display: grid;
+    grid-template-columns: 37% minmax(0, 1fr);
+    gap: 8px;
+    align-items: center;
+    justify-items: start;
+    border: none;
+    width: auto;
+    padding: 5px 10px;
+    overflow-wrap: anywhere;
+  }
+
+  .dep-table td::before {
+    content: attr(data-heading);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .dep-table .dep-row-actions {
+    flex-wrap: wrap;
+  }
+
+  .dep-table td > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .dep-badge {
+    white-space: normal;
+  }
+}

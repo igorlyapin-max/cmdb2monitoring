@@ -25,5 +25,13 @@
 | EV-021 | OAPI7, OAPI10 | cmdbkafka2zabbix / monitoring-ui-api | Conversion rules reload/status verification | Information/Warning/Error | service, rules name, schemaVersion, rulesVersion, contentSha256, expectedSha256, result |
 | EV-022 | AAPI4 | zabbixrequests2api | Binding event published/skipped | Information/Warning/Error | sourceClass, sourceCardId, hostProfile, zabbixHostId, topic, reason |
 | EV-023 | OAPI9 | zabbixbindings2cmdbuild | Binding applied to CMDBuild | Information/Error | sourceClass, sourceCardId, hostProfile, bindingStatus, zabbixHostId |
+| EV-024 | L1, IF5 | cmdbdependencies2kafka | service_started, index_synchronized, index_error, index_corrupt_quarantined | Info/Basic/Error | full, cycles, classes, code |
+| EV-025 | L1, AAPI5, AAPI6 | cmdbdependencies2kafka | related_event, recalculation_sent, recalculation_failed | Basic/Warn/Verbose/Error | operationId, correlationId, recalculationId, edges, merged |
+| EV-026 | L1, OAPI11 | cmdbdependencies2kafka | admin_operation, admin_operation_failed | Info/Error | operation, operationId |
+| EV-027 | L1 | cmdbdependencies2kafka | connection_failed, log_publish_failed | Error | code для connection_failed, без секретов и исходного payload |
+| EV-028 | L1, AAPI8 | cmdbdependencies2kafka | dlq_publish_failed | Error | code=kafka_dlq_failed; запись остаётся в SQLite до успешной отправки |
+| EV-029 | L0, AAPI7 | cmdbkafka2zabbix | Published dependency conversion summary | Basic | recalculationId, topic; для сверки с AAPI2 использовать attemptId и requestIds из сводки, requestId из JSON ответа |
 
-Логи пишутся в JSON и временно публикуются в Kafka log topics для будущей доставки в ELK.
+Для dependency от `recalculation_sent` перейти по `recalculationId` к сводке AAPI7. Сверять ответы AAPI2 только для её `attemptId` и перечисленных `requestIds`. Идентификатор `requestId` из Kafka headers AAPI1 не равнозначен JSON-RPC id. Поля корреляции сообщений не подразумевают их присутствия в каждой строке лога.
+
+Логи пишутся в JSON. Для L1 обязательны stdout/stderr и внешний сбор платформы или syslog overlay. Дополнительный sink Kafka `:9093` работает при `LOGS_ENABLED=true` и подключённом транспорте. `Verbose` включается временно; идентификаторы операций не используются в метках Prometheus.

@@ -17,4 +17,9 @@ public sealed record CmdbSourceEvent(
     string? ZabbixTag,
     IReadOnlyDictionary<string, string> SourceFields,
     DateTimeOffset? ReceivedAt,
-    JsonElement Payload);
+    JsonElement Payload)
+{
+    public string? CorrelationId { get; init; }
+
+    public string? RecalculationId { get; init; }
+}

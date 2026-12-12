@@ -157,6 +157,35 @@ await Check("lost create response: retry restores binding without second create"
         && api.Writes.Count == 1 && api.GroupCalls == 2, "Write retry duplicated create");
 });
 
+foreach (var operation in new[] { "create", "update", "fallback.update", "fallback.delete" })
+{
+    await Check($"{operation}: preserve dependency IDs through retry, rewrite and refusal", async api =>
+    {
+        const string recalculationId = "aaf2d13b-ba56-433c-9eeb-fe2b4a4fa41d";
+        const string correlationId = "d2c68ccd-b925-4bee-8928-b92ad13c473d";
+        static void Join(JsonNode payload, JsonObject metadata)
+        {
+            metadata["recalculationId"] = recalculationId;
+            metadata["correlationId"] = correlationId;
+        }
+
+        if (operation == "create") api.LoseCreateResponse = true;
+        else if (operation != "fallback.update") api.Rows = [Existing()];
+        var success = await api.Process(operation, createOnMissing: true, edit: Join);
+        Expect(success.Success && success.HostProfileName == "mgmt" && success.RecalculationId == recalculationId
+            && success.CorrelationId == correlationId, "Lost dependency identifiers");
+        var write = api.Writes.Single();
+        Expect(write.RecalculationId == recalculationId && write.CorrelationId == correlationId
+            && !write.ZabbixJson.Contains(recalculationId) && !write.ZabbixJson.Contains(correlationId), "Bad mutation metadata");
+        if (operation == "create") Expect(success.IsCreateReplay, "Expected replay");
+
+        api.Rows = [Existing(tags: [Marker(Other)])];
+        var denied = await api.Process(operation, edit: Join);
+        Expect(!denied.Success && denied.ErrorCode == "host_identity_conflict" && denied.RecalculationId == recalculationId
+            && denied.CorrelationId == correlationId && denied.HostProfileName == "mgmt", "Lost rejection metadata");
+    });
+}
+
 await Check("name lookup error is not a mutation failure", async api =>
 {
     api.FailNameLookup = true;
@@ -236,7 +265,9 @@ await Check("malformed or failed lookup cannot authorize create", async api =>
     Refused(api, await api.Process("create"), "invalid_host_lookup");
     api.Rows = [new { hostid = "42", host = "actual", name = "Visible" }];
     Refused(api, await api.Process("create"), "invalid_host_lookup");
-    foreach (var json in new[] { "{}", "not json", "{\"result\":null}", "{\"result\":[{}]}", "{\"result\":[{\"hostid\":\"42\",\"host\":\"old\"}]}" })
+    foreach (var json in new[] { "{}", "not json", """{"jsonrpc":"2.0","id":17,"result":null}""",
+        """{"jsonrpc":"2.0","id":17,"result":[{}]}""",
+        """{"jsonrpc":"2.0","id":17,"result":[{"hostid":"42","host":"old"}]}""" })
     {
         api.LookupFailure = new(true, json, null, null);
         Refused(api, await api.Process("create"), "invalid_host_lookup");
@@ -245,6 +276,210 @@ await Check("malformed or failed lookup cannot authorize create", async api =>
     var failed = await api.Process("create");
     Refused(api, failed, "denied");
     Expect(failed.ErrorMessage!.Contains("host.get"), "Lookup error reported as mutation");
+});
+
+foreach (var operation in new[] { "create", "fallback.update" })
+{
+    await Check($"{operation}: every empty lookup requires a matching JSON-RPC envelope", async api =>
+    {
+        foreach (var stage in new[] { 1, 2, 3 })
+        foreach (var json in new[]
+        {
+            """{"id":17,"result":[]}""",
+            """{"jsonrpc":2.0,"id":17,"result":[]}""",
+            """{"jsonrpc":"1.0","id":17,"result":[]}""",
+            """{"jsonrpc":"2.0","result":[]}""",
+            """{"jsonrpc":"2.0","id":null,"result":[]}""",
+            """{"jsonrpc":"2.0","id":"17","result":[]}""",
+            """{"jsonrpc":"2.0","id":18,"result":[]}""",
+            """{"jsonrpc":"2.0","id":18,"id":17,"result":[]}""",
+            """{"jsonrpc":"2.0","id":17,"error":null,"result":[]}"""
+        })
+        {
+            api.Lookups.Clear();
+            api.LookupFailureAt = stage;
+            api.LookupFailure = new(true, json, null, null);
+            Refused(api, await api.Process(operation, createOnMissing: true), "invalid_host_lookup");
+            Expect(api.Lookups.Count == stage, "Wrong lookup stage");
+        }
+    });
+}
+
+await Check("lookup string IDs are case-sensitive and preserved", async api =>
+{
+    api.RpcId = "String-ID";
+    api.LookupFailure = new(true, """{"jsonrpc":"2.0","id":"string-id","result":[]}""", null, null);
+    Refused(api, await api.Process("create"), "invalid_host_lookup");
+    api.LookupFailure = null;
+    Expect((await api.Process("create")).Success && api.Writes.Single().RequestId == "String-ID", "String id lost");
+});
+
+foreach (var level in new[] { "Off", "Basic", "Verbose" })
+{
+    await Check($"{level}: writer joins dependency responses, preserves direct and protects logs", async _ =>
+    {
+        using var pipeline = new WriterPipeline(level);
+        const string create = """
+            {"jsonrpc":"2.0","id":17,"method":"host.create",
+             "cmdb2monitoring":{"identity":"v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+               "sourceClass":"private-class","hostProfile":"private-profile","sourceCardId":"private-card"},
+             "params":{"host":"private-host","groups":[{"groupid":"10"}],"templates":[{"templateid":"1"}],
+               "interfaces":[{"ip":"private-ip"}],"inventory":{"contact":"private-contact"},
+               "macros":[{"macro":"{$TOKEN}","value":"private-value","type":1}]}}
+            """;
+        const string rpcError = """{"jsonrpc":"2.0","id":17,"method":"usermacro.get","params":{}}""";
+        foreach (var (json, code) in new (string, string?)[]
+        {
+            (create, null),
+            ("""{"jsonrpc":"2.0","id":17,"method":"private-method","params":{}}""", "unsupported_method"),
+            (rpcError, "zabbix_api_error"),
+            ("""{"jsonrpc":"2.0","id":17,"method":"proxy.get","params":{}}""", "zabbix_api_error"),
+            ("""{"private-duplicate":1,"private-duplicate":2}""", "invalid_json")
+        })
+        {
+            var attemptId = Guid.NewGuid().ToString();
+            var requestId = Guid.NewGuid().ToString();
+            var response = await pipeline.Process(json, attemptId, requestId);
+            Expect(response["recalculationId"]?.ToString() == WriterPipeline.RecalculationId
+                && response["attemptId"]?.ToString() == attemptId && response["requestId"]?.ToString() == requestId
+                && response["correlationId"]?.ToString() == "private-correlation"
+                && response["hostProfile"]?.ToString() == "private-profile", "Dependency join mismatch");
+            Expect(response["success"]!.GetValue<bool>() == (code is null) && response["errorCode"]?.ToString() == code
+                && response["errorMessage"] is null && !response.ContainsKey("zabbixResponse"), "Unsafe dependency response");
+        }
+
+        var incomplete = await pipeline.Process(rpcError, Guid.NewGuid().ToString(), "private-invalid");
+        Expect(incomplete["attemptId"] is null && incomplete["requestId"] is null, "Invalid pair joined by RPC id");
+        var direct = await pipeline.Process(rpcError, Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), dependency: false);
+        Expect(!direct.ContainsKey("recalculationId") && !direct.ContainsKey("attemptId") && direct["requestId"]!.ToString() == "17"
+            && direct["errorCode"]!.ToString() == "private-code" && direct.ContainsKey("zabbixResponse"), "Direct response changed");
+        Expect(pipeline.Binding?["requestId"]?.ToString() == "17"
+            && pipeline.Binding["zabbixHostName"]?.ToString() == "private-host", "Binding contract changed");
+
+        var logs = pipeline.Logs;
+        Expect(logs.Contains("Zabbix HTTP retry") && logs.Contains("HttpRequestException")
+            && logs.Contains("Published Zabbix binding event") && logs.Contains("Skipping invalid JSON"), "Missing log coverage");
+        Expect(logs.Contains("ExtendedDebug Basic") == (level != "Off")
+            && logs.Contains("ExtendedDebug Verbose") == (level == "Verbose"), "Debug gating failed");
+        Expect(!logs.Contains("private-") && !logs.Contains(Identity) && !logs.Contains("jsonrpc")
+            && !logs.Contains("KafkaPayload") && !logs.Contains("zabbixHostName"), "Writer leaked sensitive data");
+    });
+}
+
+foreach (var method in new[] { "host.create", "host.update", "host.delete" })
+{
+    await Check($"{method}: accept only a matching, complete mutation acknowledgement", async _ =>
+    {
+        using var pipeline = new WriterPipeline("Verbose");
+        var reader = new ZabbixRequestReader();
+        var parameters = method switch
+        {
+            "host.create" => """{"host":"new"}""",
+            "host.update" => """{"hostid":"42"}""",
+            _ => """["42"]"""
+        };
+        var request = reader.Read("7", JsonSerializer.Serialize(new { jsonrpc = "2.0", method, id = 17,
+            @params = JsonNode.Parse(parameters) }));
+        foreach (var bad in new[]
+        {
+            "not JSON", "[]", "{}",
+            """{"id":17,"result":{"hostids":["42"]}}""",
+            """{"jsonrpc":2.0,"id":17,"result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"1.0","id":17,"result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"2.0","result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"2.0","id":"17","result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"2.0","id":18,"result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"2.0","id":18,"id":17,"result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"2.0","id":17,"error":null,"result":{"hostids":["42"]}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{"hostids":"42"}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{"hostids":[]}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{"hostids":[null]}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{"hostids":["0"]}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{"hostids":["-1"]}}""",
+            """{"jsonrpc":"2.0","id":17,"result":{"hostids":["42","43"]}}"""
+        })
+        {
+            pipeline.MutationResponse = bad;
+            var failure = await pipeline.Client.ExecuteAsync(request, CancellationToken.None);
+            Expect(!failure.Success && failure.ErrorCode == "invalid_host_response", $"Accepted {bad}");
+        }
+        pipeline.MutationResponse = """{"jsonrpc":"2.0","id":17,"result":{"hostids":["43"]}}""";
+        Expect((await pipeline.Client.ExecuteAsync(request, CancellationToken.None)).Success == (method == "host.create"),
+            "Wrong host ID accepted or new ID denied");
+        pipeline.MutationResponse = """{"jsonrpc":"2.0","id":17,"result":{"hostids":[42]}}""";
+        Expect((await pipeline.Client.ExecuteAsync(request, CancellationToken.None)).Success, "Matching host ID rejected");
+        pipeline.MutationResponse = """{"jsonrpc":"2.0","id":17,"error":{"code":-32602,"message":"invalid params"}}""";
+        Expect((await pipeline.Client.ExecuteAsync(request, CancellationToken.None)).ErrorCode == "-32602", "RPC error lost");
+    });
+}
+
+await Check("host.delete: all requested IDs must appear exactly once", async _ =>
+{
+    using var pipeline = new WriterPipeline("Off");
+    var request = new ZabbixRequestReader().Read("7",
+        """{"jsonrpc":"2.0","id":"op","method":"host.delete","params":["42","43"]}""");
+    foreach (var ids in new[] { new[] { "43", "42" }, ["42"], ["42", "42"], ["42", "44"] })
+    {
+        pipeline.MutationResponse = JsonSerializer.Serialize(new { jsonrpc = "2.0", id = "op", result = new { hostids = ids } });
+        Expect((await pipeline.Client.ExecuteAsync(request, CancellationToken.None)).Success == (ids[0] == "43"),
+            "Wrong delete acknowledgement");
+    }
+});
+
+await Check("malformed mutation receipt is a failure without binding or blind retry", async _ =>
+{
+    using var pipeline = new WriterPipeline("Basic") { MutationResponse = "not JSON" };
+    var receipt = await pipeline.Process("""
+        {"jsonrpc":"2.0","id":17,"method":"host.create",
+         "cmdb2monitoring":{"identity":"v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sourceClass":"CI"},
+         "params":{"host":"new","interfaces":[{}],"groups":[{"groupid":"1"}],"templates":[{"templateid":"1"}]}}
+        """, Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+    Expect(!receipt["success"]!.GetValue<bool>() && receipt["errorCode"]!.ToString() == "invalid_host_response"
+        && receipt["zabbixRequestSent"]!.GetValue<bool>() && receipt["zabbixHostId"] is null
+        && pipeline.MutationCalls == 1 && !pipeline.Output.Sent.Any(item => item.Topic == "bindings"), "False success or replay");
+});
+
+await Check("failed receipt at 10 stops the consumer before 11; restart uses Kafka position", async _ =>
+{
+    using var failed = new WriterPipeline("Basic");
+    failed.Output.FailResponse = true;
+    try
+    {
+        await failed.Consume(10, 11);
+        throw new Exception("Failed receipt did not stop consumer");
+    }
+    catch (InvalidOperationException ex) when (ex.Message.Contains("before the next Kafka offset")) { }
+    Expect(failed.Input.Closed && failed.Input.Committed.Count == 0 && failed.Input.Pending.Single().Offset.Value == 11
+        && !failed.Logs.Contains("private-receipt-failure"), "Lost or leaked failed receipt");
+    using var restarted = new WriterPipeline("Basic");
+    await restarted.Consume(10, 11);
+    Expect(restarted.Input.Committed.SequenceEqual([10L, 11L]) && restarted.Input.Closed
+        && restarted.Output.Sent.Count(item => item.Topic == "responses") == 2, "Restart skipped a receipt");
+    var config = new KafkaInputOptions { SecurityProtocol = "Plaintext" }.BuildConsumerConfig();
+    Expect(config.EnableAutoCommit == false && config.EnableAutoOffsetStore == false
+        && !new KafkaOutputOptions { Acks = "None" }.HasValidAcks(), "Unsafe offset or receipt configuration");
+});
+
+await Check("DLQ protects malformed JSON, nested secrets and exception text while retaining coordinates", async _ =>
+{
+    using var pipeline = new WriterPipeline("Verbose");
+    foreach (var json in new[]
+    {
+        """{"password":"sensitive-invalid","unterminated":""",
+        """{"jsonrpc":"2.0","id":17,"method":"proxy.get","params":{"tls_psk":"sensitive-psk","macros":[{"value":"sensitive-macro"}]}}"""
+    })
+    {
+        var receipt = await pipeline.Process(json, Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+        var letter = pipeline.Letters.Last();
+        var summary = JsonNode.Parse(letter["originalPayload"]!.GetValue<string>())!;
+        Expect(!letter.ToString().Contains("sensitive-") && !letter.ToString().Contains("private-exception")
+            && summary["redacted"]!.GetValue<bool>() && summary["sha256"]!.ToString().Length == 64
+            && letter["inputTopic"]!.ToString() == "requests" && letter["inputKey"]!.ToString() == "private-key"
+            && letter["inputOffset"]!.ToString() == receipt["input"]!["offset"]!.ToString()
+            && letter["errorCode"]!.ToString() == receipt["errorCode"]!.ToString(), "Unsafe DLQ or lost metadata");
+    }
+    Expect(pipeline.Letters.Count() == 2, "Missing DLQ message");
 });
 
 Console.WriteLine($"{passed} writer scenarios passed.");
@@ -258,6 +493,8 @@ sealed class WriterFixture : IZabbixClient
     public string? Collision { get; set; }
     public string CollisionId { get; set; } = "99";
     public ZabbixApiCallResult? LookupFailure { get; set; }
+    public int? LookupFailureAt { get; set; }
+    public object RpcId { get; set; } = 17;
     public bool LoseCreateResponse { get; set; }
     public bool FailNameLookup { get; set; }
     public List<ZabbixRequestDocument> Lookups { get; } = [];
@@ -320,7 +557,7 @@ sealed class WriterFixture : IZabbixClient
             _ => new JsonObject { ["filter"] = new JsonObject { ["host"] = new JsonArray("new") } }
         };
         edit?.Invoke(payload, metadata);
-        var json = JsonSerializer.Serialize(new { jsonrpc = "2.0", method, @params = payload, id = 17, cmdb2monitoring = metadata });
+        var json = JsonSerializer.Serialize(new { jsonrpc = "2.0", method, @params = payload, id = RpcId, cmdb2monitoring = metadata });
         var options = Options.Create(new ZabbixOptions { ValidateHostGroups = false, ValidateTemplates = false });
         var reader = new ZabbixRequestReader();
         using var worker = new KafkaZabbixRequestWorker(
@@ -366,8 +603,10 @@ sealed class WriterFixture : IZabbixClient
             else if (query.GetProperty("hostids")[0].GetString() != "42") throw new Exception("Wrong ID lookup");
             rows = Rows;
         }
-        return Task.FromResult(LookupFailure ?? new ZabbixApiCallResult(true,
-            JsonSerializer.Serialize(new { result = rows }), null, null));
+        if (LookupFailure is not null && (LookupFailureAt is null || LookupFailureAt == Lookups.Count))
+            return Task.FromResult(LookupFailure);
+        return Task.FromResult(new ZabbixApiCallResult(true,
+            JsonSerializer.Serialize(new { jsonrpc = "2.0", id = request.Id, result = rows }), null, null));
     }
 
     public Task<IReadOnlyDictionary<string, string>> GetHostGroupIdsByNameAsync(IReadOnlyCollection<string> names, CancellationToken token)

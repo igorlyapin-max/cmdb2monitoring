@@ -25,6 +25,16 @@ flowchart LR
     api -->|AAPI4 zabbix.host.bindings.* :9092| kafka
     kafka -->|zabbix.host.bindings.* :9092| bind[zabbixbindings2cmdbuild :5083]
     bind -->|OAPI9 binding write :8090| cmdb
+    wh -->|AAPI5 related :9092| kafka
+    kafka -->|AAPI0, AAPI5, AAPI7, AAPI2 :9092| dep[cmdbdependencies2kafka :5084]
+    dep -->|AAPI6 update, AAPI8 DLQ, L1 логи :9092| kafka
+    kafka -->|AAPI6 пересчёт :9092| conv
+    conv -->|AAPI7 сводка :9092| kafka
+    ui -->|OAPI11 управление, H1 ready :5084| dep
+    dep -->|OAPI12 REST GET :8090| cmdb
+    dep -->|IF5| idx[(SQLite WAL)]
+    rules -->|IF5 только чтение| dep
+    prom -->|M1 GET /metrics :5084| dep
     prom[Prometheus] -->|M0 GET /metrics :5080| wh
     prom -->|M0 GET /metrics :5081| conv
     prom -->|M0 GET /metrics :5082| api

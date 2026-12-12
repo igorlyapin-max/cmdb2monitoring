@@ -2,6 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cmdb2monitoring.local/schemas/cmdb-webhook-envelope.schema.json",
   "title": "CMDBuild webhook Kafka envelope",
+  "$defs": {
+    "uuid": { "type": "string", "description": "Nonzero UUID (D or N)", "pattern": "^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$" }
+  },
   "type": "object",
   "required": [
     "source",
@@ -11,6 +14,27 @@
     "payload"
   ],
   "additionalProperties": true,
+  "oneOf": [
+    {
+      "not": { "required": ["recalculationId"] },
+      "properties": {
+        "triggerType": { "const": "direct" },
+        "payload": { "required": ["source", "eventType", "cmdbuildEvent", "className", "id", "code"] }
+      }
+    },
+    {
+      "required": ["triggerType", "recalculationId", "entityId", "entityType", "className"],
+      "properties": {
+        "triggerType": { "const": "dependency" },
+        "eventType": { "const": "update" },
+        "recalculationId": { "$ref": "#/$defs/uuid" },
+        "correlationId": { "$ref": "#/$defs/uuid" },
+        "entityId": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+        "className": { "type": "string" },
+        "payload": { "required": ["className", "id"] }
+      }
+    }
+  ],
   "properties": {
     "source": {
       "type": "string",
@@ -40,14 +64,6 @@
     },
     "payload": {
       "type": "object",
-      "required": [
-        "source",
-        "eventType",
-        "cmdbuildEvent",
-        "className",
-        "id",
-        "code"
-      ],
       "additionalProperties": true,
       "properties": {
         "source": {
@@ -73,7 +89,7 @@
           "type": "string"
         },
         "id": {
-          "type": "string"
+          "type": ["string", "integer"]
         },
         "code": {
           "type": "string"

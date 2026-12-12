@@ -6,6 +6,7 @@
 AGENTS.md
 **/.env
 **/.env.*
+deploy/*.env
 **/secrets
 **/*.local.json
 .dotnet
@@ -16,6 +17,7 @@ AGENTS.md
 **/node_modules
 src/monitoring-ui-api/data
 src/monitoring-ui-api/state
+src/cmdbdependencies2kafka/state
 state
 reports
 rules-git-working-copy

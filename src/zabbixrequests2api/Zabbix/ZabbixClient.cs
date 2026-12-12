@@ -1,7 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Cmdb2Monitoring.Logging;
 using Microsoft.Extensions.Options;
 
@@ -24,7 +23,8 @@ public sealed class ZabbixClient(
         ZabbixRequestDocument request,
         CancellationToken cancellationToken)
     {
-        return await SendJsonRpcAsync(request.ZabbixJson, authenticated: true, cancellationToken);
+        var mutation = request.Method.ToLowerInvariant() is "host.create" or "host.update" or "host.delete";
+        return await SendJsonRpcAsync(request.ZabbixJson, authenticated: true, cancellationToken, mutation ? request : null);
     }
 
     public async Task<HashSet<string>> GetExistingHostGroupIdsAsync(
@@ -340,7 +340,8 @@ public sealed class ZabbixClient(
     private async Task<ZabbixApiCallResult> SendJsonRpcAsync(
         string requestJson,
         bool authenticated,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ZabbixRequestDocument? mutation = null)
     {
         var endpoint = options.Value.ApiEndpoint;
         if (string.IsNullOrWhiteSpace(endpoint))
@@ -348,17 +349,15 @@ public sealed class ZabbixClient(
             return ZabbixApiCallResult.Failed("zabbix_api_endpoint_not_configured", "Zabbix API endpoint is not configured.");
         }
 
-        var requestMethod = ReadJsonRpcMethod(requestJson);
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
         };
         logger.LogVerbose(
             debugLoggingOptions,
-            "Sending Zabbix JSON-RPC request to {Endpoint}, authenticated {Authenticated}, payload {ZabbixRequestJson}",
-            endpoint,
+            "Sending Zabbix JSON-RPC request, authenticated {Authenticated}, {RequestLength} characters",
             authenticated,
-            RedactSecretJsonFields(requestJson, redactResult: false));
+            requestJson.Length);
 
         if (authenticated)
         {
@@ -378,10 +377,8 @@ public sealed class ZabbixClient(
             authenticated);
         logger.LogVerbose(
             debugLoggingOptions,
-            "Zabbix API response JSON {ZabbixResponseJson}",
-            RedactSecretJsonFields(
-                responseJson,
-                redactResult: string.Equals(requestMethod, "user.login", StringComparison.OrdinalIgnoreCase)));
+            "Zabbix API response: {ResponseLength} characters",
+            responseJson.Length);
         if (!response.IsSuccessStatusCode)
         {
             return ZabbixApiCallResult.Failed(
@@ -390,7 +387,15 @@ public sealed class ZabbixClient(
                 responseJson);
         }
 
-        return ParseJsonRpcResponse(responseJson);
+        try
+        {
+            return ParseJsonRpcResponse(responseJson, mutation);
+        }
+        catch (JsonException) when (mutation is not null)
+        {
+            // A malformed acknowledgement does not establish that the write failed. Do not retry it blindly.
+            return InvalidHostResponse();
+        }
     }
 
     private async Task<string?> ResolveAuthTokenAsync(CancellationToken cancellationToken)
@@ -454,9 +459,8 @@ public sealed class ZabbixClient(
         if (!response.Success || string.IsNullOrWhiteSpace(response.ResponseJson))
         {
             logger.LogWarning(
-                "Zabbix login attempt with {LoginField} failed: {ErrorMessage}",
-                useUsernameField ? "username" : "user",
-                response.ErrorMessage ?? "<unknown>");
+                "Zabbix login attempt with {LoginField} failed",
+                useUsernameField ? "username" : "user");
             return null;
         }
 
@@ -469,88 +473,63 @@ public sealed class ZabbixClient(
         return null;
     }
 
-    private static ZabbixApiCallResult ParseJsonRpcResponse(string responseJson)
+    private static ZabbixApiCallResult ParseJsonRpcResponse(string responseJson, ZabbixRequestDocument? mutation)
     {
-        using var document = JsonDocument.Parse(responseJson);
-        if (document.RootElement.TryGetProperty("error", out var error))
+        using var document = JsonDocument.Parse(responseJson, new JsonDocumentOptions { AllowDuplicateProperties = mutation is null });
+        var root = document.RootElement;
+        if (mutation is not null && !MatchesEnvelope(root, mutation.Id)) return InvalidHostResponse();
+        if (root.TryGetProperty("error", out var error))
         {
+            if (mutation is not null && (error.ValueKind != JsonValueKind.Object || root.TryGetProperty("result", out _)))
+                return InvalidHostResponse();
             var code = ReadString(error, "code") ?? "zabbix_api_error";
             var message = ReadString(error, "message") ?? "Zabbix API returned an error.";
             var data = ReadString(error, "data");
             return ZabbixApiCallResult.Failed(code, string.IsNullOrWhiteSpace(data) ? message : $"{message}: {data}", responseJson);
         }
 
+        if (mutation is not null && !MatchesHostIds(root, mutation)) return InvalidHostResponse();
         return new ZabbixApiCallResult(true, responseJson, null, null);
     }
 
-    private static string ReadJsonRpcMethod(string json)
+    private static ZabbixApiCallResult InvalidHostResponse() => ZabbixApiCallResult.Failed(
+        "invalid_host_response", "Zabbix did not confirm the requested host mutation.");
+
+    internal static bool MatchesEnvelope(JsonElement root, JsonElement expectedId) =>
+        root.ValueKind == JsonValueKind.Object
+        && root.TryGetProperty("jsonrpc", out var version) && version.ValueKind == JsonValueKind.String
+        && version.ValueEquals("2.0")
+        && root.TryGetProperty("id", out var id) && id.ValueKind == expectedId.ValueKind
+        && (id.ValueKind switch
+        {
+            JsonValueKind.String => id.ValueEquals(expectedId.GetString()),
+            JsonValueKind.Number => id.GetRawText() == expectedId.GetRawText(),
+            _ => false
+        });
+
+    private static bool MatchesHostIds(JsonElement root, ZabbixRequestDocument request)
     {
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            return ReadString(document.RootElement, "method") ?? string.Empty;
-        }
-        catch (JsonException)
-        {
-            return string.Empty;
-        }
-    }
+        if (!root.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
+            || !result.TryGetProperty("hostids", out var ids) || ids.ValueKind != JsonValueKind.Array
+            || ids.GetArrayLength() == 0) return false;
 
-    private static string RedactSecretJsonFields(string json, bool redactResult)
-    {
-        if (string.IsNullOrWhiteSpace(json))
+        var confirmed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in ids.EnumerateArray())
         {
-            return json;
+            if (ReadScalar(value) is not { Length: > 0 } id || id[0] == '0' || !id.All(char.IsAsciiDigit)
+                || !ulong.TryParse(id, out _) || !confirmed.Add(id)) return false;
         }
 
-        try
+        return request.Method.ToLowerInvariant() switch
         {
-            var node = JsonNode.Parse(json);
-            RedactNode(node, redactResult);
-            return node?.ToJsonString(JsonOptions) ?? string.Empty;
-        }
-        catch (JsonException)
-        {
-            return "<invalid-json>";
-        }
-    }
-
-    private static void RedactNode(JsonNode? node, bool redactResult)
-    {
-        if (node is JsonObject jsonObject)
-        {
-            foreach (var property in jsonObject.ToList())
-            {
-                if (IsSecretProperty(property.Key)
-                    || redactResult && string.Equals(property.Key, "result", StringComparison.OrdinalIgnoreCase))
-                {
-                    jsonObject[property.Key] = "<redacted>";
-                    continue;
-                }
-
-                RedactNode(property.Value, redactResult: false);
-            }
-
-            return;
-        }
-
-        if (node is JsonArray jsonArray)
-        {
-            foreach (var item in jsonArray)
-            {
-                RedactNode(item, redactResult: false);
-            }
-        }
-    }
-
-    private static bool IsSecretProperty(string propertyName)
-    {
-        return string.Equals(propertyName, "password", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(propertyName, "passwd", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(propertyName, "token", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(propertyName, "apiToken", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(propertyName, "authorization", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(propertyName, "auth", StringComparison.OrdinalIgnoreCase);
+            "host.create" => confirmed.Count == 1,
+            "host.update" => confirmed.Count == 1 && ReadString(request.Params, "hostid") is { } target
+                && confirmed.Contains(target),
+            "host.delete" => request.Params.ValueKind == JsonValueKind.Array
+                && confirmed.Count == request.Params.GetArrayLength()
+                && request.Params.EnumerateArray().All(value => ReadScalar(value) is { } id && confirmed.Remove(id)),
+            _ => false
+        };
     }
 
     private static string[] ReadTemplateGroupIds(JsonElement template)

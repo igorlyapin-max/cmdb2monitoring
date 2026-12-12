@@ -42,10 +42,9 @@ public sealed class CmdbSourceFieldResolver(
                     resolvedFields.Remove(fieldName);
                     logger.LogBasic(
                         debugLoggingOptions,
-                        "Skipping CMDBuild source field {FieldName}: path {CmdbPath} does not apply to event class {ClassName}",
+                        "Skipping CMDBuild source field {FieldName}: path {CmdbPath} does not apply to event class",
                         fieldName,
-                        fieldRule.CmdbPath,
-                        FirstNonEmpty(source.ClassName, source.EntityType, "<unknown>"));
+                        fieldRule.CmdbPath);
                     continue;
                 }
 
@@ -65,20 +64,17 @@ public sealed class CmdbSourceFieldResolver(
                 {
                     logger.LogBasic(
                         debugLoggingOptions,
-                        "Resolving CMDBuild field {FieldName} through path {CmdbPath} with source value {SourceValue}",
+                        "Resolving CMDBuild field {FieldName} through path {CmdbPath}",
                         fieldName,
-                        string.IsNullOrWhiteSpace(fieldRule.CmdbPath) ? "<lookup>" : fieldRule.CmdbPath,
-                        sourceValue);
+                        string.IsNullOrWhiteSpace(fieldRule.CmdbPath) ? "<lookup>" : fieldRule.CmdbPath);
                     var resolvedValue = await ResolveFieldAsync(source, fieldName, fieldRule, sourceValue, cancellationToken);
                     if (!string.IsNullOrWhiteSpace(resolvedValue))
                     {
                         resolvedFields[fieldName] = resolvedValue;
                         logger.LogBasic(
                             debugLoggingOptions,
-                            "Resolved CMDBuild field {FieldName}: {SourceValue} -> {ResolvedValue}",
-                            fieldName,
-                            sourceValue,
-                            resolvedValue);
+                            "Resolved CMDBuild field {FieldName}",
+                            fieldName);
                     }
                     else if (isDomainPath)
                     {
@@ -98,12 +94,12 @@ public sealed class CmdbSourceFieldResolver(
                     }
 
                     logger.LogWarning(
-                        ex,
                         isDomainPath
-                            ? "Failed to resolve CMDBuild source field {FieldName} with domain path {CmdbPath}; dropping unresolved relation id"
-                            : "Failed to resolve CMDBuild source field {FieldName} with path {CmdbPath}; keeping original value",
+                            ? "Failed to resolve CMDBuild source field {FieldName} with domain path {CmdbPath} ({ErrorType}); dropping unresolved relation id"
+                            : "Failed to resolve CMDBuild source field {FieldName} with path {CmdbPath} ({ErrorType}); keeping original value",
                         fieldName,
-                        fieldRule.CmdbPath);
+                        fieldRule.CmdbPath,
+                        ex.GetType().Name);
                 }
             }
 
@@ -348,22 +344,17 @@ public sealed class CmdbSourceFieldResolver(
             && !string.Equals(source.ClassName, sourceClass, StringComparison.OrdinalIgnoreCase))
         {
             logger.LogDebug(
-                "Skipping CMDBuild domain path {CmdbPath}: source class {SourceClass} does not match event class {EventClass}",
-                rule.CmdbPath,
-                sourceClass,
-                source.ClassName);
+                "Skipping CMDBuild domain path {CmdbPath}: source class does not match event class",
+                rule.CmdbPath);
             return null;
         }
 
         var relatedCards = await GetRelatedCardsAsync(sourceClass, sourceCardId, targetClass, cancellationToken);
         logger.LogBasic(
             debugLoggingOptions,
-            "Resolved CMDBuild domain path {CmdbPath}: found {RelatedCount} related card(s) from {SourceClass}/{SourceCardId} to {TargetClass}",
+            "Resolved CMDBuild domain path {CmdbPath}: found {RelatedCount} related card(s)",
             rule.CmdbPath,
-            relatedCards.Count,
-            sourceClass,
-            sourceCardId,
-            targetClass);
+            relatedCards.Count);
         if (relatedCards.Count == 0)
         {
             return null;
@@ -838,12 +829,11 @@ public sealed class CmdbSourceFieldResolver(
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
 
         using var response = await httpClient.SendAsync(request, timeout.Token);
-        response.EnsureSuccessStatusCode();
         logger.LogVerbose(
             debugLoggingOptions,
-            "CMDBuild GET {Path} returned HTTP {StatusCode}",
-            path,
+            "CMDBuild GET returned HTTP {StatusCode}",
             (int)response.StatusCode);
+        response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         return await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
     }

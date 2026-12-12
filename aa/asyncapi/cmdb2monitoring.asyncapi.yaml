@@ -15,15 +15,16 @@ servers:
 channels:
   cmdbuild.webhooks.dev:
     x-information-flow: AAPI0
-    description: Нормализованные события CMDBuild.
+    x-additional-information-flow: AAPI6
+    description: Прямые события CMDBuild и внутренние пересчёты. В production cmdbuild.webhooks.
     publish:
       operationId: publishCmdbWebhookEvent
-      summary: cmdbwebhooks2kafka публикует CMDB event envelope
+      summary: cmdbwebhooks2kafka публикует прямые события, cmdbdependencies2kafka отправляет update корня
       message:
         $ref: '#/components/messages/CmdbWebhookEnvelope'
     subscribe:
       operationId: consumeCmdbWebhookEvent
-      summary: cmdbkafka2zabbix читает CMDB event envelope
+      summary: cmdbkafka2zabbix конвертирует, cmdbdependencies2kafka отдельно читает прямые события и исключает собственные пересчёты
       message:
         $ref: '#/components/messages/CmdbWebhookEnvelope'
   zabbix.host.requests.dev:
@@ -47,6 +48,47 @@ channels:
       summary: zabbixrequests2api публикует результат обработки
       message:
         $ref: '#/components/messages/ZabbixProcessingResponse'
+    subscribe:
+      operationId: consumeDependencyOutcome
+      summary: Сопоставление по recalculationId, attemptId и requestId из JSON, независимо от порядка доставки
+      message:
+        $ref: '#/components/messages/ZabbixProcessingResponse'
+  cmdbuild.dependencies.dev:
+    x-information-flow: AAPI5
+    description: Изменение связанной карточки без её содержимого. В production cmdbuild.dependencies.
+    publish:
+      operationId: publishRelatedCard
+      message: { $ref: '#/components/messages/RelatedCard' }
+    subscribe:
+      operationId: consumeRelatedCard
+      message: { $ref: '#/components/messages/RelatedCard' }
+  cmdbuild.dependency.results.dev:
+    x-information-flow: AAPI7
+    description: Сводка конвертации, не подтверждение Zabbix. В production cmdbuild.dependency.results.
+    publish:
+      operationId: publishDependencySummary
+      message: { $ref: '#/components/messages/DependencySummary' }
+    subscribe:
+      operationId: consumeDependencySummary
+      message: { $ref: '#/components/messages/DependencySummary' }
+  cmdbuild.dependencies.dlq.dev:
+    x-information-flow: AAPI8
+    description: Исчерпаны попытки отправки пересчёта. В production cmdbuild.dependencies.dlq.
+    publish:
+      operationId: publishDependencyFailure
+      message:
+        payload:
+          type: object
+          required: [recalculationId, reason]
+          properties:
+            recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+            reason: { type: string, example: dispatch_failed }
+  cmdbdependencies2kafka.logs.dev:
+    x-information-flow: L1
+    description: Логи worker при включённом Kafka sink. В production cmdbdependencies2kafka.logs.
+    publish:
+      operationId: publishDependencyLog
+      message: { $ref: '#/components/messages/StructuredLog' }
   zabbix.host.bindings.dev:
     x-information-flow: AAPI4
     description: События связи CMDBuild card/profile -> Zabbix hostid после успешного вызова Zabbix API.
@@ -106,6 +148,43 @@ channels:
         $ref: '#/components/messages/StructuredLog'
 components:
   messages:
+    RelatedCard:
+      payload:
+        type: object
+        additionalProperties: false
+        required: [source, triggerType, className, id, eventType, correlationId]
+        properties:
+          source: { type: string }
+          triggerType: { type: string, const: related }
+          className: { type: string, minLength: 1, maxLength: 128 }
+          id: { type: string, pattern: '^[0-9]{1,20}$' }
+          eventType: { type: string, enum: [create, update, delete] }
+          correlationId: { $ref: '#/components/schemas/DependencyUuid' }
+    DependencySummary:
+      description: >
+        Ключ recalculationId. Первая корректная сводка фиксирует attemptId для пересчёта.
+        Учитываются только ответы этой попытки с указанными requestIds, каждый один раз.
+      headers:
+        type: object
+        required: [recalculationId, correlationId]
+        properties:
+          recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+          correlationId: { $ref: '#/components/schemas/DependencyUuid' }
+      payload:
+        type: object
+        additionalProperties: false
+        required: [recalculationId, correlationId, attemptId, requestIds, published, skipped, reasons]
+        properties:
+          recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+          correlationId: { $ref: '#/components/schemas/DependencyUuid' }
+          attemptId: { $ref: '#/components/schemas/DependencyUuid' }
+          requestIds: { type: array, uniqueItems: true, items: { $ref: '#/components/schemas/DependencyUuid' } }
+          published: { type: integer, minimum: 0, description: 'Строго равно requestIds.length, включая 0; несовпадение отклоняется.' }
+          skipped: { type: integer, minimum: 0 }
+          reasons: { type: array, uniqueItems: true, items: { type: string, pattern: '^[a-z_]{1,64}$' } }
+        if: { properties: { published: { const: 0 } } }
+        then: { properties: { requestIds: { maxItems: 0 } } }
+        else: { properties: { requestIds: { minItems: 1 } } }
     CmdbWebhookEnvelope:
       name: CmdbWebhookEnvelope
       title: CMDB webhook envelope
@@ -125,10 +204,24 @@ components:
     ZabbixJsonRpcRequest:
       name: ZabbixJsonRpcRequest
       title: Zabbix JSON-RPC request
+      description: >
+        Для dependency обязательны заголовки recalculationId и correlationId из metadata,
+        hostProfile, новый attemptId на каждую конвертацию (включая replay) и уникальный
+        requestId на каждую публикацию. Последние два UUID не входят в JSON-RPC.
       contentType: application/json
       headers:
         type: object
+        if: { required: [recalculationId] }
+        then:
+          required: [correlationId, attemptId, requestId, hostProfile]
+          properties: { correlationId: { $ref: '#/components/schemas/DependencyUuid' } }
+        else:
+          not: { anyOf: [{ required: [attemptId] }, { required: [requestId] }] }
         properties:
+          recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+          attemptId: { $ref: '#/components/schemas/DependencyUuid' }
+          requestId: { $ref: '#/components/schemas/DependencyUuid' }
+          hostProfile: { type: string }
           correlationId:
             type: string
       payload:
@@ -136,10 +229,15 @@ components:
     ZabbixProcessingResponse:
       name: ZabbixProcessingResponse
       title: Zabbix processing response
+      description: >
+        Для dependency ключ recalculationId. Пара attemptId и requestId переносится из
+        заголовков запроса в JSON ответа. Без валидной пары ответ не является квитанцией.
       contentType: application/json
       headers:
         type: object
         properties:
+          recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+          hostProfile: { type: string }
           correlationId:
             type: string
       payload:
@@ -183,9 +281,27 @@ components:
       payload:
         $ref: '#/components/schemas/StructuredLog'
   schemas:
+    DependencyUuid:
+      type: string
+      description: Ненулевой UUID в формате D или N.
+      pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$'
     CmdbWebhookEnvelope:
       type: object
       required: [source, eventType, correlationId, receivedAt, payload]
+      oneOf:
+        - not: { required: [recalculationId] }
+          properties:
+            triggerType: { const: direct }
+            payload: { required: [source, eventType, cmdbuildEvent, className, id, code] }
+        - required: [triggerType, recalculationId, entityType, entityId, className]
+          properties:
+            triggerType: { const: dependency }
+            eventType: { const: update }
+            recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+            correlationId: { $ref: '#/components/schemas/DependencyUuid' }
+            entityId: { type: string, pattern: '^[0-9]{1,20}$' }
+            className: { type: string }
+            payload: { required: [className, id] }
       properties:
         source:
           type: string
@@ -206,7 +322,6 @@ components:
           format: date-time
         payload:
           type: object
-          required: [source, eventType, cmdbuildEvent, className, id, code]
           additionalProperties: true
           description: >
             Плоский payload webhook. Для reference/lookup/domain source fields значение
@@ -224,7 +339,7 @@ components:
             className:
               type: string
             id:
-              type: string
+              type: [string, integer]
             code:
               type: string
             ip_address:
@@ -264,7 +379,13 @@ components:
         cmdb2monitoring:
           type: object
           description: Внутренняя metadata для lifecycle/fallback, перед вызовом Zabbix API удаляется.
+          if: { required: [recalculationId] }
+          then:
+            required: [correlationId, hostProfile]
+            properties: { correlationId: { $ref: '#/components/schemas/DependencyUuid' } }
+          not: { anyOf: [{ required: [attemptId] }, { required: [requestId] }] }
           properties:
+            recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
             eventType:
               type: string
             correlationId:
@@ -385,29 +506,39 @@ components:
     ZabbixProcessingResponse:
       type: object
       required: [source, success, method, processedAt, input, missing]
+      if: { required: [recalculationId] }
+      then:
+        required: [correlationId, attemptId, requestId, hostProfile]
+        properties:
+          correlationId: { $ref: '#/components/schemas/DependencyUuid' }
+          requestId: { $ref: '#/components/schemas/DependencyUuid' }
+          errorMessage: { type: 'null' }
+        not: { required: [zabbixResponse] }
+      else: { not: { required: [attemptId] } }
       properties:
+        recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
+        attemptId: { $ref: '#/components/schemas/DependencyUuid' }
+        hostProfile: { type: [string, 'null'] }
         source:
           type: string
           const: zabbixrequests2api
         correlationId:
-          type: string
-          nullable: true
+          type: [string, 'null']
         success:
           type: boolean
         method:
           type: string
         entityId:
-          type: string
+          type: [string, 'null']
         requestId:
-          type: string
+          type: [string, 'null']
+          description: UUID из заголовка для dependency; строковое представление JSON-RPC id или null для direct.
         host:
-          type: string
+          type: [string, 'null']
         errorCode:
-          type: string
-          nullable: true
+          type: [string, 'null']
         errorMessage:
-          type: string
-          nullable: true
+          type: [string, 'null']
         zabbixRequestSent:
           type: boolean
         processedAt:
@@ -527,6 +658,7 @@ components:
           nullable: true
         originalPayload:
           type: string
+          description: Для zabbixrequests2api это JSON-строка с redacted=true, byteCount и sha256, а не исходная команда.
         rulesVersion:
           type: string
           nullable: true

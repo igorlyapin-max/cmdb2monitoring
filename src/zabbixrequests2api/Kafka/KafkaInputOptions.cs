@@ -24,6 +24,7 @@ public sealed class KafkaInputOptions : KafkaClientOptions
             SecurityProtocol = GetSecurityProtocol(),
             AutoOffsetReset = GetAutoOffsetReset(),
             EnableAutoCommit = EnableAutoCommit,
+            EnableAutoOffsetStore = false,
             EnablePartitionEof = false
         };
 

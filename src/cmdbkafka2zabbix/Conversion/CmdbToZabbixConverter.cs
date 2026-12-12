@@ -45,6 +45,7 @@ public sealed class CmdbToZabbixConverter(
         }
 
         var results = new List<ZabbixConversionResult>();
+        var namedMutations = new List<(int Index, string Host)>();
         var profiles = ResolveHostProfiles(source, rules);
         foreach (var profile in profiles)
         {
@@ -111,33 +112,42 @@ public sealed class CmdbToZabbixConverter(
             }
 
             var request = await templateRenderer.RenderAsync(templateLines, model, cancellationToken, templateName);
-            request = EnrichCmdb2MonitoringMetadata(request, model, rules, isMainProfile);
-            if (profile.HostNaming is not null || !rules.RenameExistingHosts || !validNames)
+            var document = EnrichCmdb2MonitoringMetadata(request, model, rules, isMainProfile);
+            var metadata = document["cmdb2monitoring"]!.AsObject();
+            if (profile.HostNaming is not null)
+                metadata["configuredHostNaming"] = true;
+            if (!rules.RenameExistingHosts || !validNames)
             {
-                var document = JsonNode.Parse(request)!.AsObject();
-                if (profile.HostNaming is not null)
-                    document["cmdb2monitoring"]!["configuredHostNaming"] = true;
-                if ((!rules.RenameExistingHosts || !validNames) && string.Equals(methodName, "host.update", StringComparison.OrdinalIgnoreCase) && document["params"] is JsonObject update)
+                if (string.Equals(methodName, "host.update", StringComparison.OrdinalIgnoreCase) && document["params"] is JsonObject update)
                 {
                     update.Remove("host");
                     update.Remove("name");
                 }
-                if ((!rules.RenameExistingHosts || !validNames) && document["cmdb2monitoring"]?["fallbackUpdateParams"] is JsonObject fallbackUpdate)
+                if (metadata["fallbackUpdateParams"] is JsonObject fallbackUpdate)
                 {
                     fallbackUpdate.Remove("host");
                     fallbackUpdate.Remove("name");
                 }
-                request = document.ToJsonString();
             }
 
-            using (JsonDocument.Parse(request))
+            // A lookup filter or diagnostic host is not a proposed rename.
+            if (profiles.Count > 1)
             {
+                var mutationHost = methodName switch
+                {
+                    "host.create" or "host.update" => document["params"]?["host"],
+                    "host.get" when fallbackForMethod == "host.update" =>
+                        metadata["fallbackUpdateParams"]?["host"] ?? metadata["fallbackCreateParams"]?["host"],
+                    _ => null
+                };
+                if (mutationHost?.GetValue<string>() is { Length: > 0 } host)
+                    namedMutations.Add((results.Count, host));
             }
 
             results.Add(new ZabbixConversionResult(
                 ShouldPublish: true,
                 Key: BuildKafkaKey(source, model),
-                Value: request,
+                Value: document.ToJsonString(),
                 Method: methodName,
                 EntityId: source.EntityId,
                 EventType: source.EventType,
@@ -152,15 +162,14 @@ public sealed class CmdbToZabbixConverter(
             return [ZabbixConversionResult.Skipped(source, method, "no_host_profile_matched")];
         }
 
-        if (profiles.Count > 1 && route.Method != "host.delete")
+        foreach (var group in namedMutations.GroupBy(item => item.Host, StringComparer.OrdinalIgnoreCase)
+                     .Where(group => group.Count() > 1))
         {
-            var conflicts = results.Where(result => result.ShouldPublish && !string.IsNullOrWhiteSpace(result.Host)
-                    && (result.Method == "host.create" || rules.RenameExistingHosts && result.Method is "host.update" or "host.get"))
-                .GroupBy(result => result.Host, StringComparer.OrdinalIgnoreCase)
-                .Where(group => group.Count() > 1).SelectMany(group => group).ToHashSet();
-            return results.Select(result => conflicts.Contains(result)
-                ? ZabbixConversionResult.Skipped(source, result.Method, "host_name_profile_conflict", result.ProfileName)
-                : result).ToArray();
+            foreach (var (index, _) in group)
+            {
+                var result = results[index];
+                results[index] = ZabbixConversionResult.Skipped(source, result.Method, "host_name_profile_conflict", result.ProfileName);
+            }
         }
         return results;
     }
@@ -468,7 +477,7 @@ public sealed class CmdbToZabbixConverter(
         return IsMainProfile(profile) ? source.ZabbixHostId : null;
     }
 
-    private string EnrichCmdb2MonitoringMetadata(
+    private JsonObject EnrichCmdb2MonitoringMetadata(
         string requestJson,
         ZabbixHostCreateModel model,
         ConversionRulesDocument rules,
@@ -504,7 +513,7 @@ public sealed class CmdbToZabbixConverter(
             metadata["identity"] = "v1:" + Convert.ToHexString(SHA256.HashData(key)).ToLowerInvariant();
         }
 
-        return root.ToJsonString();
+        return root;
     }
 
     private static void WriteMetadata(JsonObject metadata, string name, string? value)

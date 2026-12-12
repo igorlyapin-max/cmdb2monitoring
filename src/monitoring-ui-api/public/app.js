@@ -30,6 +30,7 @@ import {
   buildCmdbuildWebhookOperations as buildCmdbuildWebhookOperationsFromRequirements,
   buildDesiredCmdbuildWebhooks as buildDesiredCmdbuildWebhooksFromRequirements,
   buildWebhookRequirements,
+  isDependencyWebhook,
   sourceFieldsForRule,
   webhookEventsForRules
 } from './lib/webhook-logic.js';
@@ -48,6 +49,7 @@ import { resolveStrategy, strategyErrors, strategyTies, strategyTypes, strategyW
 import { ipv4Operators, isIPv4Operator } from './lib/ipv4-set.js';
 import { defaultHostNamePattern, hostNameFields } from './lib/host-naming.js';
 import { bindAttributeEditor, mapAttributeTokens } from './lib/host-name-editor.js';
+import { createDependenciesUi, dependencyLabels } from './lib/dependencies.js';
 
 const state = {
   currentRules: null,
@@ -133,9 +135,9 @@ const helpShowDelayMs = 900;
 const largeMappingSectionLimit = 500;
 const roleViews = {
   viewer: ['dashboard', 'events', 'eventRoutes', 'about', 'help'],
-  editor: ['dashboard', 'events', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'about', 'help'],
-  admin: ['dashboard', 'events', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help'],
-  administrator: ['dashboard', 'events', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help']
+  editor: ['dashboard', 'events', 'dependencies', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'about', 'help'],
+  admin: ['dashboard', 'events', 'dependencies', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help'],
+  administrator: ['dashboard', 'events', 'dependencies', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help']
 };
 const managedWebhookPrefix = 'cmdbwebhooks2kafka-';
 const sessionIndicatorDefinitions = [
@@ -302,6 +304,7 @@ const zabbixExtensionDefinitions = [
 ];
 const translations = {
   ru: {
+    ...dependencyLabels('ru'),
     'login.title': 'Вход',
     'login.language': 'Язык интерфейса',
     'login.idp': 'Войти через IdP',
@@ -372,7 +375,11 @@ const translations = {
     'credentials.username': 'Логин',
     'credentials.password': 'Пароль',
     'credentials.save': 'Запомнить на сессию',
-    'mapping.referenceWarning': 'Изменения связанной карточки не запускают мониторинг автоматически. Для повторного чтения атрибутов reference/domain измените исходную карточку КЕ.',
+    'mapping.referenceWarning': 'По умолчанию атрибуты reference/domain перечитываются при изменении исходной карточки. Для автоматического пересчёта по связанной карточке нужны включённый пересчёт, индекс зависимостей и webhook одобренного класса.',
+    'help.dependencies.1': 'Пересчёт зависимостей выключен по умолчанию. Администратор может синхронизировать список связанных классов на панели без построения индекса.',
+    'help.dependencies.2': 'В разделе «Настройка webhooks» проверьте пути и корневые классы. Новый или изменённый класс требует решения администратора.',
+    'help.dependencies.3': 'Включите пересчёт в разделе «Общее». На вкладке «Webhook зависимостей» сравните план с CMDBuild и подтвердите применение. Удаление подтверждается отдельно.',
+    'help.dependencies.4': 'Состояние индекса, циклы и предупреждения об исключениях видны на панели. Журнал пересчётов доступен редактору и администратору. Только администратор управляет операциями и сохраняет параметры пересчёта в Runtime-настройках.',
     'mapping.loadingData': 'загрузка данных',
     'mapping.loadingLightZabbix': 'Загрузка легкого Zabbix catalog',
     'mapping.loadingLightZabbixMeta': 'CMDBuild и Conversion Rules уже доступны; полный Zabbix catalog не загружается в управление правилами конвертации',
@@ -1225,6 +1232,7 @@ const translations = {
     'tooltip.tableColumn': 'Колонка таблицы "{label}".'
   },
   en: {
+    ...dependencyLabels('en'),
     'login.title': 'Login',
     'login.language': 'Interface language',
     'login.idp': 'Sign in with IdP',
@@ -1295,7 +1303,11 @@ const translations = {
     'credentials.username': 'Login',
     'credentials.password': 'Password',
     'credentials.save': 'Remember for session',
-    'mapping.referenceWarning': 'Changes to a related card do not trigger monitoring. Update the source card to read reference or domain attributes again.',
+    'mapping.referenceWarning': 'By default, reference and domain attributes are read again when the source card changes. Automatic recalculation on related card changes requires recalculation to be enabled, a dependency index and a webhook for the approved class.',
+    'help.dependencies.1': 'Dependency recalculation is off by default. An administrator can sync related classes from the dashboard without building the index.',
+    'help.dependencies.2': 'Review paths and root classes under Webhook settings. Each new or changed class needs an administrator decision.',
+    'help.dependencies.3': 'Enable recalculation in General. On the Dependency webhooks tab, compare the plan with CMDBuild and confirm the changes. Confirm deletions separately.',
+    'help.dependencies.4': 'The dashboard shows index status, cycles and exclusion warnings. Editors and administrators can view the recalculation journal. Only administrators can manage operations or save recalculation parameters in Runtime settings.',
     'mapping.loadingData': 'loading data',
     'mapping.loadingLightZabbix': 'Loading lightweight Zabbix catalog',
     'mapping.loadingLightZabbixMeta': 'CMDBuild and Conversion Rules are already available; the full Zabbix catalog is not loaded in Conversion Rules Management',
@@ -2154,7 +2166,7 @@ const viewDescriptions = {
     events: 'Показывает используемые Kafka-топики и последние сообщения выбранного топика.',
     systemAudit: 'Готовит CMDBuild model для аудита постановки на мониторинг и запускает быстрый read-only аудит расхождений CMDBuild/Zabbix.',
     profiles: 'Создает, изменяет и удаляет monitoring profiles. Профиль задает CMDBuild-класс и адресный leaf для отдельного жизненного цикла Zabbix host.',
-    webhooks: 'Пользоваться этим пунктом не обязательно: можно самостоятельно настроить webhooks в CMDBuild или использовать webhook-файлы, которые сохраняются при сохранении файла конвертации. Здесь можно загрузить текущие CMDBuild webhooks, построить план create/update/delete по rules и явно загрузить выбранные операции в CMDBuild. Отсутствующие payload-поля, необходимые rules, показываются до применения плана. Undo/Redo не откатывают уже выполненную загрузку конфигурации в CMDBuild.',
+    webhooks: 'Webhook объектов мониторинга и связанных карточек применяются в CMDBuild раздельно. Отмена в редакторе не откатывает применённые изменения.',
     cmdbuild: 'Административные операции CMDBuild: массовое изменение lookup-атрибута карточек и просмотр загруженного cache при диагностике.',
     authSettings: 'Управляет режимом авторизации: локальная, MS AD или IdP. В IdP режиме MS AD используется для сопоставления групп с ролями.',
     runtimeSettings: 'Содержит runtime-настройки подключений, хранилище аудита, Zabbix API key и Kafka Events.',
@@ -2167,7 +2179,7 @@ const viewDescriptions = {
     events: 'Shows configured Kafka topics and the latest messages from the selected topic.',
     systemAudit: 'Prepares the CMDBuild model for monitoring audit and runs read-only quick discrepancy checks between CMDBuild and Zabbix.',
     profiles: 'Creates, edits, and deletes monitoring profiles. A profile defines the CMDBuild class and address leaf for a separate Zabbix host lifecycle.',
-    webhooks: 'Using this page is optional: webhooks can be configured manually in CMDBuild, or operators can use the webhook files saved with the conversion rules file. This page loads current CMDBuild webhooks, builds a create/update/delete plan from rules, and explicitly loads selected operations into CMDBuild. Missing payload fields required by rules are shown before applying the plan. Undo/Redo does not roll back configuration already loaded into CMDBuild.',
+    webhooks: 'Monitored object and related card webhooks are applied separately in CMDBuild. Undo in the editor does not reverse applied changes.',
     cmdbuild: 'CMDBuild administration operations: bulk lookup changes for cards and loaded cache inspection for diagnostics.',
     authSettings: 'Manages authorization mode: local, MS AD, or IdP. In IdP mode, MS AD is used for group-to-role mapping.',
     runtimeSettings: 'Contains runtime connection settings, audit storage, Zabbix API key, and Kafka Events.',
@@ -2176,6 +2188,20 @@ const viewDescriptions = {
     help: 'Contains help for UI sections, Conversion Rules Management, and settings.'
   }
 };
+
+const dependencies = createDependenciesUi({
+  api, el, t, tf, setActionStatus, currentRole, canView,
+  navigate: view => {
+    if (canView(view) && canLeaveCurrentView(view)) showView(view);
+  },
+  loadLifecycle: async () => {
+    if (!state.webhooksLoaded) await loadCmdbuildWebhooks();
+  },
+  webhookTarget: async () => {
+    await loadRuntimeCapabilities();
+    return configuredCmdbuildWebhookTargetUrl();
+  }
+});
 
 initializeLanguage();
 applyLanguage();
@@ -2215,6 +2241,9 @@ function bindNavigation() {
       }
 
       showView(button.dataset.view);
+      if (button.dataset.view === 'webhooks') {
+        await dependencies.loadLifecycleTab();
+      }
       if (['profiles', 'mapping'].includes(button.dataset.view) && !state.mappingLoaded) {
         await requestMappingLoad(button.dataset.view);
       }
@@ -2228,9 +2257,6 @@ function bindNavigation() {
         $('#controlSource').value = 'saved';
         $('#controlSource option[value="draft"]').disabled = !state.mappingLoaded || !state.mappingDraftRules;
         resetRuleControl();
-      }
-      if (button.dataset.view === 'webhooks' && !state.webhooksLoaded) {
-        await loadCmdbuildWebhooks();
       }
       if (button.dataset.view === 'runtimeSettings') {
         await loadRuntimeSettings();
@@ -2251,7 +2277,7 @@ function bindNavigation() {
   });
 
   window.addEventListener('beforeunload', event => {
-    if (!state.runtimeSettingsDirty && !state.gitSettingsDirty && !mappingDraftDiffersFromActiveRules()) {
+    if (!dependencies.dirty() && !state.runtimeSettingsDirty && !state.gitSettingsDirty && !mappingDraftDiffersFromActiveRules()) {
       return;
     }
     event.preventDefault();
@@ -2376,6 +2402,7 @@ function showView(viewId) {
   $$('.nav-item[data-view]').forEach(item => item.classList.toggle('active', item.dataset.view === targetView));
   $$('.view').forEach(view => view.classList.toggle('active', view.id === targetView));
   updateViewDescription(targetView);
+  dependencies.onView(targetView);
   syncQueueMonitorPolling();
 }
 
@@ -2383,7 +2410,7 @@ function canLeaveCurrentView(nextView) {
   const activeView = $('.view.active')?.id ?? '';
   const guards = {
     runtimeSettings: {
-      dirty: state.runtimeSettingsDirty,
+      dirty: state.runtimeSettingsDirty || dependencies.dirty(),
       confirmKey: 'settings.runtimeUnsavedConfirm',
       status: () => setRuntimeSettingsStatus('settings.runtimeStatusDirty', 'warning'),
       toastKey: 'settings.runtimeStatusDirty'
@@ -2552,6 +2579,8 @@ function applyLanguage() {
   $$('[data-i18n-placeholder]').forEach(node => {
     node.placeholder = t(node.dataset.i18nPlaceholder);
   });
+  $$('[data-i18n-aria]').forEach(node => node.setAttribute('aria-label', t(node.dataset.i18nAria)));
+  dependencies.localize();
   $$('[data-help-key]').forEach(node => {
     setHelp(node, t(node.dataset.helpKey));
   });
@@ -3007,6 +3036,7 @@ function renderAuth(status) {
 }
 
 async function loadDashboard() {
+  void dependencies.refresh();
   const [health] = await Promise.all([
     api('/api/services/health'),
     loadQueueMonitor({ allowStaleOnError: true })
@@ -4882,7 +4912,7 @@ async function publishSharedRules(statusSelector) {
 
 async function loadCmdbuildWebhooks() {
   const result = await api('/api/cmdbuild/webhooks');
-  state.webhooksCurrent = result.items ?? [];
+  state.webhooksCurrent = (result.items ?? []).filter(hook => !isDependencyWebhook(hook));
   state.webhooksOperations = [];
   state.webhooksRequirements = [];
   state.webhooksHistory = [];
@@ -4906,7 +4936,7 @@ async function analyzeCmdbuildWebhooks() {
   );
   if (!state.webhooksLoaded) {
     const result = await api('/api/cmdbuild/webhooks');
-    state.webhooksCurrent = result.items ?? [];
+    state.webhooksCurrent = (result.items ?? []).filter(hook => !isDependencyWebhook(hook));
     state.webhooksLoaded = true;
     setSessionIndicator('webhooks', 'loaded', 'sessionTraffic.loaded');
   }
@@ -5464,6 +5494,10 @@ function applyWebhookEditDialog() {
     return;
   }
 
+  if (isDependencyWebhook(edited)) {
+    $('#webhookEditError').textContent = t('dep.reserved');
+    return;
+  }
   if (!edited.code) {
     $('#webhookEditError').textContent = tf('webhooks.invalidJson', {
       message: 'code is required'
@@ -14674,7 +14708,7 @@ async function buildWebhookArtifactForGitExport(rules) {
   }
   if (!state.webhooksLoaded) {
     const result = await api('/api/cmdbuild/webhooks');
-    state.webhooksCurrent = result.items ?? [];
+    state.webhooksCurrent = (result.items ?? []).filter(hook => !isDependencyWebhook(hook));
     state.webhooksLoaded = true;
     setSessionIndicator('webhooks', 'loaded', 'sessionTraffic.loaded');
   }

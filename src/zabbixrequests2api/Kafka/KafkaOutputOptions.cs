@@ -22,6 +22,7 @@ public sealed class KafkaOutputOptions : KafkaClientOptions
     {
         var config = new ProducerConfig
         {
+            AllowAutoCreateTopics = false,
             BootstrapServers = BootstrapServers,
             ClientId = ClientId,
             SecurityProtocol = GetSecurityProtocol(),
@@ -38,7 +39,8 @@ public sealed class KafkaOutputOptions : KafkaClientOptions
 
     public bool HasValidAcks()
     {
-        return Enum.TryParse<Acks>(Acks, ignoreCase: true, out _);
+        return Enum.TryParse<Acks>(Acks, ignoreCase: true, out var acks)
+            && acks is Confluent.Kafka.Acks.Leader or Confluent.Kafka.Acks.All;
     }
 
     private Acks GetAcks()

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildDependencyWebhookOperations,
   buildCmdbuildWebhookOperations as buildCmdbuildWebhookOperationsImpl,
   buildWebhookRequirements,
   webhookDiffFields
@@ -82,6 +83,85 @@ function currentNamespacedUpdateWebhook(body = {}) {
     code: 'cmdbwebhooks2kafka-zabbix-host-class-update'
   };
 }
+
+test('dependency hooks never enter normal plans and require an explicit matching owner', () => {
+  const status = {
+    available: true, settings: { enabled: true }, index: { state: 'ready' },
+    candidates: [{ className: 'Network', status: 'enabled', enabled: true }]
+  };
+  const plan = items => buildDependencyWebhookOperations(status, items, { defaultUrl: defaultWebhookUrl });
+  const hooks = plan([]).map(operation => operation.desired);
+  assert.deepEqual(hooks.map(item => item.eventType).sort(), ['create', 'delete', 'update']);
+  assert.ok(hooks.every(item => item.url === defaultWebhookUrl && item.body.triggerType === 'related'));
+  assert.deepEqual(plan([...hooks, currentNamespacedUpdateWebhook()]), []);
+  const normal = buildCmdbuildWebhookOperations(baseRules(), catalog, hooks);
+  assert.ok(normal.every(item => !item.code.startsWith('cmdbwebhooks2kafka-dependency-')));
+  const foreign = { ...hooks[0], body: { managedIdentifier: 'different-owner' } };
+  assert.throws(() => plan([foreign]), /dependency_code_conflict/);
+  const drift = structuredClone(hooks);
+  drift[1].body.extra = 'must not survive';
+  const updates = plan(drift);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].action, 'update');
+  assert.deepEqual(updates[0].desired.body, hooks[1].body);
+  status.candidates[0].status = 'changed';
+  assert.deepEqual(plan(hooks), []);
+  status.candidates[0].status = 'unused';
+  status.candidates[0].enabled = false;
+  const deletes = plan([...hooks, currentNamespacedUpdateWebhook()]);
+  assert.equal(deletes.length, 3);
+  assert.ok(deletes.every(op => op.action === 'delete' && !op.selected));
+  assert.deepEqual(plan([foreign]), []);
+  status.settings.enabled = false;
+  status.candidates = [];
+  assert.deepEqual(plan(hooks), []);
+  status.available = false;
+  assert.throws(() => plan(hooks), /dependency_status_unavailable/);
+});
+
+test('dependency deletion requires a ready index and an explicit matching removal decision', () => {
+  const status = {
+    available: true, settings: { enabled: true }, index: { state: 'ready' },
+    candidates: ['Network', 'Rack'].map(className => ({ className, status: 'enabled', enabled: true }))
+  };
+  const plan = items => buildDependencyWebhookOperations(status, items, { defaultUrl: defaultWebhookUrl });
+  const hooks = plan([]).map(op => op.desired);
+  assert.equal(hooks.length, 6);
+  status.candidates = [];
+  assert.deepEqual(plan(hooks), []);
+  for (const state of ['new', 'changed', 'enabled', 'unknown', undefined]) {
+    status.candidates = [{ className: 'Network', status: state, enabled: false }];
+    assert.deepEqual(plan(hooks), []);
+  }
+  for (const decision of ['rejected', 'unused']) {
+    status.candidates = [{ className: 'Network', status: decision, enabled: false }];
+    for (const state of ['disabled', 'missing', 'building', 'recovering', 'stale', 'error', 'unknown', undefined]) {
+      status.index = state ? { state } : undefined;
+      assert.deepEqual(plan(hooks), [], String(state));
+    }
+    status.index = { state: 'ready', error: 'index_sync_failed' };
+    assert.deepEqual(plan(hooks), []);
+    status.index.error = null;
+    status.settings.enabled = false;
+    assert.deepEqual(plan(hooks), []);
+    status.settings.enabled = true;
+    const deletes = plan(hooks);
+    assert.equal(deletes.length, 3);
+    assert.ok(deletes.every(op => op.action === 'delete' && op.target === 'Network' && !op.selected));
+  }
+});
+
+test('direct webhook retains a TriggerType card attribute without introducing a related trigger', () => {
+  const rules = baseRules({
+    fields: { category: { source: 'TriggerType', cmdbAttribute: 'TriggerType', required: true } },
+    rules: { hostProfiles: [{ name: 'main', hostNaming: { name: '${category}' } }] }
+  });
+  const source = structuredClone(catalog);
+  source.attributes[0].items.push({ name: 'TriggerType' });
+  const [operation] = buildCmdbuildWebhookOperations(rules, source, []);
+  assert.equal(operation.desired.body.TriggerType, '{card:TriggerType}');
+  assert.equal(Object.hasOwn(operation.desired.body, 'triggerType'), false);
+});
 
 test('webhooks isolate profile host, visible name, condition and fallback dependencies by class', () => {
   const rules = baseRules({

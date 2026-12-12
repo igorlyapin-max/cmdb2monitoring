@@ -5,7 +5,8 @@ const productionServiceNames = [
   'zabbixrequests2api',
   'zabbixbindings2cmdbuild'
 ];
-const productionServiceNameSet = new Set(productionServiceNames);
+const dependencyServiceName = 'cmdbdependencies2kafka';
+const productionServiceNameSet = new Set([...productionServiceNames,dependencyServiceName]);
 const converterServiceName = 'cmdbkafka2zabbix';
 
 export function applyHealthEndpointsConfig(target, {
@@ -146,8 +147,9 @@ function validateProductionServiceUrl(parsed, field, serviceName) {
 }
 
 function validateProductionEndpointSet(endpoints) {
-  if (endpoints.length !== productionServiceNames.length) {
-    throw new Error('Services.HealthEndpoints must contain exactly: ' + productionServiceNames.join(', ') + ' in Production.');
+  const mandatory = endpoints.filter(endpoint => endpoint.Name.toLowerCase() !== dependencyServiceName);
+  if (mandatory.length !== productionServiceNames.length) {
+    throw new Error('Services.HealthEndpoints must contain exactly these mandatory services: ' + productionServiceNames.join(', ') + ' in Production.');
   }
 
   const endpointByName = new Map(endpoints.map(endpoint => [endpoint.Name.toLowerCase(), endpoint]));

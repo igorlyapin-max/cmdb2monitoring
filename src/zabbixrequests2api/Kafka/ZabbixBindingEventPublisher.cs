@@ -19,11 +19,21 @@ public sealed class ZabbixBindingEventPublisher : IZabbixBindingEventPublisher, 
         IOptions<KafkaOptions> options,
         IOptions<ExtendedDebugLoggingOptions> debugLoggingOptions,
         ILogger<ZabbixBindingEventPublisher> logger)
+        : this(options, debugLoggingOptions, logger,
+            new ProducerBuilder<string, string>(options.Value.BindingOutput.BuildProducerConfig()).Build())
+    {
+    }
+
+    internal ZabbixBindingEventPublisher(
+        IOptions<KafkaOptions> options,
+        IOptions<ExtendedDebugLoggingOptions> debugLoggingOptions,
+        ILogger<ZabbixBindingEventPublisher> logger,
+        IProducer<string, string> producer)
     {
         this.options = options;
         this.debugLoggingOptions = debugLoggingOptions;
         this.logger = logger;
-        producer = new ProducerBuilder<string, string>(options.Value.BindingOutput.BuildProducerConfig()).Build();
+        this.producer = producer;
     }
 
     public async Task<DeliveryResult<string, string>?> PublishAsync(
@@ -40,10 +50,7 @@ public sealed class ZabbixBindingEventPublisher : IZabbixBindingEventPublisher, 
             || string.IsNullOrWhiteSpace(result.SourceCardId)
             || string.IsNullOrWhiteSpace(result.ZabbixHostId))
         {
-            logger.LogWarning(
-                "Skipping binding event for method {Method}, entity {EntityId}: missing source class/card id or Zabbix hostid",
-                result.Method,
-                result.EntityId ?? "<unknown>");
+            logger.LogWarning("Skipping binding event: missing source class/card id or Zabbix hostid");
             return null;
         }
 
@@ -59,30 +66,21 @@ public sealed class ZabbixBindingEventPublisher : IZabbixBindingEventPublisher, 
         };
         logger.LogVerbose(
             debugLoggingOptions,
-            "Publishing Zabbix binding event to Kafka topic {Topic}, key {KafkaKey}, payload {KafkaPayload}",
+            "Publishing Zabbix binding event to Kafka topic {Topic}, payload {PayloadBytes} byte(s)",
             outputOptions.Topic,
-            message.Key,
-            payload);
+            Encoding.UTF8.GetByteCount(payload));
 
         var deliveryResult = await producer.ProduceAsync(outputOptions.Topic, message, cancellationToken);
         logger.LogInformation(
-            "Published Zabbix binding event {EventType} for {SourceClass}/{SourceCardId}, profile {HostProfile}, hostid {ZabbixHostId} to Kafka topic {Topic} partition {Partition} offset {Offset}",
+            "Published Zabbix binding event {EventType} to Kafka topic {Topic} partition {Partition} offset {Offset}",
             eventType,
-            result.SourceClass,
-            result.SourceCardId,
-            HostProfile(result),
-            result.ZabbixHostId,
             deliveryResult.Topic,
             deliveryResult.Partition.Value,
             deliveryResult.Offset.Value);
         logger.LogBasic(
             debugLoggingOptions,
-            "Published Zabbix binding event {EventType} for {SourceClass}/{SourceCardId}, profile {HostProfile}, hostid {ZabbixHostId} to {Topic}[{Partition}]@{Offset}",
+            "Published Zabbix binding event {EventType} to {Topic}[{Partition}]@{Offset}",
             eventType,
-            result.SourceClass,
-            result.SourceCardId,
-            HostProfile(result),
-            result.ZabbixHostId,
             deliveryResult.Topic,
             deliveryResult.Partition.Value,
             deliveryResult.Offset.Value);

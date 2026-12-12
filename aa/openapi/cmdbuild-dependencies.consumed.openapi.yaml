@@ -1,0 +1,77 @@
+openapi: 3.0.3
+info:
+  title: Чтение CMDBuild для индекса зависимостей
+  version: 1.0.0
+  x-information-flow: OAPI12
+  description: Только GET. CMDBUILD_TOKEN либо учётная запись чтения. Перенаправления запрещены.
+servers:
+  - url: https://cmdbuild.example.local:443/cmdbuild/services/rest/v4
+  - url: http://localhost:8090/cmdbuild/services/rest/v4
+security:
+  - readerToken: []
+  - readerCredentials: []
+paths:
+  /classes:
+    get:
+      parameters:
+        - { in: query, name: start, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, default: 100 } }
+      responses:
+        '200': { description: Страница объектов CMDBuild. }
+        '404': { description: Объект отсутствует. }
+  /classes/{className}/attributes:
+    get:
+      parameters:
+        - { in: path, name: className, required: true, schema: { type: string } }
+        - { in: query, name: start, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, default: 100 } }
+      responses:
+        '200': { description: Страница объектов CMDBuild. }
+        '404': { description: Объект отсутствует. }
+  /classes/{className}/cards:
+    get:
+      parameters:
+        - { in: path, name: className, required: true, schema: { type: string } }
+        - { in: query, name: start, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, default: 100 } }
+      responses:
+        '200': { description: Страница объектов CMDBuild. }
+        '404': { description: Объект отсутствует. }
+  /classes/{className}/cards/{id}:
+    get:
+      parameters:
+        - { in: path, name: className, required: true, schema: { type: string } }
+        - { in: path, name: id, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Объект CMDBuild. }
+        '404': { description: Объект отсутствует. }
+  /classes/{className}/cards/{id}/relations:
+    get:
+      parameters:
+        - { in: path, name: className, required: true, schema: { type: string } }
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: query, name: start, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, default: 100 } }
+      responses:
+        '200': { description: Страница объектов CMDBuild. }
+        '404': { description: Объект отсутствует. }
+  /domains/{domain}:
+    get:
+      parameters:
+        - { in: path, name: domain, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Объект CMDBuild. }
+        '404': { description: Объект отсутствует. }
+  /lookup_types/{lookup}/values:
+    get:
+      parameters:
+        - { in: path, name: lookup, required: true, schema: { type: string } }
+        - { in: query, name: start, schema: { type: integer, minimum: 0 } }
+        - { in: query, name: limit, schema: { type: integer, default: 100 } }
+      responses:
+        '200': { description: Страница объектов CMDBuild. }
+        '404': { description: Объект отсутствует. }
+components:
+  securitySchemes:
+    readerToken: { type: http, scheme: bearer }
+    readerCredentials: { type: http, scheme: basic }

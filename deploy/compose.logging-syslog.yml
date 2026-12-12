@@ -8,6 +8,9 @@ services:
   cmdbwebhooks2kafka:
     logging: *syslog_logging
 
+  cmdbdependencies2kafka:
+    logging: *syslog_logging
+
   cmdbkafka2zabbix:
     logging: *syslog_logging
 

@@ -2,6 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if (( $# )); then
+  # Only the explicit production gate reads the effective Compose model from stdin.
+  exec node "$ROOT_DIR/scripts/validate-dependencies-runtime.mjs" "$@"
+fi
 cd "$ROOT_DIR"
 
 fail() {
@@ -47,7 +51,23 @@ require_pattern "^x-syslog-logging:" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must
 require_pattern "driver: syslog" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must use the syslog Docker logging driver."
 require_pattern "syslog-address: \\$\\{SYSLOG_ADDRESS:\\?set SYSLOG_ADDRESS" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must require an explicit syslog address."
 require_pattern "tag: \"cmdb2monitoring.\\{\\{.Name\\}\\}\"" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must tag service logs."
-[[ "$(grep -Ec '^[[:space:]]+logging: \*syslog_logging$' "$SYSLOG_COMPOSE_FILE")" -eq 6 ]] || fail "Syslog overlay must configure every production service and init job."
+[[ "$(grep -Ec '^[[:space:]]+logging: \*syslog_logging$' "$SYSLOG_COMPOSE_FILE")" -eq 7 ]] || fail "Syslog overlay must configure every production service and init job."
+require_file "deploy/dependencies.env.example"
+require_file "deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile"
+require_file "scripts/validate-dependencies-runtime.mjs"
+node --test scripts/dependencies-log-sink.test.mjs
+require_pattern "npm ci --omit=dev" "deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile" "Dependency image must install locked production packages."
+require_pattern "node:sqlite" "deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile" "Dependency image must verify SQLite support."
+require_pattern "^  cmdbdependencies2kafka$" "scripts/build-local-registry-images.sh" "GKM delivery must include the dependency worker."
+require_pattern "npm --prefix src/cmdbdependencies2kafka test" "scripts/test-configs.sh" "Repository tests must exercise the dependency worker."
+require_pattern "tests/dependencycontracts/dependencycontracts.csproj" "scripts/test-configs.sh" "Repository tests must exercise .NET dependency contracts."
+for ci in .github/workflows/ci.yml .gitlab-ci.yml; do
+  require_pattern "npm ci --prefix src/cmdbdependencies2kafka" "$ci" "$ci must install the worker before running tests."
+  require_pattern "node:sqlite" "$ci" "$ci must check the Node SQLite runtime."
+  require_pattern "scripts/test-configs.sh" "$ci" "$ci must run repository tests."
+  require_pattern "scripts/validate-dependencies-runtime.mjs" "$ci" "$ci must validate dependency Compose profiles."
+  require_pattern "SERVICE=cmdbdependencies2kafka .*scripts/smoke-service-image.sh" "$ci" "$ci must smoke the dependency image."
+done
 require_pattern "/ready" "$COMPOSE_FILE" "Production compose healthchecks must call /ready."
 require_pattern "Worker__ReplicaMode: SingleActive" "$COMPOSE_FILE" "Production compose must pin workers to SingleActive mode."
 require_pattern "ProcessingState__BaseDirectory: /app" "$COMPOSE_FILE" "Production compose must keep worker state inside /app."
@@ -155,4 +175,4 @@ require_pattern "docker compose --env-file deploy/production.env.example -f depl
 require_pattern "SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose" ".gitlab-ci.yml" "GitLab CI must validate the syslog Compose overlay."
 require_file "scripts/smoke-monitoring-ui-image.sh"
 
-echo "Production runtime validation passed."
+echo "Production template validation passed. Deployment sink not checked; use --production with Compose JSON."

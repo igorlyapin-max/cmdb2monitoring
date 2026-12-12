@@ -268,6 +268,85 @@
       ],
       "title": "Queue status",
       "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "id": 9,
+      "targets": [
+        { "expr": "dependency_queue_depth{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Active tasks", "refId": "A" },
+        { "expr": "dependency_queue_waiting{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Tasks awaiting approval", "refId": "B" },
+        { "expr": "dependency_queue_paused{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Paused tasks", "refId": "C" },
+        { "expr": "dependency_bulk_pending{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Operations awaiting approval", "refId": "D" },
+        { "expr": "dependency_recalculations_failed{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Failed tasks", "refId": "E" }
+      ],
+      "title": "Dependency work queues",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "id": 10,
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "expr": "dependency_queue_oldest_age_seconds{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Oldest queued", "refId": "A" },
+        { "expr": "dependency_index_age_seconds{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Since sync", "refId": "B" },
+        { "expr": "rate(dependency_recalculation_duration_seconds_sum{job=\"cmdbdependencies2kafka\"}[5m]) / (rate(dependency_recalculation_duration_seconds_count{job=\"cmdbdependencies2kafka\"}[5m]) > 0)", "legendFormat": "Mean dispatch", "refId": "C" }
+      ],
+      "title": "Dependency timings",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "id": 11,
+      "targets": [
+        { "expr": "dependency_processing_enabled{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Processing enabled", "refId": "A" },
+        { "expr": "dependency_consumer_ready{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Consumer group joined", "refId": "B" },
+        { "expr": "dependency_index_ready{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Index ready", "refId": "C" },
+        { "expr": "dependency_dlq_error{job=\"cmdbdependencies2kafka\"}", "legendFormat": "DLQ publish error", "refId": "D" }
+      ],
+      "title": "Dependency readiness and DLQ status",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "id": 12,
+      "targets": [
+        { "expr": "dependency_kafka_lag{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Kafka lag", "refId": "A" },
+        { "expr": "dependency_inbox_depth{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Local inbox", "refId": "B" },
+        { "expr": "dependency_dlq_depth{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Local DLQ outbox", "refId": "C" }
+      ],
+      "title": "Dependency delivery backlog",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "id": 13,
+      "targets": [
+        { "expr": "dependency_index_entities{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Root cards", "refId": "A" },
+        { "expr": "dependency_index_edges{job=\"cmdbdependencies2kafka\"}", "legendFormat": "Edges", "refId": "B" }
+      ],
+      "title": "Dependency index size",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "id": 14,
+      "targets": [
+        { "expr": "increase(dependency_events_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "Events", "refId": "A" },
+        { "expr": "increase(dependency_events_merged_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "Merged", "refId": "B" },
+        { "expr": "increase(dependency_events_ignored_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "Ignored", "refId": "C" },
+        { "expr": "increase(dependency_cycles_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "Cycles", "refId": "D" },
+        { "expr": "increase(dependency_recalculations_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "Dispatches", "refId": "E" },
+        { "expr": "increase(dependency_retries_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "Retries", "refId": "F" },
+        { "expr": "increase(dependency_dlq_failures_total{job=\"cmdbdependencies2kafka\"}[5m])", "legendFormat": "DLQ publish failures", "refId": "G" }
+      ],
+      "title": "Dependency activity, 5m",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",
@@ -306,6 +385,6 @@
   "timezone": "",
   "title": "cmdb2monitoring operations",
   "uid": "cmdb2monitoring-operations",
-  "version": 1,
+  "version": 2,
   "weekStart": ""
 }

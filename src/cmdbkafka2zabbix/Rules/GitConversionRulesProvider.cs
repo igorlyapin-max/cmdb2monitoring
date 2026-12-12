@@ -261,7 +261,7 @@ public sealed class GitConversionRulesProvider(
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException)
         {
-            logger.LogDebug(ex, "Failed to read git commit for conversion rules");
+            logger.LogDebug("Failed to read git commit for conversion rules ({ErrorType})", ex.GetType().Name);
             return null;
         }
     }
@@ -309,7 +309,7 @@ public sealed class GitConversionRulesProvider(
         var error = await errorTask;
         if (!string.IsNullOrWhiteSpace(error))
         {
-            logger.LogDebug("Git command stderr: {GitError}", error.Trim());
+            logger.LogDebug("Git command produced diagnostic output; exit code {ExitCode}", process.ExitCode);
         }
 
         return new ProcessResult(process.ExitCode, output);
@@ -320,8 +320,7 @@ public sealed class GitConversionRulesProvider(
         if (!string.IsNullOrWhiteSpace(options.Value.RepositoryUrl))
         {
             logger.LogInformation(
-                "Reading conversion rules from git repository {RepositoryUrl} at {RepositoryPath}",
-                options.Value.RepositoryUrl,
+                "Reading conversion rules from local git checkout at {RepositoryPath}",
                 ResolveRepositoryPath());
         }
     }

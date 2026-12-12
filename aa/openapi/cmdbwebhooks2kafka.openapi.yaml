@@ -31,6 +31,15 @@ paths:
     post:
       summary: Receive CMDBuild webhook
       operationId: receiveCmdbuildWebhook
+      description: >
+        Прямой webhook идёт в AAPI0, related в AAPI5. Внешний dependency запрещён.
+        Точное имя TriggerType обозначает атрибут карточки, не переключает маршрут
+        и допустимо рядом с triggerType. Другие варианты регистра triggerType
+        считаются управляющим ключом; несколько управляющих ключей недопустимы.
+        Значение управляющего ключа нормализуется (trim и нижний регистр).
+        Для related отсутствующий, нулевой или некорректный correlationId заменяется UUID.
+        Для служебного класса, исключительно технических изменений или отключённого
+        маршрута related возвращается 202 ignored без публикации.
       security:
         - bearerAuth: []
       requestBody:
@@ -38,16 +47,31 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CmdbWebhookPayload'
+              oneOf:
+                - $ref: '#/components/schemas/CmdbWebhookPayload'
+                - type: object
+                  required: [triggerType, className, id, eventType]
+                  properties:
+                    triggerType: { type: string, enum: [related] }
+                    className: { type: string, minLength: 1, maxLength: 128 }
+                    id: { oneOf: [{ type: string, pattern: '^[0-9]{1,20}$' }, { type: integer, minimum: 0 }] }
+                    eventType: { type: string, enum: [create, update, delete] }
       responses:
         '202':
-          description: Event accepted and published to Kafka
+          description: Событие принято либо пропущено по указанной причине.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WebhookAcceptedResponse'
+                anyOf:
+                  - $ref: '#/components/schemas/WebhookAcceptedResponse'
+                  - type: object
+                    required: [status, reason, correlationId]
+                    properties:
+                      status: { type: string, enum: [ignored] }
+                      reason: { type: string }
+                      correlationId: { type: string }
         '400':
-          description: Invalid JSON payload
+          description: Некорректный JSON, неоднозначный или неподдерживаемый триггер, неверные идентификаторы related.
           content:
             application/json:
               schema:
@@ -78,6 +102,10 @@ components:
       required: [source, eventType, cmdbuildEvent, className, id, code]
       additionalProperties: true
       properties:
+        triggerType: { type: string, enum: [direct] }
+        TriggerType:
+          description: Данные CMDBuild, не управляющий triggerType. Сохраняется в payload прямого события.
+        changedFields: { type: array, items: { type: string } }
         source:
           type: string
           example: cmdbuild

@@ -20,34 +20,30 @@ public sealed class ZabbixResponsePublisher(
         CancellationToken cancellationToken)
     {
         var outputOptions = options.Value.Output;
+        result = ForPublication(result, input.Message.Headers);
         var payload = BuildPayload(result, input);
         var message = new Message<string, string>
         {
-            Key = result.EntityId ?? result.Host ?? result.Method,
+            Key = result.RecalculationId ?? result.EntityId ?? result.Host ?? result.Method,
             Value = payload,
             Headers = BuildHeaders(result, outputOptions, input)
         };
         logger.LogVerbose(
             debugLoggingOptions,
-            "Publishing Zabbix response to Kafka topic {Topic}, key {KafkaKey}, payload {KafkaPayload}",
+            "Publishing Zabbix response to Kafka topic {Topic}, payload {PayloadBytes} byte(s)",
             outputOptions.Topic,
-            message.Key,
-            payload);
+            Encoding.UTF8.GetByteCount(payload));
 
         var deliveryResult = await producer.ProduceAsync(outputOptions.Topic, message, cancellationToken);
         logger.LogInformation(
-            "Published Zabbix API response for method {Method}, entity {EntityId}, success {Success} to Kafka topic {Topic} partition {Partition} offset {Offset}",
-            result.Method,
-            result.EntityId ?? "<unknown>",
+            "Published Zabbix API response, success {Success} to Kafka topic {Topic} partition {Partition} offset {Offset}",
             result.Success,
             deliveryResult.Topic,
             deliveryResult.Partition.Value,
             deliveryResult.Offset.Value);
         logger.LogBasic(
             debugLoggingOptions,
-            "Published Zabbix response for method {Method}, entity {EntityId}, success {Success} to {Topic}[{Partition}]@{Offset}",
-            result.Method,
-            result.EntityId ?? "<unknown>",
+            "Published Zabbix response, success {Success} to {Topic}[{Partition}]@{Offset}",
             result.Success,
             deliveryResult.Topic,
             deliveryResult.Partition.Value,
@@ -55,6 +51,32 @@ public sealed class ZabbixResponsePublisher(
 
         return deliveryResult;
     }
+
+    private static ZabbixProcessingResult ForPublication(ZabbixProcessingResult result, Headers? headers)
+    {
+        // A malformed request may still have the converter's join headers.
+        var id = result.RecalculationId ?? ReadHeader(headers, "recalculationId");
+        if (!IsUuid(id))
+            return result.RecalculationId is null ? result : result with { RecalculationId = null };
+
+        return result with
+        {
+            RecalculationId = id,
+            CorrelationId = result.CorrelationId ?? KafkaCorrelation.Read(headers),
+            HostProfileName = result.HostProfileName ?? ReadHeader(headers, "hostProfile"),
+            ErrorMessage = null,
+            ZabbixResponseJson = null
+        };
+    }
+
+    private static bool IsUuid(string? value) =>
+        value is { Length: 36 or 32 }
+        && Guid.TryParseExact(value, value.Length == 36 ? "D" : "N", out var parsed)
+        && parsed != Guid.Empty;
+
+    private static string? ReadHeader(Headers? headers, string key) =>
+        headers is not null && headers.TryGetLastBytes(key, out var bytes) && bytes is not null
+            ? Encoding.UTF8.GetString(bytes) : null;
 
     private static string BuildPayload(ZabbixProcessingResult result, ConsumeResult<string, string> input)
     {
@@ -75,7 +97,7 @@ public sealed class ZabbixResponsePublisher(
             ["zabbixHostId"] = result.ZabbixHostId,
             ["rulesVersion"] = result.RulesVersion,
             ["schemaVersion"] = result.SchemaVersion,
-            ["errorCode"] = result.ErrorCode,
+            ["errorCode"] = result.PublicErrorCode,
             ["errorMessage"] = result.ErrorMessage,
             ["zabbixRequestSent"] = result.ZabbixRequestSent,
             ["processedAt"] = result.ProcessedAt,
@@ -94,6 +116,17 @@ public sealed class ZabbixResponsePublisher(
             }
         };
 
+        if (result.RecalculationId is not null)
+        {
+            payload["recalculationId"] = result.RecalculationId;
+            // The dependency join uses the converter's pair, never the JSON-RPC id.
+            var attemptId = ReadHeader(input.Message.Headers, "attemptId");
+            var requestId = ReadHeader(input.Message.Headers, "requestId");
+            var validPair = IsUuid(attemptId) && IsUuid(requestId);
+            payload["attemptId"] = validPair ? attemptId : null;
+            payload["requestId"] = validPair ? requestId : null;
+        }
+
         if (!string.IsNullOrWhiteSpace(result.ZabbixResponseJson))
         {
             payload["zabbixResponse"] = JsonNode.Parse(result.ZabbixResponseJson);
@@ -110,8 +143,13 @@ public sealed class ZabbixResponsePublisher(
         var headers = new Headers();
         AddHeader(headers, options.SuccessHeaderName, result.Success ? "true" : "false");
         AddHeader(headers, options.MethodHeaderName, result.Method);
-        AddHeader(headers, options.ErrorCodeHeaderName, result.ErrorCode ?? string.Empty);
+        AddHeader(headers, options.ErrorCodeHeaderName, result.PublicErrorCode ?? string.Empty);
         KafkaCorrelation.Add(headers, result.CorrelationId ?? KafkaCorrelation.Read(input.Message.Headers));
+        if (result.RecalculationId is not null)
+        {
+            AddHeader(headers, "recalculationId", result.RecalculationId);
+            AddHeader(headers, "hostProfile", result.HostProfileName ?? string.Empty);
+        }
         return headers;
     }
 

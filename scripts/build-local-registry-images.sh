@@ -59,6 +59,7 @@ esac
 
 services=(
   cmdbwebhooks2kafka
+  cmdbdependencies2kafka
   cmdbkafka2zabbix
   zabbixrequests2api
   zabbixbindings2cmdbuild
@@ -99,7 +100,8 @@ for service in "${services[@]}"; do
     --build-arg "BUILD_PROVENANCE=${provenance}"
     --build-arg "SOURCE_STATE=${source_state}"
   )
-  if [[ "$service" == "monitoring-ui-api" ]]; then
+  if [[ "$service" == "monitoring-ui-api" || "$service" == "cmdbdependencies2kafka" ]]; then
+    phase "dependency install $service: npm ci --omit=dev in Docker deps stage"
     build_args+=(--build-arg "NODE_RUNTIME_IMAGE=${node_runtime_image}")
   else
     build_args+=(
@@ -119,7 +121,7 @@ for service in "${services[@]}"; do
   verify_image_identity "$image"
   if [[ "$delivery_mode" == "canonical" ]]; then
     phase "runtime smoke ${service}:${version}"
-    IMAGE="$image" SERVICE="$service" ./scripts/smoke-service-image.sh
+    IMAGE="$image" SERVICE="$service" EXPECTED_PROVENANCE=verified ./scripts/smoke-service-image.sh
   fi
 
   if [[ "$push_images" == "true" ]]; then

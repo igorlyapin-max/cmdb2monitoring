@@ -46,6 +46,7 @@
       ]
     },
     "originalPayload": {
+      "description": "For zabbixrequests2api this is a JSON string with redacted=true, byteCount and sha256, not a replayable command.",
       "type": "string"
     },
     "rulesVersion": {

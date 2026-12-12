@@ -38,10 +38,8 @@ public sealed class CmdbZabbixHostBindingResolver(
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
             logger.LogWarning(
-                ex,
-                "Failed to resolve stored Zabbix host binding for {SourceClass}/{SourceCardId}, profile {HostProfile}; converter will use fallback host.get if route allows it",
-                sourceClass,
-                source.EntityId,
+                "Failed to resolve stored Zabbix host binding ({ErrorType}), profile {HostProfile}; converter will use fallback host.get if route allows it",
+                ex.GetType().Name,
                 hostProfile);
             return null;
         }
@@ -61,11 +59,8 @@ public sealed class CmdbZabbixHostBindingResolver(
         if (!string.IsNullOrWhiteSpace(hostId))
         {
             logger.LogInformation(
-                "Resolved stored Zabbix hostid {ZabbixHostId} from {Attribute} for {SourceClass}/{SourceCardId}, profile {HostProfile}",
-                hostId,
+                "Resolved stored Zabbix host binding from {Attribute}, profile {HostProfile}",
                 options.Value.MainHostIdAttributeName,
-                sourceClass,
-                sourceCardId,
                 hostProfile);
         }
 
@@ -99,11 +94,8 @@ public sealed class CmdbZabbixHostBindingResolver(
             }
 
             logger.LogInformation(
-                "Resolved stored Zabbix hostid {ZabbixHostId} from {BindingClass} for {SourceClass}/{SourceCardId}, profile {HostProfile}",
-                hostId,
+                "Resolved stored Zabbix host binding from {BindingClass}, profile {HostProfile}",
                 options.Value.BindingClassName,
-                sourceClass,
-                sourceCardId,
                 hostProfile);
             return hostId;
         }

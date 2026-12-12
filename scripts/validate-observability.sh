@@ -41,6 +41,12 @@ require_pattern "rules_reload_failure" "$ALERTS_FILE" "Alert rules must cover ru
 require_pattern "dead_letter_published" "$ALERTS_FILE" "Alert rules must cover DLQ publication."
 require_pattern "cmdb2monitoring_queue_lag" "$DASHBOARD_FILE" "Dashboard must show Kafka lag/DLQ depth."
 require_pattern "cmdb2monitoring_events_total" "$DASHBOARD_FILE" "Dashboard must show service event counters."
+for metric in dependency_index_ready dependency_queue_oldest_age_seconds dependency_recalculations_failed; do
+  require_pattern "$metric" "$ALERTS_FILE" "Missing dependency alert for $metric."
+  require_pattern "$metric" "$DASHBOARD_FILE" "Missing dependency dashboard metric $metric."
+done
+require_pattern 'up\{job="cmdbdependencies2kafka"\}' "$ALERTS_FILE" "Optional worker alert must use a configured scrape target."
+require_pattern "dependency_kafka_lag" "$DASHBOARD_FILE" "Dependency dashboard must show consumer lag."
 
 node --check "$SMOKE_SCRIPT"
 node -e "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))" "$DASHBOARD_FILE"

@@ -11,6 +11,19 @@ public sealed record ZabbixConversionResult(
     string? ProfileName,
     string? SkipReason)
 {
+    // Custom field names and suppression rules can contain operator-supplied text.
+    internal string SafeSkipReason => SkipReason switch
+    {
+        "missing_zabbix_hostid" or "invalid_host_name" or "no_template_rule_matched" or
+        "no_host_profile_matched" or "host_name_profile_conflict" or "invalid_interface_ip" or
+        "missing_interface_address" => SkipReason,
+        string reason when reason.StartsWith("monitoring_suppressed:", StringComparison.Ordinal) => "monitoring_suppressed",
+        string reason when reason.StartsWith("event_type_not_configured:", StringComparison.Ordinal) => "event_type_not_configured",
+        string reason when reason.StartsWith("missing_", StringComparison.Ordinal) => "missing_required_field",
+        string reason when reason.StartsWith("invalid_", StringComparison.Ordinal) => "invalid_source_field",
+        _ => "conversion_skipped"
+    };
+
     public static ZabbixConversionResult Skipped(
         CmdbSourceEvent source,
         string method,

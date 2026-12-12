@@ -14,6 +14,128 @@ servers:
 security:
   - sessionCookie: []
 paths:
+  /api/dependencies/status:
+    get:
+      summary: Статус индекса и параметры (viewer, editor, admin)
+      x-information-flow: OAPI11
+      responses:
+        '200':
+          description: Viewer получает только разрешённые поля. Editor и admin получают полный статус. Без настройки возвращается available=false.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ViewerDependencyStatus'
+                  - $ref: '#/components/schemas/DependenciesNotConfigured'
+                  - $ref: './cmdbdependencies2kafka.openapi.yaml#/components/schemas/AdminStatus'
+        '502': { description: Некорректный ответ сервиса. }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/operations:
+    get:
+      summary: Журнал операций (editor, admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 50 } }
+        - { in: query, name: offset, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Операции от новых к старым.
+          content:
+            application/json:
+              schema: { $ref: './cmdbdependencies2kafka.openapi.yaml#/components/schemas/OperationPage' }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/operations/{id}:
+    get:
+      summary: Операция и её задачи (editor, admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500, default: 50 } }
+        - { in: query, name: offset, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: Задачи выбранной операции.
+          content:
+            application/json:
+              schema: { $ref: './cmdbdependencies2kafka.openapi.yaml#/components/schemas/TaskPage' }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/settings:
+    put:
+      summary: Изменение настроек (admin)
+      x-information-flow: OAPI11
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './cmdbdependencies2kafka.openapi.yaml#/components/schemas/Settings' }
+      responses:
+        '200': { description: Операция принята. Выполнение проверяется по журналу. }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/decisions:
+    put:
+      summary: Решения по связанным классам (admin)
+      x-information-flow: OAPI11
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decisions]
+              properties:
+                decisions:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [className, signature, enabled]
+                    properties:
+                      className: { type: string }
+                      signature: { type: string }
+                      enabled: { type: boolean }
+      responses:
+        '200': { description: Операция принята. Выполнение проверяется по журналу. }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/sync:
+    post:
+      summary: Синхронизация индекса (admin)
+      x-information-flow: OAPI11
+      responses:
+        '200': { description: Операция принята. Выполнение проверяется по журналу. }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/rebuild:
+    post:
+      summary: Перестроение индекса (admin)
+      x-information-flow: OAPI11
+      responses:
+        '200': { description: Операция принята. Выполнение проверяется по журналу. }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
+  /api/dependencies/operations/{id}/{action}:
+    post:
+      summary: Управление операцией (admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: action, required: true, schema: { type: string, enum: [start, pause, resume, cancel, retry] } }
+      responses:
+        '200': { description: Операция принята. Выполнение проверяется по журналу. }
+        '401': { description: Требуется авторизация. }
+        '403': { description: Недостаточно прав или не пройдена проверка CSRF. }
+        '503': { description: Сервис недоступен или не настроен. }
   /health:
     get:
       summary: Health check
@@ -883,6 +1005,43 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
   schemas:
+    DependenciesNotConfigured:
+      type: object
+      additionalProperties: false
+      required: [available, index]
+      properties:
+        available: { type: boolean, enum: [false] }
+        index:
+          type: object
+          additionalProperties: false
+          required: [state]
+          properties:
+            state: { type: string, enum: [disabled] }
+    ViewerDependencyStatus:
+      type: object
+      additionalProperties: false
+      required: [available, settings, index]
+      properties:
+        available: { type: boolean }
+        settings:
+          type: object
+          additionalProperties: false
+          required: [enabled]
+          properties:
+            enabled: { type: boolean }
+        index:
+          type: object
+          additionalProperties: false
+          required: [state]
+          properties:
+            state: { type: string, enum: [disabled, missing, building, recovering, stale, ready, error] }
+            entities: { type: integer, minimum: 0 }
+            cards: { type: integer, minimum: 0 }
+            edges: { type: integer, minimum: 0 }
+            queued: { type: integer, minimum: 0 }
+            pending: { type: integer, minimum: 0 }
+            failed: { type: integer, minimum: 0 }
+            lastSync: { type: string, format: date-time }
     HealthResponse:
       type: object
       required:

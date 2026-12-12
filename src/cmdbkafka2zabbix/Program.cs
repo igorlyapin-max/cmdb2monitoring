@@ -63,6 +63,9 @@ builder.Services.AddOptions<KafkaOptions>()
     .Validate(options => options.Input.ReadinessProbeIntervalMs > 0 && options.Input.ReadinessProbeTimeoutMs > 0, "Kafka readiness probe interval and timeout must be greater than zero.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.Output.BootstrapServers), "Kafka output bootstrap servers are required.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.Output.Topic), "Kafka output topic is required.")
+    .Validate(options => options.DependencyResultsTopic.Trim() != options.Input.Topic
+        && options.DependencyResultsTopic.Trim() != options.Output.Topic,
+        "Kafka:DependencyResultsTopic must differ from input and output topics.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.Output.ClientId), "Kafka output client id is required.")
     .Validate(options => options.Output.HasValidSecurityProtocol(), "Kafka output security protocol is invalid.")
     .Validate(options => options.Output.HasValidSaslMechanism(), "Kafka output SASL mechanism is invalid.")
@@ -150,6 +153,7 @@ builder.Logging.Services.TryAddEnumerable(ServiceDescriptor.Singleton<ILoggerPro
 builder.Services.AddSingleton<IConversionRulesProvider, GitConversionRulesProvider>();
 builder.Services.AddSingleton<CmdbEventReader>();
 builder.Services.AddHttpClient<CmdbSourceFieldResolver>()
+    .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(services =>
     {
         var options = services.GetRequiredService<IOptions<CmdbuildOptions>>().Value;
@@ -159,9 +163,10 @@ builder.Services.AddHttpClient<CmdbSourceFieldResolver>()
     {
         var options = services.GetRequiredService<IOptions<CmdbuildOptions>>().Value;
         var logger = services.GetRequiredService<ILogger<HttpClientResilienceHandler>>();
-        return new HttpClientResilienceHandler(options.Resilience, logger);
+        return new HttpClientResilienceHandler(options.Resilience, new CmdbRetryLogger(logger));
     });
 builder.Services.AddHttpClient<CmdbZabbixHostBindingResolver>()
+    .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(services =>
     {
         var options = services.GetRequiredService<IOptions<CmdbuildOptions>>().Value;
@@ -171,7 +176,7 @@ builder.Services.AddHttpClient<CmdbZabbixHostBindingResolver>()
     {
         var options = services.GetRequiredService<IOptions<CmdbuildOptions>>().Value;
         var logger = services.GetRequiredService<ILogger<HttpClientResilienceHandler>>();
-        return new HttpClientResilienceHandler(options.Resilience, logger);
+        return new HttpClientResilienceHandler(options.Resilience, new CmdbRetryLogger(logger));
     });
 builder.Services.AddSingleton<ICmdbZabbixHostBindingResolver>(services => services.GetRequiredService<CmdbZabbixHostBindingResolver>());
 builder.Services.AddSingleton<T4TemplateRenderer>();

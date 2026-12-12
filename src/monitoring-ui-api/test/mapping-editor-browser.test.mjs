@@ -38,7 +38,7 @@ test('administration routes respect the shared draft, confirmation, publication 
     const page = await openRoutes(options);
     await checkGeneralAndRuleControl(page, rules);
     assert.deepEqual(await navigationOrder(page, 'admin'), ['general', 'eventRoutes', 'webhooks', 'cmdbuild']);
-    assert.deepEqual(await navigationOrder(page, 'overview'), ['dashboard', 'events', 'systemAudit']);
+    assert.deepEqual(await navigationOrder(page, 'overview'), ['dashboard', 'events', 'dependencies', 'systemAudit']);
     assert.equal(await page.locator('#eventRoutesUndo, #eventRoutesRedo').count(), 0);
     assert.deepEqual(await page.locator('#eventRoutesList td:first-child').allTextContents(), ['Создание', 'Изменение', 'Удаление']);
     const publish = page.locator('#eventRoutesPublish');
@@ -911,6 +911,385 @@ test('dashboard renders every failed rules verification reason for a viewer', as
     server.kill('SIGTERM');
     await onceExit(server);
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+const detailAttemptId = '59d27fac-f461-47a0-a4d0-60fe17e5276e';
+
+function dependencyFixture() {
+  return {
+    available: true,
+    settings: {
+      enabled: false, debounceSeconds: 5, maxDelaySeconds: 30, batchSize: 100, rate: 20, concurrency: 5,
+      bulkThreshold: 1000, approvalThreshold: 10000, retentionDays: 30, syncMinutes: 15, rebuildHours: 24,
+      attempts: 5, retrySeconds: 5, lagThreshold: 1000, excludedFields: ['Notes']
+    },
+    index: {
+      state: 'disabled', entities: 32, cards: 41, edges: 78, lastSync: '2026-01-15T01:02:03Z',
+      queued: 3, paused: 4, waiting: 77, pending: 2, failed: 1, dead: 5, consumerReady: false,
+      dlqError: 'dlq_delivery_failed', error: null, exclusionWarnings: ['Network.Notes']
+    },
+    candidates: ['new', 'changed', 'enabled', 'rejected', 'unused'].map((status, index) => ({
+      className: ['Network', 'Rack', 'Address', 'Group', 'Legacy'][index], paths: ['ARM.Location.' + index],
+      roots: [index === 2 ? 'Server' : 'ARM'], status, enabled: status === 'enabled', signature: 'signature-' + index
+    })),
+    cycles: ['ARM > Rack > ARM']
+  };
+}
+
+async function openDependencyPage(browser, role, status) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  // No listeners or external traffic: serve the actual public files through Playwright.
+  await page.route('**/*', route => {
+    const path = new URL(route.request().url()).pathname;
+    const file = join(serviceRoot, 'public', path === '/' ? 'index.html' : path);
+    return existsSync(file) ? route.fulfill({ path: file }) : route.abort();
+  });
+  const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'), 'utf8'));
+  const runtimeScenario = { webhooks: [] };
+  await mockApi(page, rules, browserTestCmdbuildCatalog(), browserTestZabbixCatalog(), { role, runtimeScenario });
+  const writes = [];
+  const reads = [];
+  const operation = {
+    id: 'abc-123', createdAt: '2026-01-16T00:00:00Z', className: 'Network', cardId: 42,
+    eventType: 'update', found: 456, processed: 44, failed: 1, merged: 3, ignored: 7,
+    status: 'pending', correlationId: 'cor-123', reason: 'approval', durationMs: 512
+  };
+  await page.route('**/api/dependencies/**', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname.slice('/api/dependencies'.length);
+    if (req.method() === 'GET') {
+      reads.push(path + url.search);
+      if (path === '/status') {
+        if (status.unreachable) return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+        return route.fulfill({ json: status });
+      }
+      if (path === '/operations') return route.fulfill({ json: { items: [operation], total: 51 } });
+      return route.fulfill({ json: { items: [{
+        className: 'ARM', cardId: 128, status: 'applied', reason: null, correlationId: 'cor-detail', attemptId: detailAttemptId,
+        path: 'ARM.Network.' + url.searchParams.get('offset')
+      }], total: 101 } });
+    }
+    const body = req.postDataJSON();
+    writes.push({ path, method: req.method(), body, csrf: req.headers()['x-csrf-token'] });
+    if (path === '/settings') {
+      Object.assign(status.settings, body);
+      status.index.state = status.settings.enabled ? 'ready' : 'disabled';
+    } else if (path === '/decisions') {
+      for (const item of body.decisions) {
+        Object.assign(status.candidates.find(candidate => candidate.className === item.className), {
+          enabled: item.enabled, status: item.enabled ? 'enabled' : 'rejected'
+        });
+      }
+    } else if (path.startsWith('/operations/')) {
+      operation.status = { start: 'processing', pause: 'paused', resume: 'queued', cancel: 'cancelled', retry: 'queued' }[path.split('/').at(-1)];
+    }
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/api/cmdbuild/webhooks/apply', async route => {
+    const { operations } = route.request().postDataJSON();
+    writes.push({ path: '/webhooks/apply', operations });
+    for (const op of operations) {
+      runtimeScenario.webhooks = runtimeScenario.webhooks.filter(hook => hook.code !== op.code);
+      if (op.action !== 'delete') runtimeScenario.webhooks.push(op.desired);
+    }
+    return route.fulfill({ json: { count: operations.length } });
+  });
+  await page.goto('http://ui.test/', { waitUntil: 'networkidle' });
+  assert.deepEqual(errors, []);
+  return { page, reads, writes, errors, operation, runtimeScenario };
+}
+
+test('dependency administration: sync while disabled, tune, decide, provision and delete related triggers separately', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const status = dependencyFixture();
+    const { page, writes, errors, runtimeScenario } = await openDependencyPage(browser, 'admin', status);
+    const nav = view => page.locator('[data-view="' + view + '"]').click();
+    const dashboard = page.locator('#dependencyDashboard');
+    assert.equal(await dashboard.locator('dd').count(), 11);
+    for (const [metric, value] of Object.entries({ queued: '3', paused: '4', waiting: '77', pending: '2', dead: '5', consumerReady: 'Не готов' })) {
+      const selector = '#dependencyCounts [data-metric="' + metric + '"] dd';
+      await assertVisible(page, selector);
+      assert.equal(await page.locator(selector).innerText(), value);
+    }
+    await assertVisible(page, '#dependencyWarnings .status-bad');
+    assert.match(await dashboard.innerText(), /dlq_delivery_failed/);
+    assert.match(await dashboard.innerText(), /78/);
+    assert.match(await dashboard.textContent(), /Network.Notes/);
+    assert.match(await dashboard.textContent(), /ARM > Rack > ARM/);
+    const rebuild = dashboard.locator('[data-dep-command="rebuild"]');
+    assert.equal(await rebuild.isDisabled(), true);
+    await dashboard.locator('[data-dep-command="sync"]').click();
+    await dashboard.locator('.is-success').waitFor();
+    assert.equal(writes.at(-1).path, '/sync');
+    await nav('general');
+    await page.locator('#dependencyEnabled').check();
+    await page.locator('#dependencyGeneral .is-success').waitFor();
+    assert.deepEqual(writes.at(-1), { path: '/settings', method: 'PUT', body: { enabled: true }, csrf: 'browser-test' });
+    assert.equal(await page.locator('#generalPublish').isDisabled(), true);
+    Object.assign(status.index, { consumerReady: true, dlqError: null });
+    await nav('dashboard');
+    await dashboard.locator('[data-metric="consumerReady"] dd').getByText('Готов', { exact: true }).waitFor();
+    assert.doesNotMatch(await dashboard.innerText(), /dlq_delivery_failed/);
+    page.once('dialog', dialog => dialog.accept());
+    await rebuild.click();
+    await dashboard.locator('.is-success').waitFor();
+    assert.equal(writes.at(-1).path, '/rebuild');
+    await nav('runtimeSettings');
+    await page.locator('#dependencyTuning summary').click();
+    const form = page.locator('#dependencySettings');
+    await form.locator('[name="rate"]').fill('37');
+    await form.locator('[name="excludedFields"]').fill('Notes, State\nState');
+    await page.locator('#dependencySave').click();
+    await page.locator('#dependencyTuning .is-success').waitFor();
+    assert.deepEqual(writes.at(-1).body, { rate: 37, excludedFields: ['Notes', 'State'] });
+    await form.locator('[name="rate"]').fill('41');
+    page.once('dialog', dialog => dialog.dismiss());
+    await nav('dashboard');
+    await assertVisible(page, '#dependencySave');
+    assert.equal(await form.locator('[name="rate"]').inputValue(), '41');
+    page.once('dialog', dialog => dialog.accept());
+    await nav('dashboard');
+    await assertVisible(page, '#dependencyDashboard');
+    await nav('runtimeSettings');
+    await page.locator('#dependencyTuning[aria-busy="false"]').waitFor();
+    assert.equal(await form.locator('[name="rate"]').inputValue(), '37');
+    assert.equal(await page.locator('#dependencySave').isDisabled(), true);
+    assert.equal(writes.filter(write => write.path === '/settings').length, 2);
+    await nav('dashboard');
+    await page.locator('#dependencyDecisionsLink').click();
+    const candidates = page.locator('#dependencyCandidates');
+    await candidates.locator('[data-filter="new"]').click();
+    assert.equal(await candidates.locator('[data-candidate]').count(), 1);
+    await candidates.locator('[data-page="candidate"]').check();
+    await candidates.locator('[data-filter="changed"]').click();
+    assert.equal(await page.locator('#dependencyAccept').isDisabled(), true);
+    await candidates.locator('[data-filter="all"]').click();
+    await page.locator('#dependencyRoot').selectOption('ARM');
+    await page.locator('#dependencySearch').fill('location.0');
+    assert.equal(await candidates.locator('[data-candidate]').count(), 1);
+    await candidates.locator('[data-page="candidate"]').check();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#dependencyAccept').click();
+    await candidates.locator('.is-success').waitFor();
+    assert.deepEqual(writes.at(-1).body, { decisions: [{ className: 'Network', enabled: true, signature: 'signature-0' }] });
+
+    await page.locator('#dependencyPlanTab').click();
+    const plan = page.locator('#dependencyPlan');
+    await plan.locator('[data-provision]').first().waitFor();
+    assert.equal(await plan.locator('[data-provision]').count(), 6);
+    const before = writes.length;
+    page.once('dialog', dialog => dialog.dismiss());
+    await page.locator('#dependencyApply').click();
+    assert.equal(writes.length, before);
+    status.candidates[0].signature = 'updated-after-preview';
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#dependencyApply').click();
+    await plan.locator('.is-error').waitFor();
+    assert.equal(writes.length, before);
+    await page.locator('#dependencyAnalyze').click();
+    await plan.locator('[data-provision]').first().waitFor();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#dependencyApply').click();
+    await plan.locator('.is-success').waitFor();
+    assert.equal(writes.at(-1).operations.length, 6);
+    assert.equal(runtimeScenario.webhooks.length, 6);
+    const hook = runtimeScenario.webhooks.find(hook => hook.code === 'cmdbwebhooks2kafka-dependency-network-update');
+    assert.deepEqual(hook.body, {
+      triggerType: 'related', className: 'Network', id: '{card:Id}', eventType: 'update',
+      managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle'
+    });
+    await page.locator('#webhookLifecycleTab').click();
+    await page.locator('#webhooksAnalyze').click();
+    await page.locator('#webhooksAnalyze:not([aria-busy])').waitFor();
+    assert.doesNotMatch(await page.locator('#webhooksOperationsTable').textContent(), /cmdbwebhooks2kafka-dependency-/);
+    await page.locator('#dependencyCandidatesTab').click();
+    await candidates.locator('[data-candidate]').first().check();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#dependencyReject').click();
+    await candidates.locator('.is-success').waitFor();
+    assert.equal(writes.at(-1).body.decisions[0].enabled, false);
+    await page.locator('#dependencyPlanTab').click();
+    await plan.locator('[data-provision]').first().waitFor();
+    assert.equal(await plan.locator('[data-provision]').count(), 3);
+    assert.equal(await page.locator('#dependencyDelete').isDisabled(), true);
+    await plan.locator('[data-page="provision"]').check();
+    assert.equal(await page.locator('#dependencyApply').isDisabled(), true);
+    const beforeDelete = writes.length;
+    for (const drift of [() => { hook.active = false; }, () => { status.index.state = 'stale'; }]) {
+      drift();
+      page.once('dialog', dialog => dialog.accept());
+      await page.locator('#dependencyDelete').click();
+      await plan.locator('.is-error').waitFor();
+      assert.equal(writes.length, beforeDelete);
+      assert.equal(await page.locator('#dependencyDelete').isVisible(), false);
+      status.index.state = 'ready';
+      await page.locator('#dependencyAnalyze').click();
+      await plan.locator('[data-page="provision"]').check();
+    }
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#dependencyDelete').click();
+    await plan.locator('.is-success').waitFor();
+    assert.ok(writes.at(-1).operations.every(item => item.action === 'delete' && item.code.includes('-network-')));
+    assert.equal(writes.at(-1).operations.find(item => item.code === hook.code).current.active, false);
+    assert.equal(runtimeScenario.webhooks.length, 3);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency webhook selection spans pages and enforces the apply limit', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const status = dependencyFixture();
+    status.settings.enabled = true;
+    status.index.state = 'ready';
+    status.candidates = Array.from({ length: 34 }, (_, i) => ({
+      ...status.candidates[2], className: 'Class' + i, signature: 'signature-' + i
+    }));
+    const { page, writes, errors } = await openDependencyPage(browser, 'admin', status);
+    await page.locator('[data-view="webhooks"]').click();
+    await page.locator('#dependencyPlanTab').click();
+    const plan = page.locator('#dependencyPlan');
+    const boxes = plan.locator('[data-provision]');
+    const pager = plan.locator('.dep-pager button');
+    const all = plan.locator('[data-page="provision"]');
+    const apply = page.locator('#dependencyApply');
+    await boxes.first().waitFor();
+    assert.equal(await plan.locator('[data-provision]:checked').count(), 100);
+    await pager.last().click();
+    assert.equal(await boxes.count(), 2);
+    assert.equal(await boxes.first().isChecked(), false);
+    await boxes.first().check();
+    const secondPage = await boxes.first().getAttribute('aria-label');
+    await assertVisible(page, '#dependencyPlanCount .status-warn');
+    assert.equal(await apply.isDisabled(), true);
+    await pager.first().click();
+    await all.uncheck();
+    await boxes.last().check();
+    const firstPage = await boxes.last().getAttribute('aria-label');
+    await pager.last().click();
+    assert.equal(await boxes.first().isChecked(), true);
+    assert.equal(await boxes.last().isChecked(), false);
+    assert.equal(await all.evaluate(node => node.indeterminate), true);
+    assert.match(await page.locator('#dependencyPlanCount').innerText(), /Выбрано: 2$/);
+    page.once('dialog', dialog => dialog.accept());
+    await apply.click();
+    await plan.locator('.is-success').waitFor();
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].operations.map(op => op.code), [firstPage, secondPage]);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency journal: permissions, actions, paging and mobile detail geometry', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const { page, reads, writes, errors, operation } = await openDependencyPage(browser, 'admin', dependencyFixture());
+    await page.locator('#dependencyJournalLink').click();
+    await page.locator('[data-operation-id]').click();
+    await page.getByText('cor-detail', { exact: true }).waitFor();
+    await assertVisible(page, '#dependencyCards th:text-is("attemptId")');
+    await assertVisible(page, '#dependencyCards td:text-is("' + detailAttemptId + '")');
+    assert.ok(reads.includes('/operations?limit=50&offset=0'));
+    assert.ok(reads.includes('/operations/abc-123?limit=100&offset=0'));
+    await page.locator('#dependencyCards .dep-pager button').last().click();
+    await page.getByText('ARM.Network.100').waitFor();
+    assert.ok(reads.includes('/operations/abc-123?limit=100&offset=100'));
+    await page.locator('#dependencyCloseDetails').click();
+    for (const action of ['start', 'pause', 'resume', 'cancel']) {
+      page.once('dialog', dialog => dialog.accept());
+      await page.locator('[data-dep-action="' + action + '"]').click();
+      await page.locator('#dependencies .is-success').waitFor();
+      assert.equal(writes.at(-1).path, '/operations/abc-123/' + action);
+    }
+    operation.status = 'failed';
+    await page.locator('#dependencyRefreshJournal').click();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('[data-dep-action="retry"]').click();
+    await page.locator('#dependencies .is-success').waitFor();
+    assert.equal(writes.at(-1).path, '/operations/abc-123/retry');
+    await page.locator('#dependencyOperations .dep-pager button').last().click();
+    await page.locator('#dependencyOperations .dep-pager button:disabled').last().waitFor();
+    assert.ok(reads.includes('/operations?limit=50&offset=50'));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('[data-operation-id]').click();
+    await page.getByText('cor-detail', { exact: true }).waitFor();
+    await assertVisible(page, '#dependencyCards td[data-heading="attemptId"]:text-is("' + detailAttemptId + '")');
+    for (const selector of ['#dependencyOperations', '#dependencyCards']) {
+      assert.equal(await page.locator(selector + ' .dep-scroll').evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
+    }
+    assert.deepEqual(errors, []);
+    const editor = await openDependencyPage(browser, 'editor', dependencyFixture());
+    await editor.page.locator('[data-view="dependencies"]').click();
+    await editor.page.locator('[data-operation-id]').click();
+    await editor.page.getByText('cor-detail', { exact: true }).waitFor();
+    assert.equal(await editor.page.locator('[data-dep-action]').count(), 0);
+    await editor.page.locator('[data-view="general"]').click();
+    assert.equal(await editor.page.locator('#dependencyEnabled').isVisible(), false);
+    await editor.page.locator('[data-view="webhooks"]').click();
+    await editor.page.locator('#dependencyCandidatesTab').click();
+    await editor.page.locator('#dependencyClasses td').first().waitFor();
+    assert.equal(await editor.page.locator('#dependencyAccept').isVisible(), false);
+    assert.deepEqual(editor.writes, []);
+    const { index } = dependencyFixture();
+    const viewer = await openDependencyPage(browser, 'viewer', { available: true, settings: { enabled: false }, index });
+    assert.equal(await viewer.page.locator('#dependencyCounts dd').count(), 10);
+    assert.equal(await viewer.page.locator('[data-view="dependencies"]').isVisible(), false);
+    assert.equal(await viewer.page.locator('#dependencyDashboard button:visible').count(), 0);
+    assert.deepEqual(viewer.writes, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency service offline and unconfigured: no edits or accidental cleanup, recovery on refresh', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const status = { available: false, index: { state: 'disabled' } };
+    const { page, writes, reads, errors } = await openDependencyPage(browser, 'admin', status);
+    await assertVisible(page, '#dependencyState[data-state="unconfigured"]');
+    assert.equal(await page.locator('#dependencyDashboard [data-dep-command="sync"]').isDisabled(), true);
+    status.unreachable = true;
+    await page.locator('[data-view="dependencies"]').click();
+    await page.locator('#dependencies .is-warning').waitFor();
+    assert.ok(!reads.some(path => path.startsWith('/operations')));
+    await page.locator('[data-view="general"]').click();
+    await page.locator('#mappingRenameHosts:enabled').waitFor();
+    assert.equal(await page.locator('#dependencyEnabled').isDisabled(), true);
+    await page.locator('[data-view="webhooks"]').click();
+    await page.locator('#dependencyPlanTab').click();
+    await page.locator('#dependencyPlan .is-warning').waitFor();
+    assert.equal(await page.locator('#dependencyApply').isVisible(), false);
+    Object.assign(status, dependencyFixture(), { unreachable: false, candidates: [] });
+    await page.locator('[data-view="dashboard"]').click();
+    await page.locator('#dependencyState[data-state="disabled"]').waitFor();
+    await assertVisible(page, '#dependencyState[data-state="disabled"]');
+    await page.locator('#dependencyDashboard [data-dep-command="sync"]:enabled').waitFor();
+    await page.locator('[data-view="webhooks"]').click();
+    await page.locator('#dependencyCandidatesTab').click();
+    await page.locator('#dependencyCandidates[aria-busy="false"] #dependencyClasses .dep-empty').waitFor();
+    assert.equal(await page.locator('#dependencyCandidates [data-dep-command="sync"]').isEnabled(), true);
+    assert.match(await page.locator('[data-i18n="mapping.referenceWarning"]').textContent(), /По умолчанию/);
+    await page.context().addCookies([{ name: 'c2m_lang', value: 'en', url: page.url() }]);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('#dependencyDecisionsLink').click();
+    await page.locator('#dependencyCandidates[aria-busy="false"] #dependencyClasses .dep-empty').waitFor();
+    assert.match(await page.locator('[data-i18n="mapping.referenceWarning"]').textContent(), /By default/);
+    assert.match(await page.locator('[data-i18n="help.dependencies.1"]').textContent(), /off by default/);
+    assert.match(await page.locator('#dependencyClasses').textContent(), /No related classes/);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
   }
 });
 

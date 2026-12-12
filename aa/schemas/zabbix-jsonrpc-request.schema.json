@@ -2,6 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cmdb2monitoring.local/schemas/zabbix-jsonrpc-request.schema.json",
   "title": "Zabbix JSON-RPC request",
+  "$defs": {
+    "uuid": { "type": "string", "description": "Nonzero UUID (D or N)", "pattern": "^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$" }
+  },
   "type": "object",
   "required": [
     "jsonrpc",
@@ -47,11 +50,20 @@
     },
     "cmdb2monitoring": {
       "type": "object",
+      "description": "Dependency attemptId and requestId are Kafka headers only. JSON-RPC id is not a receipt ID.",
+      "if": { "required": ["recalculationId"] },
+      "then": {
+        "required": ["correlationId", "hostProfile"],
+        "properties": { "correlationId": { "$ref": "#/$defs/uuid" } }
+      },
       "additionalProperties": true,
       "properties": {
         "eventType": {
           "type": "string"
         },
+        "recalculationId": { "$ref": "#/$defs/uuid" },
+        "attemptId": false,
+        "requestId": false,
         "correlationId": {
           "type": "string"
         },

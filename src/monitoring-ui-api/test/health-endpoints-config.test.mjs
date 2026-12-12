@@ -62,6 +62,14 @@ test('production JSON override uses all Compose services and separate token envi
   assert.equal(converter.RulesStatusToken, 'test-status-token');
 });
 
+test('optional dependency index never replaces a required service or accepts another hostname', () => {
+  const extra = { Name:'cmdbdependencies2kafka', Url:'http://cmdbdependencies2kafka:8080/ready' };
+  const options = { environment:'Production', environmentVariables:productionEnvironment };
+  assert.equal(normalizeHealthEndpoints([...productionEndpoints(),extra],options).length,5);
+  assert.throws(()=>normalizeHealthEndpoints([...productionEndpoints().slice(1),extra],options),/mandatory/);
+  assert.throws(()=>normalizeHealthEndpoints([...productionEndpoints(),{...extra,Url:'http://localhost:8080/ready'}],options),/Compose DNS/);
+});
+
 test('production rejects incomplete or non-Compose endpoint topology', () => {
   assert.throws(
     () => normalizeHealthEndpoints([], { environment: 'Production' }),

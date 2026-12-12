@@ -55,6 +55,7 @@ builder.Services.AddOptions<KafkaOptions>()
     .Validate(options => options.Input.HasValidSslEndpointIdentificationAlgorithm(), "Kafka input SSL endpoint identification algorithm is invalid.")
     .Validate(options => ProductionSecurityGuards.AllowsKafkaProtocol(builder.Environment, options.Input.SecurityProtocol, options.Input.AllowPlaintextKafka), "Production Kafka input requires Ssl/SaslSsl unless AllowPlaintextKafka is true.")
     .Validate(options => options.Input.HasValidAutoOffsetReset(), "Kafka input auto offset reset is invalid.")
+    .Validate(options => !options.Input.EnableAutoCommit, "Kafka input EnableAutoCommit must be false for reliable processing.")
     .Validate(options => options.Input.PollTimeoutMs > 0, "Kafka input poll timeout must be greater than zero.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.Output.BootstrapServers), "Kafka output bootstrap servers are required.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.Output.Topic), "Kafka output topic is required.")
@@ -149,6 +150,7 @@ builder.Services.AddHttpClient<ZabbixClient>((services, client) =>
     var options = services.GetRequiredService<IOptions<ZabbixOptions>>().Value;
     client.Timeout = TimeSpan.FromMilliseconds(options.RequestTimeoutMs);
 })
+    .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(services =>
     {
         var options = services.GetRequiredService<IOptions<ZabbixOptions>>().Value;
@@ -158,7 +160,7 @@ builder.Services.AddHttpClient<ZabbixClient>((services, client) =>
     {
         var options = services.GetRequiredService<IOptions<ZabbixOptions>>().Value;
         var logger = services.GetRequiredService<ILogger<HttpClientResilienceHandler>>();
-        return new HttpClientResilienceHandler(options.Resilience, logger);
+        return new HttpClientResilienceHandler(options.Resilience, new SafeResilienceLogger(logger));
     });
 builder.Services.AddSingleton<IZabbixClient>(services => services.GetRequiredService<ZabbixClient>());
 builder.Services.AddSingleton<ZabbixRequestReader>();

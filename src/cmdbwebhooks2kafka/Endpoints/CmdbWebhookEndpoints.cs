@@ -51,12 +51,14 @@ public static class CmdbWebhookEndpoints
                 return Results.Unauthorized();
             }
 
-            JsonElement payload;
+            var correlationId = KafkaCorrelation.Ensure(request.Headers[KafkaCorrelation.HeaderName].FirstOrDefault());
+            CmdbWebhookEnvelope envelope;
 
             try
             {
-                using var document = await JsonDocument.ParseAsync(request.Body, cancellationToken: cancellationToken);
-                payload = document.RootElement.Clone();
+                using var document = await JsonDocument.ParseAsync(request.Body,
+                    new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken);
+                envelope = CmdbWebhookEnvelope.FromPayload(document.RootElement, options, correlationId);
             }
             catch (JsonException ex)
             {
@@ -69,8 +71,16 @@ public static class CmdbWebhookEndpoints
                 });
             }
 
-            var correlationId = KafkaCorrelation.Ensure(request.Headers[KafkaCorrelation.HeaderName].FirstOrDefault());
-            var envelope = CmdbWebhookEnvelope.FromPayload(payload, options, correlationId);
+            var topic = kafkaOptions.Value.TopicFor(envelope.IsRelated);
+            var reason = envelope.SkipReason(options);
+            if (envelope.IsRelated && string.IsNullOrWhiteSpace(topic)) reason = "dependencies_disabled";
+            if (reason is not null)
+            {
+                metrics.Increment("webhook_ignored");
+                logger.LogBasic(debugLoggingOptions, "Ignored webhook: {Reason}, correlation {CorrelationId}", reason, envelope.CorrelationId);
+                return Results.Accepted(value: new { status = "ignored", reason, envelope.CorrelationId });
+            }
+
             logger.LogBasic(
                 debugLoggingOptions,
                 "Received webhook payload for event {EventType}, entity type {EntityType}, entity id {EntityId}, correlation {CorrelationId}",
@@ -78,11 +88,6 @@ public static class CmdbWebhookEndpoints
                 envelope.EntityType ?? "<unknown>",
                 envelope.EntityId ?? "<unknown>",
                 envelope.CorrelationId);
-            logger.LogVerbose(
-                debugLoggingOptions,
-                "Webhook payload JSON {WebhookPayload}",
-                payload.GetRawText());
-
             logger.LogInformation(
                 "Received CMDBuild webhook event {EventType} for {EntityType} {EntityId}",
                 envelope.EventType,
@@ -97,13 +102,13 @@ public static class CmdbWebhookEndpoints
                 envelope.EventType,
                 envelope.EntityType ?? "<unknown>",
                 envelope.EntityId ?? "<unknown>",
-                kafkaOptions.Value.Topic,
+                topic,
                 envelope.CorrelationId);
 
             return Results.Accepted(value: new
             {
                 status = "accepted",
-                kafkaOptions.Value.Topic,
+                topic,
                 envelope.EventType,
                 envelope.EntityType,
                 envelope.EntityId,

@@ -31,7 +31,7 @@ public sealed class FileProcessingStateStore(
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException)
         {
-            logger.LogWarning(ex, "Failed to read processing state from {StateFilePath}", filePath);
+            logger.LogWarning("Failed to read processing state ({ExceptionType})", ex.GetType().Name);
             return null;
         }
     }

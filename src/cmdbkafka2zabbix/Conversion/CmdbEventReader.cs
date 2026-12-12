@@ -7,8 +7,10 @@ public sealed class CmdbEventReader
 {
     public CmdbSourceEvent Read(string messageValue, ConversionRulesDocument rules)
     {
-        using var document = JsonDocument.Parse(messageValue);
+        using var document = JsonDocument.Parse(messageValue, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Expected a CMDB event object.");
         var payload = root.TryGetProperty("payload", out var payloadElement)
             ? payloadElement
             : root;
@@ -19,6 +21,31 @@ public sealed class CmdbEventReader
         var source = ReadString(root, "source") ?? "cmdbuild";
         var receivedAt = ReadDateTimeOffset(root, "receivedAt");
         var sourceFields = ReadConfiguredFields(payload, rules);
+        var correlationId = ReadString(root, "correlationId");
+        string? recalculationId = null;
+
+        // Only the outer Kafka envelope is authoritative. Card fields are never control metadata.
+        var trigger = ReadString(root, "triggerType");
+        if (trigger == "dependency")
+        {
+            recalculationId = ReadString(root, "recalculationId");
+            var className = ReadString(root, "className");
+            if (ReadString(root, "source") != "cmdbuild" || ReadString(root, "eventType") != "update"
+                || !IsUuid(recalculationId) || !IsUuid(correlationId)
+                || string.IsNullOrWhiteSpace(className) || className.Length > 128 || className.Any(char.IsControl)
+                || entityId is not { Length: > 0 and <= 20 } || !entityId.All(char.IsAsciiDigit)
+                || payloadElement.ValueKind != JsonValueKind.Object
+                || ReadString(payload, "id") != entityId || ReadString(payload, "className") != className)
+                throw new JsonException("Invalid dependency recalculation envelope.");
+
+            entityType = className;
+            sourceFields["entityId"] = entityId;
+            sourceFields["className"] = className;
+        }
+        else if (trigger is not (null or "direct"))
+        {
+            throw new JsonException("Unsupported CMDB event trigger.");
+        }
 
         var configuredEntityId = ReadConfiguredField(sourceFields, "entityId");
         var configuredCode = ReadConfiguredField(sourceFields, "code");
@@ -45,21 +72,23 @@ public sealed class CmdbEventReader
             ZabbixTag: configuredZabbixTag,
             SourceFields: sourceFields,
             ReceivedAt: receivedAt,
-            Payload: payload.Clone());
+            Payload: payload.Clone())
+        {
+            CorrelationId = correlationId,
+            RecalculationId = recalculationId
+        };
     }
+
+    private static bool IsUuid(string? value) =>
+        value is { Length: 32 or 36 } && (Guid.TryParseExact(value, "D", out var id)
+            || Guid.TryParseExact(value, "N", out id)) && id != Guid.Empty;
 
     private static Dictionary<string, string> ReadConfiguredFields(JsonElement payload, ConversionRulesDocument rules)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (fieldName, fieldRule) in rules.Source.Fields)
         {
-            var sourceNames = SourceNames(fieldRule).ToArray();
-            if (sourceNames.Length == 0)
-            {
-                continue;
-            }
-
-            var value = sourceNames
+            var value = fieldRule.PayloadAliases(fieldName)
                 .Select(sourceName => ReadString(payload, sourceName))
                 .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
             if (!string.IsNullOrWhiteSpace(value))
@@ -69,22 +98,6 @@ public sealed class CmdbEventReader
         }
 
         return values;
-    }
-
-    private static IEnumerable<string> SourceNames(SourceFieldRule rule)
-    {
-        if (!string.IsNullOrWhiteSpace(rule.Source))
-        {
-            yield return rule.Source;
-        }
-
-        foreach (var source in rule.Sources)
-        {
-            if (!string.IsNullOrWhiteSpace(source))
-            {
-                yield return source;
-            }
-        }
     }
 
     private static string? ReadConfiguredField(IReadOnlyDictionary<string, string> sourceFields, string fieldName)
@@ -101,8 +114,11 @@ public sealed class CmdbEventReader
 
         if (!element.TryGetProperty(propertyName, out var value))
         {
+            // TriggerType is CMDBuild card data, never the triggerType routing field.
+            if (propertyName == "TriggerType") return null;
             foreach (var property in element.EnumerateObject())
             {
+                if (property.NameEquals("TriggerType")) continue;
                 if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase))
                 {
                     value = property.Value;

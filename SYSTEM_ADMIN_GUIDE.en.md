@@ -4,6 +4,16 @@ This guide describes how to prepare and operate `cmdb2monitoring` from the syste
 
 ## Responsibilities
 
+Before starting the dependencies profile, validate the effective deployment. Do not log rendered Compose JSON: it contains secrets.
+
+```bash
+docker compose --env-file deploy/production.env --env-file deploy/dependencies.env \
+  -f deploy/compose.production.yml config --format json |
+  ./scripts/validate-production-runtime.sh --production
+```
+
+Configure Kafka (`LOGS_ENABLED=true` and a dedicated writable topic), syslog (insert `-f deploy/compose.logging-syslog.yml` before `config`) or Vector (append `--collector-config /path/to/vector.json`, direct service-labelled docker_logs to HTTP). No arguments validate templates only. Confirm actual receipt of `service_started`. See [upgrade and reconciliation](PROJECT_DOCUMENTATION.en.md#upgrade-and-reconcile-results).
+
 The system administrator is responsible for:
 - microservice, Kafka topic, CMDBuild, and Zabbix availability;
 - UI/BFF and microservice runtime settings;
@@ -244,7 +254,7 @@ Practical consequences:
 | Zabbix template/group was added but catalog was not resynced | UI cannot select it or logical control shows it missing | Sync Zabbix catalog and metadata |
 | Rules were saved in the browser but not published to the microservice source | Dashboard shows different versions, converter keeps old rules | Check Dashboard versions and reload after publishing |
 | Rule needs a new webhook field but webhook was not updated | Converter receives no value, mapping does not fire | Analyze and load webhooks after rules changes |
-| Only a referenced/domain object changed, while the source card did not | Source-card webhook is not emitted, monitoring may not update | Touch the source card, add webhook logic for the related class, or plan a separate process |
+| Only the referenced card or relation changed | No source-card webhook | By default, update the source card. For automatic recalculation deploy the `dependencies` profile, enable recalculation under General, approve the related class and apply its dependency webhooks. For removals without a webhook wait for reconciliation or sync the index. See [instructions](PROJECT_DOCUMENTATION.en.md#related-card-recalculation). |
 | A domain returns several related objects and the rule writes to a scalar Zabbix field | UI should block the mapping; manual JSON can be ambiguous | Use Zabbix multi-value structures or separate hostProfiles |
 | Dynamic host group is enabled without value control | Many Zabbix groups can be created | Analyze values first, normalize lookup values, restrict with regex |
 | `zabbixbindings2cmdbuild` is stopped or lacks permissions | Host is created, but `zabbix_main_hostid`/binding is not written; update uses fallback | Check health 5083, logs, and CMDBuild permissions |

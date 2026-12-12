@@ -66,9 +66,7 @@ public sealed class KafkaConversionWorker(
         if (previousState is not null)
         {
             logger.LogInformation(
-                "Loaded processing state: last entity {EntityId}, event {EventType}, input {Topic}[{Partition}]@{Offset}, processed at {ProcessedAt}",
-                previousState.LastEntityId ?? "<unknown>",
-                previousState.LastEventType ?? "<unknown>",
+                "Loaded processing state: input {Topic}[{Partition}]@{Offset}, processed at {ProcessedAt}",
                 previousState.LastInputTopic ?? "<unknown>",
                 previousState.LastInputPartition,
                 previousState.LastInputOffset,
@@ -108,11 +106,10 @@ public sealed class KafkaConversionWorker(
 
                     logger.LogBasic(
                         debugLoggingOptions,
-                        "Consumed CMDBuild Kafka event from {Topic}[{Partition}]@{Offset}, key {KafkaKey}",
+                        "Consumed CMDBuild Kafka event from {Topic}[{Partition}]@{Offset}",
                         consumed.Topic,
                         consumed.Partition.Value,
-                        consumed.Offset.Value,
-                        consumed.Message.Key ?? "<empty>");
+                        consumed.Offset.Value);
                     var inputPayload = SafePayloadDiagnostics.DescribeJson(consumed.Message.Value);
                     logger.LogVerbose(
                         debugLoggingOptions,
@@ -135,7 +132,7 @@ public sealed class KafkaConversionWorker(
                 catch (ConsumeException ex)
                 {
                     consumerReadiness.MarkConsumerError(ex.Error.IsFatal);
-                    logger.LogError(ex, "Kafka consume error: {KafkaReason}; fatal {KafkaFatal}", ex.Error.Reason, ex.Error.IsFatal);
+                    logger.LogError("Kafka consume error: {KafkaErrorCode}; fatal {KafkaFatal}", ex.Error.Code, ex.Error.IsFatal);
                     if (ex.Error.IsFatal)
                     {
                         Environment.ExitCode = 1;
@@ -150,14 +147,15 @@ public sealed class KafkaConversionWorker(
                 {
                     consumerReadiness.MarkUnavailable();
                     logger.LogError(
-                        ex,
-                        "Failed to process Kafka message from {Topic}[{Partition}]@{Offset}; stopping consumer for retry after restart",
+                        "Failed to process Kafka message ({ErrorType}) from {Topic}[{Partition}]@{Offset}; stopping consumer for retry after restart",
+                        ex.GetType().Name,
                         consumed?.Topic ?? "<unknown>",
                         consumed?.Partition.Value,
                         consumed?.Offset.Value);
 
                     Environment.ExitCode = 1;
-                    throw;
+                    // The host logs unhandled worker exceptions, including their inner messages.
+                    throw new InvalidOperationException($"Kafka conversion failed ({ex.GetType().Name}).");
                 }
             }
         }
@@ -195,7 +193,7 @@ public sealed class KafkaConversionWorker(
         }
     }
 
-    private async Task ProcessMessageAsync(
+    internal async Task ProcessMessageAsync(
         ConsumeResult<string, string> consumed,
         IConsumer<string, string> consumer,
         CancellationToken cancellationToken)
@@ -211,34 +209,31 @@ public sealed class KafkaConversionWorker(
         var rules = await rulesProvider.GetRulesAsync(cancellationToken);
         rulesMs = stageStopwatch.ElapsedMilliseconds;
         CmdbSourceEvent source;
-        var correlationId = KafkaCorrelation.Ensure(consumed.Message.Headers);
+        var headerCorrelation = KafkaCorrelation.Read(consumed.Message.Headers);
+        var correlationId = KafkaCorrelation.Ensure(headerCorrelation);
 
         try
         {
             stageStopwatch.Restart();
             source = eventReader.Read(consumed.Message.Value, rules);
+            if (source.RecalculationId is not null || headerCorrelation is null)
+                correlationId = KafkaCorrelation.Ensure(source.CorrelationId ?? correlationId);
             source = await fieldResolver.ResolveAsync(source, rules, cancellationToken);
             readResolveMs = stageStopwatch.ElapsedMilliseconds;
             logger.LogBasic(
                 debugLoggingOptions,
-                "Resolved CMDBuild event {EventType} for {ClassName}/{EntityId} with {FieldCount} source field(s), correlation {CorrelationId}",
-                source.EventType,
-                source.ClassName ?? source.EntityType ?? "<unknown>",
-                source.EntityId ?? "<unknown>",
+                "Resolved CMDBuild event with {FieldCount} source field(s), correlation {CorrelationId}",
                 source.SourceFields.Count,
-                correlationId);
+                Guid.TryParse(correlationId, out var uuid) ? uuid.ToString("D") : "<redacted>");
             logger.LogVerbose(
                 debugLoggingOptions,
-                "Resolved CMDBuild source fields for {ClassName}/{EntityId}: {SourceFieldNames}",
-                source.ClassName ?? source.EntityType ?? "<unknown>",
-                source.EntityId ?? "<unknown>",
+                "Resolved CMDBuild source fields: {SourceFieldNames}",
                 SafePayloadDiagnostics.DescribeFieldNames(source.SourceFields.Keys));
         }
         catch (JsonException ex)
         {
             readResolveMs = stageStopwatch.ElapsedMilliseconds;
             logger.LogWarning(
-                ex,
                 "Skipping invalid JSON message from {Topic}[{Partition}]@{Offset}",
                 consumed.Topic,
                 consumed.Partition.Value,
@@ -265,7 +260,6 @@ public sealed class KafkaConversionWorker(
             stateCommitMs = stageStopwatch.ElapsedMilliseconds;
             LogStageDurations(
                 consumed,
-                source: null,
                 outcome: "invalid_json",
                 totalStopwatch.ElapsedMilliseconds,
                 rulesMs,
@@ -281,55 +275,29 @@ public sealed class KafkaConversionWorker(
         var results = await converter.ConvertAsync(source, rules, cancellationToken);
         convertMs = stageStopwatch.ElapsedMilliseconds;
         var publishableResults = results.Where(result => result.ShouldPublish).ToArray();
+        string? SkipReason(ZabbixConversionResult result) =>
+            source.RecalculationId is null ? result.SkipReason : result.SafeSkipReason;
+
         logger.LogBasic(
             debugLoggingOptions,
-            "Converted CMDBuild event {EventType} for {EntityId}: {PublishableCount} publishable result(s), {SkippedCount} skipped result(s)",
-            source.EventType,
-            source.EntityId ?? "<unknown>",
+            "Converted CMDBuild event: {PublishableCount} publishable result(s), {SkippedCount} skipped result(s)",
             publishableResults.Length,
             results.Count(result => !result.ShouldPublish));
         foreach (var skippedResult in results.Where(result => !result.ShouldPublish))
         {
             logger.LogInformation(
-                "Skipped CMDBuild event {EventType} for entity {EntityId}, profile {ProfileName}: {SkipReason}",
-                skippedResult.EventType,
-                skippedResult.EntityId ?? "<unknown>",
+                "Skipped CMDBuild event, profile {ProfileName}: {SkipReason}",
                 skippedResult.ProfileName ?? "<default>",
-                skippedResult.SkipReason);
-        }
-
-        if (publishableResults.Length == 0)
-        {
-            stageStopwatch.Restart();
-            await WriteStateAndCommitAsync(
-                consumed,
-                consumer,
-                source.EntityId,
-                source.EventType,
-                outputPublished: false,
-                skipReason: string.Join(';', results.Select(result => result.SkipReason).Where(reason => !string.IsNullOrWhiteSpace(reason))),
-                cancellationToken);
-            metrics.Increment("conversion_skipped");
-            stateCommitMs = stageStopwatch.ElapsedMilliseconds;
-            LogStageDurations(
-                consumed,
-                source,
-                outcome: "skipped",
-                totalStopwatch.ElapsedMilliseconds,
-                rulesMs,
-                readResolveMs,
-                convertMs,
-                publishMs,
-                stateCommitMs);
-
-            return;
+                skippedResult.SafeSkipReason);
         }
 
         DeliveryResult<string, string>? lastDeliveryResult = null;
         stageStopwatch.Restart();
+        // A replay of the same offset must not reuse IDs from a partially delivered attempt.
+        var attempt = source.RecalculationId is { } id ? new DependencyAttempt(id) : null;
         foreach (var result in publishableResults)
         {
-            lastDeliveryResult = await publisher.PublishAsync(result, correlationId, cancellationToken);
+            lastDeliveryResult = await publisher.PublishAsync(result, correlationId, attempt, cancellationToken);
             var resultPayload = SafePayloadDiagnostics.DescribeJson(result.Value);
             logger.LogVerbose(
                 debugLoggingOptions,
@@ -340,24 +308,29 @@ public sealed class KafkaConversionWorker(
                 resultPayload.Sha256,
                 resultPayload.FieldNames);
         }
+        // A failed request or summary delivery must leave the input offset uncommitted.
+        if (attempt is not null && !string.IsNullOrWhiteSpace(kafkaOptions.Value.DependencyResultsTopic))
+            await publisher.PublishDependencyResultAsync(attempt, correlationId, results, cancellationToken);
         publishMs = stageStopwatch.ElapsedMilliseconds;
 
         stageStopwatch.Restart();
+        var published = publishableResults.Length > 0;
+        var skipReason = published ? null : string.Join(';', results.Select(SkipReason).Where(reason => !string.IsNullOrWhiteSpace(reason)));
         await WriteStateAndCommitAsync(
             consumed,
             consumer,
             source.EntityId,
             source.EventType,
-            outputPublished: true,
-            skipReason: null,
+            outputPublished: published,
+            skipReason: skipReason,
             cancellationToken,
             outputTopic: lastDeliveryResult?.Topic);
-        metrics.Increment("conversion_published", publishableResults.Length);
+        if (published) metrics.Increment("conversion_published", publishableResults.Length);
+        else metrics.Increment("conversion_skipped");
         stateCommitMs = stageStopwatch.ElapsedMilliseconds;
         LogStageDurations(
             consumed,
-            source,
-            outcome: "published",
+            outcome: published ? "published" : "skipped",
             totalStopwatch.ElapsedMilliseconds,
             rulesMs,
             readResolveMs,
@@ -366,15 +339,12 @@ public sealed class KafkaConversionWorker(
             stateCommitMs);
 
         logger.LogInformation(
-            "Processed CMDBuild event {EventType} for entity {EntityId} into {PublishedCount} Zabbix request(s)",
-            source.EventType,
-            source.EntityId ?? "<unknown>",
+            "Processed CMDBuild event into {PublishedCount} Zabbix request(s)",
             publishableResults.Length);
     }
 
     private void LogStageDurations(
         ConsumeResult<string, string> consumed,
-        CmdbSourceEvent? source,
         string outcome,
         long totalMs,
         long rulesMs,
@@ -385,11 +355,10 @@ public sealed class KafkaConversionWorker(
     {
         logger.LogBasic(
             debugLoggingOptions,
-            "CMDBuild conversion stage durations for {Topic}[{Partition}]@{Offset}, entity {EntityId}, outcome {Outcome}: total {TotalMs} ms, rules {RulesMs} ms, readResolve {ReadResolveMs} ms, convert {ConvertMs} ms, publish {PublishMs} ms, stateCommit {StateCommitMs} ms",
+            "CMDBuild conversion stage durations for {Topic}[{Partition}]@{Offset}, outcome {Outcome}: total {TotalMs} ms, rules {RulesMs} ms, readResolve {ReadResolveMs} ms, convert {ConvertMs} ms, publish {PublishMs} ms, stateCommit {StateCommitMs} ms",
             consumed.Topic,
             consumed.Partition.Value,
             consumed.Offset.Value,
-            source?.EntityId ?? consumed.Message.Key ?? "<unknown>",
             outcome,
             totalMs,
             rulesMs,
@@ -459,11 +428,10 @@ public sealed class KafkaConversionWorker(
 
         logger.LogBasic(
             debugLoggingOptions,
-            "Committed CMDBuild Kafka event {Topic}[{Partition}]@{Offset}, output published {OutputPublished}, skip reason {SkipReason}",
+            "Committed CMDBuild Kafka event {Topic}[{Partition}]@{Offset}, output published {OutputPublished}",
             consumed.Topic,
             consumed.Partition.Value,
             consumed.Offset.Value,
-            outputPublished,
-            skipReason ?? "<none>");
+            outputPublished);
     }
 }

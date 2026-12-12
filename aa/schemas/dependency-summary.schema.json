@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cmdb2monitoring.local/schemas/dependency-summary.schema.json",
+  "title": "Dependency conversion summary",
+  "$defs": {
+    "uuid": { "type": "string", "description": "Nonzero UUID (D or N)", "pattern": "^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$" }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["recalculationId", "correlationId", "attemptId", "requestIds", "published", "skipped", "reasons"],
+  "properties": {
+    "recalculationId": { "$ref": "#/$defs/uuid" },
+    "correlationId": { "$ref": "#/$defs/uuid" },
+    "attemptId": { "$ref": "#/$defs/uuid" },
+    "requestIds": { "type": "array", "items": { "$ref": "#/$defs/uuid" }, "uniqueItems": true },
+    "published": { "type": "integer", "minimum": 0, "description": "Must equal requestIds.length, including zero." },
+    "skipped": { "type": "integer", "minimum": 0 },
+    "reasons": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z_]{1,64}$" } }
+  },
+  "if": { "properties": { "published": { "const": 0 } } },
+  "then": { "properties": { "requestIds": { "maxItems": 0 } } },
+  "else": { "properties": { "requestIds": { "minItems": 1 } } }
+}

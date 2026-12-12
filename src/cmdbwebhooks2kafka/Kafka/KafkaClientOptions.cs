@@ -38,6 +38,7 @@ public abstract class KafkaClientOptions
     {
         var config = new ProducerConfig
         {
+            AllowAutoCreateTopics = false,
             BootstrapServers = BootstrapServers,
             ClientId = ClientId,
             SecurityProtocol = GetSecurityProtocol(),

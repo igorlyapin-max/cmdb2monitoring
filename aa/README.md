@@ -14,11 +14,14 @@
 - `asyncapi/cmdb2monitoring.asyncapi.yaml` - описание Kafka-потоков.
 - `openapi/cmdbwebhooks2kafka.openapi.yaml` - HTTP API webhook-сервиса.
 - `openapi/health.openapi.yaml` - health endpoints микросервисов.
+- `openapi/cmdbdependencies2kafka.openapi.yaml` - H1, M1, OAPI11: состояние, метрики и управление пересчётом через BFF.
+- `openapi/cmdbuild-dependencies.consumed.openapi.yaml` - OAPI12: потребляемый поднабор CMDBuild REST v4.
 - `openapi/monitoring-ui-api.openapi.yaml` - HTTP API frontend/BFF.
 - `maps/healthcheck-map.md` - карта healthcheck.
 - `maps/kafka-access-map.md` - карта доступов Kafka.
 - `maps/metrics-map.md` - карта метрик.
 - `xlsx/metrics-map.xlsx` - поставочное XLSX-представление карты метрик.
+- `xlsx/healthcheck-map.xlsx`, `xlsx/kafka-access-map.xlsx`, `xlsx/event-logging-map.xlsx` и `xlsx/secrets-rotation-map.xlsx` - представления карт проверок, Kafka, событий и секретов.
 - `maps/secrets-map.md` - карта секретов.
 - `maps/event-registration-map.md` - карта регистрации событий.
 - `configuration-files.md` - описание конфигурационных файлов и параметров.

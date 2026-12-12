@@ -38,7 +38,8 @@ public static class ConversionRulesSchemaValidator
         if (rules.Defaults.Tags.Concat(rules.TagSelectionRules.SelectMany(rule => rule.Tags))
             .Any(item => string.Equals(item.Tag?.Trim(), "cmdb2monitoring.identity", StringComparison.OrdinalIgnoreCase)))
             errors.Add("The tag cmdb2monitoring.identity is reserved for the Zabbix writer.");
-        RejectLegacyProperties(document.RootElement, "$", errors);
+        ValidateProperties(document.RootElement, "$", errors);
+        ValidateSourceFields(rules, errors);
         ValidateConditionRules(rules, errors);
         ValidateEventRoutingRules(rules, errors);
         SelectionStrategies.Validate(rules.SelectionStrategies, "$", errors);
@@ -57,13 +58,18 @@ public static class ConversionRulesSchemaValidator
         return errors;
     }
 
-    private static void RejectLegacyProperties(JsonElement element, string path, List<string> errors)
+    private static void ValidateProperties(JsonElement element, string path, List<string> errors)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
             foreach (var property in element.EnumerateObject())
             {
                 var propertyPath = $"{path}.{property.Name}";
+                if (property.Name.Equals("enabled", StringComparison.OrdinalIgnoreCase)
+                    && !property.NameEquals("enabled") && !path.Equals("$.source.fields", StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"{propertyPath} must be spelled enabled.");
+                }
                 if (LegacyConditionProperties.Contains(property.Name, StringComparer.OrdinalIgnoreCase))
                 {
                     errors.Add($"{propertyPath} is not supported; use when.expression.");
@@ -82,7 +88,7 @@ public static class ConversionRulesSchemaValidator
                     errors.Add($"{propertyPath} is not supported; declare every monitoring template in templateSelectionRules.");
                 }
 
-                RejectLegacyProperties(property.Value, propertyPath, errors);
+                ValidateProperties(property.Value, propertyPath, errors);
             }
         }
         else if (element.ValueKind == JsonValueKind.Array)
@@ -90,8 +96,34 @@ public static class ConversionRulesSchemaValidator
             var index = 0;
             foreach (var item in element.EnumerateArray())
             {
-                RejectLegacyProperties(item, $"{path}[{index}]", errors);
+                ValidateProperties(item, $"{path}[{index}]", errors);
                 index++;
+            }
+        }
+    }
+
+    private static void ValidateSourceFields(ConversionRulesDocument rules, List<string> errors)
+    {
+        foreach (var (name, field) in rules.Source.Fields)
+        {
+            // Same discriminator as CmdbWebhookEnvelope: only the exact card attribute is exempt.
+            var reserved = field.PayloadAliases(name).FirstOrDefault(alias =>
+                alias != "TriggerType" && alias.Equals("triggerType", StringComparison.OrdinalIgnoreCase));
+            if (reserved is not null)
+                errors.Add($"source.fields.{name} uses reserved payload alias '{reserved}'.");
+            if (string.IsNullOrWhiteSpace(field.CmdbPath)) continue;
+            var segments = field.CmdbPath.Split('.', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var hasDomain = false;
+            for (var index = 0; index < segments.Length; index++)
+            {
+                var segment = segments[index];
+                if (!segment.StartsWith("{domain:", StringComparison.OrdinalIgnoreCase)) continue;
+                if (hasDomain || index > 1 || !segment.EndsWith('}') || string.IsNullOrWhiteSpace(segment["{domain:".Length..^1]))
+                {
+                    errors.Add($"source.fields.{name}.cmdbPath has an unsupported domain path; only one domain is allowed, before reference attributes.");
+                    break;
+                }
+                hasDomain = true;
             }
         }
     }
@@ -100,10 +132,16 @@ public static class ConversionRulesSchemaValidator
     {
         ValidateConditions(rules.MonitoringSuppressionRules, "monitoringSuppressionRules", rule => rule.When, errors);
         ValidateConditions(rules.HostProfiles, "hostProfiles", rule => rule.When, errors);
+        var profileNames = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         for (var index = 0; index < rules.HostProfiles.Length; index++)
         {
             var profile = rules.HostProfiles[index];
             var path = $"hostProfiles[{index}]";
+            var name = profile.Name?.Trim();
+            if (string.IsNullOrEmpty(name))
+                errors.Add($"{path}.name is required.");
+            else if (!profileNames.TryAdd(name, index))
+                errors.Add($"{path}.name is a duplicate of hostProfiles[{profileNames[name]}].name.");
             ValidateProfileFields(profile.When.Expression, profile, path, rules, errors);
             ValidateConditions(profile.Interfaces, $"{path}.interfaces", rule => rule.When, errors);
             for (var i = 0; i < profile.Interfaces.Length; i++)
@@ -227,16 +265,15 @@ public static class ConversionRulesSchemaValidator
         SelectionRule? selection = null)
     {
         var dependencies = ConditionEvaluator.Dependencies(expression).ToHashSet(StringComparer.Ordinal);
-        if (selection is null && dependencies.Count == 0) return;
         foreach (var dependency in dependencies)
         {
             if (!dependency.Equals("Code", StringComparison.OrdinalIgnoreCase) && !rules.Source.Fields.ContainsKey(dependency))
                 errors.Add($"{path} references unknown source field '{dependency}' in a substitution.");
         }
         var fields = new HashSet<string>(dependencies);
+        fields.UnionWith(CollectConditionFields(expression));
         if (selection is not null)
         {
-            fields.UnionWith(CollectConditionFields(expression));
             foreach (var field in fields.Where(field => SameField(field, "className") || SameField(field, "outputProfile")))
                 errors.Add($"{path} cannot use '{field}' when scoped to hostProfile; derive the class from the profile.");
             if (!string.IsNullOrWhiteSpace(selection.ValueField)) fields.Add(selection.ValueField);
@@ -258,8 +295,9 @@ public static class ConversionRulesSchemaValidator
                 || SameField(field, "className") || SameField(field, "outputProfile")))
                 continue;
 
-            var sourceField = dependency ? rules.Source.Fields.GetValueOrDefault(field)
-                : rules.Source.Fields.FirstOrDefault(item => SameField(item.Key, field)).Value;
+            var sourceField = rules.Source.Fields.GetValueOrDefault(field);
+            if (sourceField is null && !dependency)
+                sourceField = rules.Source.Fields.FirstOrDefault(item => SameField(item.Key, field)).Value;
             var sourceClass = CmdbPathClassName(sourceField?.CmdbPath);
             if (string.IsNullOrWhiteSpace(sourceClass)) continue;
             if (profileClasses.Length != 1)

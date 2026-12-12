@@ -68,9 +68,7 @@ public sealed class KafkaZabbixRequestWorker(
         if (previousState is not null)
         {
             logger.LogInformation(
-                "Loaded processing state: last entity {EntityId}, method {Method}, input {Topic}[{Partition}]@{Offset}, success {Success}, processed at {ProcessedAt}",
-                previousState.LastEntityId ?? "<unknown>",
-                previousState.LastMethod ?? "<unknown>",
+                "Loaded processing state: input {Topic}[{Partition}]@{Offset}, success {Success}, processed at {ProcessedAt}",
                 previousState.LastInputTopic ?? "<unknown>",
                 previousState.LastInputPartition,
                 previousState.LastInputOffset,
@@ -78,23 +76,22 @@ public sealed class KafkaZabbixRequestWorker(
                 previousState.ProcessedAt);
         }
 
-        var inputOptions = kafkaOptions.Value.Input;
-        using var consumer = new ConsumerBuilder<string, string>(inputOptions.BuildConsumerConfig())
-            .SetPartitionsAssignedHandler((_, partitions) =>
-            {
-                var assignments = BuildPartitionAssignments(partitions, previousState);
-                foreach (var assignment in assignments.Where(item => item.Offset != Offset.Unset))
-                {
-                    logger.LogInformation(
-                        "Resuming Kafka consumer from state at {Topic}[{Partition}]@{Offset}",
-                        assignment.Topic,
-                        assignment.Partition.Value,
-                        assignment.Offset.Value);
-                }
+        // The local snapshot is diagnostic only. Kafka owns the position on every assignment.
+        using var consumer = new ConsumerBuilder<string, string>(kafkaOptions.Value.Input.BuildConsumerConfig()).Build();
+        try
+        {
+            await ConsumeAsync(consumer, stoppingToken);
+        }
+        catch (Exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            Environment.ExitCode = 1;
+            throw;
+        }
+    }
 
-                return assignments;
-            })
-            .Build();
+    internal async Task ConsumeAsync(IConsumer<string, string> consumer, CancellationToken stoppingToken)
+    {
+        var inputOptions = kafkaOptions.Value.Input;
         consumer.Subscribe(inputOptions.Topic);
 
         logger.LogInformation(
@@ -118,15 +115,14 @@ public sealed class KafkaZabbixRequestWorker(
 
                     logger.LogBasic(
                         debugLoggingOptions,
-                        "Consumed Zabbix request from {Topic}[{Partition}]@{Offset}, key {KafkaKey}",
+                        "Consumed Zabbix request from {Topic}[{Partition}]@{Offset}",
                         consumed.Topic,
                         consumed.Partition.Value,
-                        consumed.Offset.Value,
-                        consumed.Message.Key ?? "<empty>");
+                        consumed.Offset.Value);
                     logger.LogVerbose(
                         debugLoggingOptions,
-                        "Consumed Zabbix request payload {KafkaPayload}",
-                        consumed.Message.Value);
+                        "Consumed Zabbix request with {PayloadLength} characters",
+                        consumed.Message.Value?.Length ?? 0);
 
                     var processingTask = ProcessMessageAsync(consumed, consumer, stoppingToken);
                     TrackInFlightTask(processingTask);
@@ -144,9 +140,9 @@ public sealed class KafkaZabbixRequestWorker(
                         await DelayBeforeNextObjectAsync(stoppingToken);
                     }
                 }
-                catch (ConsumeException ex)
+                catch (ConsumeException ex) when (consumed is null && !ex.Error.IsFatal && ex.ConsumerRecord is null)
                 {
-                    logger.LogError(ex, "Kafka consume error: {KafkaReason}", ex.Error.Reason);
+                    logger.LogError("Kafka consume error: {KafkaCode}", ex.Error.Code);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -154,19 +150,15 @@ public sealed class KafkaZabbixRequestWorker(
                 }
                 catch (Exception ex)
                 {
-                    logger.LogError(
-                        ex,
-                        "Failed to process Kafka message from {Topic}[{Partition}]@{Offset}; message will be retried after restart or next poll",
+                    logger.LogCritical(
+                        "Kafka processing failed at {Topic}[{Partition}]@{Offset} ({ExceptionType}); stopping before the next offset",
                         consumed?.Topic ?? "<unknown>",
                         consumed?.Partition.Value,
-                        consumed?.Offset.Value);
+                        consumed?.Offset.Value,
+                        ex.GetType().Name);
 
-                    if (stopRequested)
-                    {
-                        break;
-                    }
-
-                    await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                    // A later commit would acknowledge this record too. Do not expose raw exceptions to host logs.
+                    throw new InvalidOperationException("Zabbix writer stopped before the next Kafka offset.");
                 }
             }
         }
@@ -203,34 +195,7 @@ public sealed class KafkaZabbixRequestWorker(
         }
     }
 
-    private static List<TopicPartitionOffset> BuildPartitionAssignments(
-        IReadOnlyCollection<TopicPartition> partitions,
-        ProcessingStateDocument? previousState)
-    {
-        return partitions
-            .Select(partition => new TopicPartitionOffset(
-                partition,
-                ResolveStartOffset(partition, previousState)))
-            .ToList();
-    }
-
-    private static Offset ResolveStartOffset(
-        TopicPartition partition,
-        ProcessingStateDocument? previousState)
-    {
-        if (previousState?.LastInputTopic is null
-            || previousState.LastInputPartition is null
-            || previousState.LastInputOffset is null
-            || !string.Equals(previousState.LastInputTopic, partition.Topic, StringComparison.Ordinal)
-            || previousState.LastInputPartition.Value != partition.Partition.Value)
-        {
-            return Offset.Unset;
-        }
-
-        return new Offset(previousState.LastInputOffset.Value + 1);
-    }
-
-    private async Task ProcessMessageAsync(
+    internal async Task ProcessMessageAsync(
         ConsumeResult<string, string> consumed,
         IConsumer<string, string> consumer,
         CancellationToken cancellationToken)
@@ -249,21 +214,17 @@ public sealed class KafkaZabbixRequestWorker(
         {
             request = requestReader.Read(consumed.Message.Key, consumed.Message.Value);
             request.CorrelationId ??= correlationId;
+            correlationId = request.CorrelationId;
             parseMs = stageStopwatch.ElapsedMilliseconds;
             logger.LogBasic(
                 debugLoggingOptions,
-                "Parsed Zabbix request {Method} for entity {EntityId}, profile {HostProfileName}, host {Host}, correlation {CorrelationId}",
-                request.Method,
-                request.EntityId ?? "<unknown>",
-                request.HostProfileName ?? "<default>",
-                request.Host ?? "<unknown>",
-                correlationId);
+                "Parsed Zabbix request in {ParseMs} ms",
+                parseMs);
         }
         catch (JsonException ex)
         {
             parseMs = stageStopwatch.ElapsedMilliseconds;
             logger.LogWarning(
-                ex,
                 "Skipping invalid JSON message from {Topic}[{Partition}]@{Offset}",
                 consumed.Topic,
                 consumed.Partition.Value,
@@ -282,7 +243,7 @@ public sealed class KafkaZabbixRequestWorker(
             await PublishDeadLetterAsync(
                 consumed,
                 "invalid_json",
-                ex.Message,
+                "Invalid Zabbix request JSON.",
                 correlationId,
                 rulesVersion: null,
                 ex,
@@ -311,25 +272,21 @@ public sealed class KafkaZabbixRequestWorker(
         processMs = stageStopwatch.ElapsedMilliseconds;
         logger.LogBasic(
             debugLoggingOptions,
-            "Zabbix processing result for {Method}, entity {EntityId}: success {Success}, sent {ZabbixRequestSent}, error {ErrorCode}",
-            result.Method,
-            result.EntityId ?? "<unknown>",
+            "Zabbix processing result: success {Success}, sent {ZabbixRequestSent}, error {ErrorCode}",
             result.Success,
             result.ZabbixRequestSent,
-            result.ErrorCode ?? "<none>");
+            result.DiagnosticErrorCode ?? "<none>");
         logger.LogVerbose(
             debugLoggingOptions,
-            "Zabbix response JSON for {Method}, entity {EntityId}: {ZabbixResponseJson}",
-            result.Method,
-            result.EntityId ?? "<unknown>",
-            result.ZabbixResponseJson ?? "<empty>");
+            "Zabbix response: {ResponseLength} characters",
+            result.ZabbixResponseJson?.Length ?? 0);
         stageStopwatch.Restart();
         if (!result.Success && string.Equals(result.ErrorCode, "zabbix_api_error", StringComparison.OrdinalIgnoreCase))
         {
             await PublishDeadLetterAsync(
                 consumed,
                 "zabbix_api_error",
-                result.ErrorMessage ?? "Zabbix API request failed after retry attempts.",
+                "Zabbix API request failed after retry attempts.",
                 result.CorrelationId ?? correlationId,
                 result.RulesVersion,
                 exception: null,
@@ -347,12 +304,12 @@ public sealed class KafkaZabbixRequestWorker(
             publishCommitMs);
 
         logger.LogInformation(
-            "Processed Zabbix request {Method} for entity {EntityId}, profile {HostProfileName}, success {Success}, error {ErrorCode}",
-            result.Method,
-            result.EntityId ?? "<unknown>",
-            result.HostProfileName ?? "<default>",
+            "Processed Zabbix request from {Topic}[{Partition}]@{Offset}, success {Success}, error {ErrorCode}",
+            consumed.Topic,
+            consumed.Partition.Value,
+            consumed.Offset.Value,
             result.Success,
-            result.ErrorCode ?? "<none>");
+            result.DiagnosticErrorCode ?? "<none>");
     }
 
     private void LogStageDurations(
@@ -365,12 +322,11 @@ public sealed class KafkaZabbixRequestWorker(
     {
         logger.LogBasic(
             debugLoggingOptions,
-            "Zabbix request stage durations for {Topic}[{Partition}]@{Offset}, entity {EntityId}, method {Method}: total {TotalMs} ms, parse {ParseMs} ms, process {ProcessMs} ms, publishCommit {PublishCommitMs} ms",
+            "Zabbix request stage durations for {Topic}[{Partition}]@{Offset}, success {Success}: total {TotalMs} ms, parse {ParseMs} ms, process {ProcessMs} ms, publishCommit {PublishCommitMs} ms",
             consumed.Topic,
             consumed.Partition.Value,
             consumed.Offset.Value,
-            result.EntityId ?? consumed.Message.Key ?? "<unknown>",
-            result.Method,
+            result.Success,
             totalMs,
             parseMs,
             processMs,
@@ -386,6 +342,8 @@ public sealed class KafkaZabbixRequestWorker(
         Exception? exception,
         CancellationToken cancellationToken)
     {
+        // Neither malformed JSON nor arbitrary macro/PSK/credential fields are safe to replay from the DLQ.
+        var payload = SafePayloadDiagnostics.DescribeJson(consumed.Message.Value);
         var delivery = await deadLetterPublisher.PublishAsync(new KafkaDeadLetterMessage(
             Service: "zabbixrequests2api",
             ErrorCode: errorCode,
@@ -395,7 +353,7 @@ public sealed class KafkaZabbixRequestWorker(
             InputPartition: consumed.Partition.Value,
             InputOffset: consumed.Offset.Value,
             InputKey: consumed.Message.Key,
-            OriginalPayload: consumed.Message.Value,
+            OriginalPayload: JsonSerializer.Serialize(new { redacted = true, byteCount = payload.ByteCount, sha256 = payload.Sha256 }),
             RulesVersion: rulesVersion,
             ExceptionType: exception?.GetType().FullName,
             OccurredAt: DateTimeOffset.UtcNow), cancellationToken);
@@ -428,10 +386,8 @@ public sealed class KafkaZabbixRequestWorker(
             {
                 var retryDelay = CalculateRetryDelay(attempt);
                 logger.LogWarning(
-                    ex,
-                    "Zabbix request {Method} for entity {EntityId} failed on attempt {Attempt}/{MaxAttempts}; retrying after {RetryDelayMs} ms",
-                    request.Method,
-                    request.EntityId ?? "<unknown>",
+                    "Zabbix request failed ({ExceptionType}) on attempt {Attempt}/{MaxAttempts}; retrying after {RetryDelayMs} ms",
+                    ex.GetType().Name,
                     attempt,
                     maxAttempts,
                     retryDelay.TotalMilliseconds);
@@ -441,10 +397,8 @@ public sealed class KafkaZabbixRequestWorker(
             catch (Exception ex)
             {
                 logger.LogError(
-                    ex,
-                    "Zabbix request {Method} for entity {EntityId} failed after {MaxAttempts} attempts",
-                    request.Method,
-                    request.EntityId ?? "<unknown>",
+                    "Zabbix request failed ({ExceptionType}) after {MaxAttempts} attempts",
+                    ex.GetType().Name,
                     maxAttempts);
 
                 return ZabbixProcessingResult.FromException(request, ex);
@@ -505,7 +459,7 @@ public sealed class KafkaZabbixRequestWorker(
         var target = hosts[0];
         if (create)
         {
-            logger.LogBasic(debugLoggingOptions, "Restoring binding for existing host {HostId} on host.create replay", target.HostId);
+            logger.LogBasic(debugLoggingOptions, "Restoring binding for existing host on host.create replay");
             return ZabbixProcessingResult.FromCreateReplay(request, target.HostId, target.Host!);
         }
 
@@ -687,7 +641,7 @@ public sealed class KafkaZabbixRequestWorker(
         {
             using var document = JsonDocument.Parse(result.ResponseJson ?? "", new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = document.RootElement;
-            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("error", out _)
+            if (ZabbixClient.MatchesEnvelope(root, request.Id) && !root.TryGetProperty("error", out _)
                 && root.TryGetProperty("result", out var rows) && rows.ValueKind == JsonValueKind.Array
                 && rows.EnumerateArray().All(row => IsValidLookupRow(row, identifiersOnly)))
                 return (ReadHostLookupInfos(rows), null);
@@ -725,8 +679,7 @@ public sealed class KafkaZabbixRequestWorker(
         var validation = await requestValidator.ValidateAsync(request, cancellationToken);
         if (!validation.IsValid) return ValidationFailure(request, validation);
 
-        logger.LogBasic(debugLoggingOptions, "Sending Zabbix API request {Method} for entity {EntityId}, host {Host}",
-            request.Method, request.EntityId ?? "<unknown>", request.Host ?? "<unknown>");
+        logger.LogBasic(debugLoggingOptions, "Sending validated Zabbix API request {Method}", request.Method);
         var apiResult = await zabbixClient.ExecuteAsync(request, cancellationToken);
         return ZabbixProcessingResult.FromApiResult(request, apiResult);
     }
@@ -779,13 +732,7 @@ public sealed class KafkaZabbixRequestWorker(
             && !string.IsNullOrWhiteSpace(request.FallbackForMethod)
                 ? request.FallbackForMethod
                 : request.Method;
-        logger.LogWarning(
-            "Blocked Zabbix {Method} for protected aggregate host {HostId} ({Host}/{Name}): {Reason}",
-            method,
-            violation.HostId ?? "<new>",
-            violation.Host ?? "<unknown>",
-            violation.Name ?? "<unknown>",
-            violation.Reason);
+        logger.LogWarning("Blocked Zabbix mutation for protected aggregate host");
 
         return ZabbixProcessingResult.FromValidationError(
             request,
@@ -1140,6 +1087,7 @@ public sealed class KafkaZabbixRequestWorker(
         writer.WriteStartObject();
         WriteOptionalString(writer, "identity", request.Identity);
         WriteOptionalString(writer, "correlationId", request.CorrelationId);
+        WriteOptionalString(writer, "recalculationId", request.RecalculationId);
         writer.WriteBoolean("configuredHostNaming", request.ConfiguredHostNaming);
         WriteOptionalString(writer, "entityId", request.EntityId);
         WriteOptionalString(writer, "sourceCardId", request.SourceCardId ?? request.EntityId);
@@ -1589,10 +1537,8 @@ public sealed class KafkaZabbixRequestWorker(
         catch (Exception ex)
         {
             logger.LogError(
-                ex,
-                "Failed to publish Zabbix binding event for method {Method}, entity {EntityId}; Zabbix response stays committed to avoid duplicate Zabbix writes",
-                result.Method,
-                result.EntityId ?? "<unknown>");
+                "Failed to publish Zabbix binding event ({ExceptionType}); Zabbix response stays committed to avoid duplicate Zabbix writes",
+                ex.GetType().Name);
         }
 
         await stateStore.WriteAsync(new ProcessingStateDocument(
@@ -1605,7 +1551,7 @@ public sealed class KafkaZabbixRequestWorker(
             OutputPublished: true,
             ZabbixRequestSent: result.ZabbixRequestSent,
             Success: result.Success,
-            ErrorCode: result.ErrorCode,
+            ErrorCode: result.PublicErrorCode,
             ProcessedAt: result.ProcessedAt), cancellationToken);
 
         consumer.Commit(consumed);
