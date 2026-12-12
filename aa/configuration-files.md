@@ -137,6 +137,7 @@ ElkLogging__Kafka__Topic=cmdbwebhooks2kafka.logs
 
 | Параметр | Назначение | Когда менять |
 | --- | --- | --- |
+| `ConversionRules:SourceId` | Уникальный стабильный идентификатор экземпляра CMDBuild (`CMDBUILD_SOURCE_ID`) | Обязателен; меняет служебный тег при смене значения |
 | `Service:RulesReloadRoute` | Management route для перечитывания rules, по умолчанию `/admin/reload-rules` | Если меняется служебный HTTP contract |
 | `Service:RulesReloadToken` | Bearer token для rules reload route | Всегда через secret/env в test/prod |
 | `Service:RulesStatusRoute` | Read-only management route фактически загруженных rules (`schemaVersion`, `rulesVersion`, `contentSha256`), по умолчанию `/admin/rules-status` | Если меняется служебный HTTP contract dashboard |
@@ -185,6 +186,7 @@ Rules-файл `rules/cmdbuild-to-zabbix-host-create.json` управляет:
 State-файл хранит последний успешно обработанный input offset. При старте consumer назначает позицию чтения `lastInputOffset + 1` для сохраненного topic/partition.
 
 Сигнал перечитывания rules:
+- `POST /admin/rules-validate` с токеном reload проверяет кандидата без записи, возвращает SHA-256 точных байтов JSON;
 - `POST /admin/reload-rules` принимает только `Authorization: Bearer <Service:RulesReloadToken>`;
 - `GET /admin/rules-status` возвращает текущие `schemaVersion`/`rulesVersion` и SHA-256 байтов rules JSON на микросервисе; dashboard сравнивает hash с active rules UI и не считает равные версии достаточным доказательством применения;
 - endpoint вызывает `IConversionRulesProvider.ReloadAsync`, поэтому смена Git на другое хранилище требует замены provider/config, а не UI/BFF-контракта;

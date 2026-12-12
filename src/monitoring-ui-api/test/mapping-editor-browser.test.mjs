@@ -6,13 +6,15 @@ import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import { renderHostNamePattern } from '../public/lib/host-naming.js';
+import { buildDesiredCmdbuildWebhooks } from '../public/lib/webhook-logic.js';
 
 const serviceRoot = resolve(new URL('..', import.meta.url).pathname);
 const repositoryRoot = resolve(serviceRoot, '../..');
 const chromeExecutable = process.env.BROWSER_EXECUTABLE_PATH
   ?? ['/usr/bin/google-chrome', '/usr/bin/chromium'].find(existsSync);
 
-test('event routes preserve draft and require delete confirmation', async () => {
+test('administration routes respect the shared draft, confirmation, publication and access mode', async () => {
   const directory = await mkdtemp(join(serviceRoot, 'state', '.event-routes-browser-'));
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
@@ -22,27 +24,135 @@ test('event routes preserve draft and require delete confirmation', async () => 
   const browser = await chromium.launch({ headless: true, executablePath: chromeExecutable, args: ['--no-sandbox'] });
   try {
     await waitForReady(port, server);
-    const page = await browser.newPage();
-    await mockApi(page, rules, browserTestCmdbuildCatalog(), browserTestZabbixCatalog(), { role: 'admin' });
-    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
-    await page.locator('[data-view="eventRoutes"]').click();
+    async function openRoutes(options) {
+      const page = await browser.newPage();
+      page.setDefaultTimeout(6000);
+      await mockApi(page, rules, browserTestCmdbuildCatalog(), browserTestZabbixCatalog(), options);
+      await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'Маршруты событий' }).click();
+      await page.locator('#eventRoutesList input').first().waitFor();
+      await page.locator('#eventRoutesReload:enabled').waitFor();
+      return page;
+    }
+    const options = { role: 'admin' };
+    const page = await openRoutes(options);
+    await checkGeneralAndRuleControl(page, rules);
+    assert.deepEqual(await navigationOrder(page, 'admin'), ['general', 'eventRoutes', 'webhooks', 'cmdbuild']);
+    assert.deepEqual(await navigationOrder(page, 'overview'), ['dashboard', 'events', 'systemAudit']);
+    assert.equal(await page.locator('#eventRoutesUndo, #eventRoutesRedo').count(), 0);
+    assert.deepEqual(await page.locator('#eventRoutesList td:first-child').allTextContents(), ['Создание', 'Изменение', 'Удаление']);
+    const publish = page.locator('#eventRoutesPublish');
+    const reload = page.locator('#eventRoutesReload');
+    const create = page.getByRole('checkbox', { name: 'create -> host.create' });
     const del = page.getByRole('checkbox', { name: 'delete -> host.delete' });
-    await assertVisible(page, '#eventRoutesList');
+    const size = await del.boundingBox();
+    assert.ok(size.width <= 18 && size.height <= 18);
+    assert.equal(await publish.isDisabled(), true);
     page.once('dialog', dialog => dialog.dismiss());
     await del.click();
-    assert.equal(await page.getByRole('checkbox', { name: 'delete -> host.delete' }).isChecked(), false);
+    assert.equal(await del.isChecked(), false);
+    assert.equal(await publish.isDisabled(), true);
     page.once('dialog', dialog => dialog.accept());
-    await page.getByRole('checkbox', { name: 'delete -> host.delete' }).click();
-    assert.equal(await page.getByRole('checkbox', { name: 'delete -> host.delete' }).isChecked(), true);
-    await page.locator('#eventRoutesUndo').click();
-    assert.equal(await page.getByRole('checkbox', { name: 'delete -> host.delete' }).isChecked(), false);
-    await page.locator('#eventRoutesRedo').click();
-    assert.equal(await page.getByRole('checkbox', { name: 'delete -> host.delete' }).isChecked(), true);
-    const viewer = await browser.newPage();
-    await mockApi(viewer, rules, browserTestCmdbuildCatalog(), browserTestZabbixCatalog(), { role: 'viewer' });
-    await viewer.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
-    await viewer.locator('[data-view="eventRoutes"]').click();
-    await assertVisible(viewer, '#eventRoutesList');
+    await del.click();
+    assert.equal(await del.isChecked(), true);
+    assert.equal(await publish.isEnabled(), true);
+    await del.click();
+    assert.equal(await publish.isDisabled(), true);
+    await create.click();
+    page.once('dialog', dialog => dialog.dismiss());
+    await reload.click();
+    assert.equal(await create.isChecked(), true);
+    page.once('dialog', dialog => dialog.accept());
+    await reload.click();
+    await page.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(await create.isChecked(), false);
+    assert.equal(await publish.isDisabled(), true);
+
+    await create.click();
+    const dialogs = [];
+    page.on('dialog', dialog => {
+      dialogs.push(dialog.message());
+      return dialog.message().includes('анализу webhooks') ? dialog.dismiss() : dialog.accept();
+    });
+    options.rulesValidation = { valid: false, errors: ['Invalid test route'] };
+    await publish.click();
+    await page.locator('#eventRoutesStatus.is-error').waitFor();
+    assert.match(await page.locator('#eventRoutesStatus').textContent(), /Invalid test route/);
+    assert.equal(await publish.isEnabled(), true);
+    assert.equal(await create.isChecked(), true);
+    options.rulesValidation = { valid: true, warnings: [] };
+    let release;
+    const paused = new Promise(resolve => { release = resolve; });
+    const writes = [];
+    await page.route('**/api/rules/publish', async route => {
+      const payload = route.request().postDataJSON();
+      writes.push(payload);
+      await paused;
+      Object.assign(rules, payload.rules);
+      await route.fulfill({ json: { saved: true, applied: writes.length === 1, rulesVersion: rules.rulesVersion } });
+    });
+    const request = page.waitForRequest('**/api/rules/publish');
+    await publish.click();
+    await request;
+    try {
+      assert.equal(await publish.isDisabled(), true);
+      assert.equal(await reload.isDisabled(), true);
+      assert.equal(await del.isDisabled(), true);
+    } finally {
+      release();
+    }
+    await page.locator('#eventRoutesStatus.is-success').waitFor();
+    await page.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(writes[0].expectedRevision, 'a'.repeat(64));
+    assert.ok(dialogs.some(message => message.includes('eventRoutingRules')));
+    assert.ok(dialogs.some(message => message.includes('анализу webhooks')));
+    assert.equal(await publish.isDisabled(), true);
+    await reload.click();
+    await page.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(await create.isChecked(), true);
+    await page.getByRole('checkbox', { name: 'update -> host.update' }).click();
+    await publish.click();
+    await page.locator('#eventRoutesStatus.is-warning').waitFor();
+    await page.locator('#eventRoutesReload:enabled').waitFor();
+    assert.match(await page.locator('#eventRoutesStatus').textContent(), /Правила сохранены, но применение не подтверждено/);
+    assert.equal(await publish.isDisabled(), true);
+    assert.equal(writes.length, 2);
+    assert.equal(dialogs.filter(message => message.includes('анализу webhooks')).length, 1);
+
+    delete rules.eventRoutingRules.find(route => route.eventType === 'create').publish;
+    const editor = await openRoutes({ role: 'editor' });
+    const implicit = editor.getByRole('checkbox', { name: 'create -> host.create' });
+    await implicit.click();
+    assert.equal(await editor.locator('#eventRoutesPublish').isEnabled(), true);
+    await editor.locator('[data-view="mapping"]').click();
+    await editor.locator('#mappingUndo').click();
+    await editor.locator('[data-view="eventRoutes"]').click();
+    await editor.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(await implicit.isChecked(), true);
+    assert.equal(await editor.locator('#eventRoutesPublish').isDisabled(), true);
+    await editor.locator('[data-view="mapping"]').click();
+    await editor.locator('#mappingRedo').click();
+    await editor.locator('[data-view="eventRoutes"]').click();
+    await editor.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(await implicit.isChecked(), false);
+    await implicit.click();
+    assert.equal(await editor.locator('#eventRoutesPublish').isDisabled(), true);
+    await editor.route('**/api/rules/publish', route => route.fulfill({ status: 403, json: { error: 'rules_publish_disabled' } }));
+    await implicit.click();
+    editor.on('dialog', dialog => dialog.accept());
+    await editor.locator('#eventRoutesPublish').click();
+    await editor.locator('#eventRoutesWriteNotice').waitFor();
+    assert.equal(await editor.locator('#eventRoutesPublish').isDisabled(), true);
+    assert.equal(await implicit.isChecked(), false);
+    const restricted = await openRoutes({ role: 'admin', publishEnabled: false });
+    await restricted.getByRole('checkbox', { name: 'create -> host.create' }).click();
+    await assertVisible(restricted, '#eventRoutesWriteNotice');
+    assert.match(await restricted.locator('#eventRoutesWriteNotice').textContent(), /Публикация правил запрещена/);
+    assert.equal(await restricted.locator('#eventRoutesPublish').isDisabled(), true);
+    assert.equal(await restricted.getByRole('checkbox', { name: 'create -> host.create' }).isChecked(), false);
+    const viewer = await openRoutes({ role: 'viewer' });
+    assert.equal(await viewer.locator('[data-view="general"]').isVisible(), false);
+    assert.equal(await viewer.locator('[data-view="ruleControl"]').isVisible(), false);
     assert.equal(await viewer.getByRole('checkbox', { name: 'delete -> host.delete' }).isDisabled(), true);
     assert.equal(await viewer.locator('#eventRoutesPublish').isVisible(), false);
     await viewer.close();
@@ -54,12 +164,78 @@ test('event routes preserve draft and require delete confirmation', async () => 
   }
 });
 
+async function checkGeneralAndRuleControl(page, rules) {
+  assert.equal(await page.locator('#mapping #mappingRenameHosts, #mapping #mappingValidationSummary').count(), 0);
+  const rename = page.locator('#mappingRenameHosts');
+  const save = page.locator('#generalPublish');
+  await page.locator('[data-view="general"]').click();
+  await page.locator('#generalReload:enabled').waitFor();
+  await page.locator('#renameHelp').click();
+  await assertVisible(page, '#renameGuide');
+  await page.keyboard.press('Escape');
+  assert.equal(await save.isDisabled(), true);
+  await rename.uncheck();
+  assert.equal(await save.isEnabled(), true);
+  for (const [view, button] of [['profiles', 'loadProfiles'], ['mapping', 'loadMapping']]) {
+    await page.locator(`[data-view="${view}"]`).click();
+    let confirmed = false;
+    page.once('dialog', dialog => { confirmed = true; return dialog.dismiss(); });
+    await page.locator('#' + button).click();
+    assert.equal(confirmed, true);
+    assert.equal(await rename.isChecked(), false);
+    assert.equal(await page.locator('#mappingUndo').isEnabled(), true);
+  }
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/rules/current', async route => {
+    await pending;
+    await route.fulfill({ status: 503, json: { error: 'temporarily_unavailable' } });
+  }, { times: 1 });
+  page.once('dialog', dialog => dialog.accept());
+  const loading = page.waitForRequest('**/api/rules/current');
+  await page.locator('#loadMapping').click();
+  await loading;
+  try {
+    await page.locator('[data-view="general"]').click();
+    for (const id of ['loadProfiles', 'generalReload', 'mappingUndo', 'mappingRenameHosts', 'generalPublish']) {
+      assert.equal(await page.locator('#' + id).isDisabled(), true, id);
+    }
+  } finally {
+    release();
+  }
+  await page.locator('#generalReload:enabled').waitFor();
+  assert.equal(await rename.isChecked(), false);
+  assert.equal(await save.isEnabled(), true);
+  assert.equal(await page.locator('#mappingUndo').isEnabled(), true);
+  await page.locator('[data-view="ruleControl"]').click();
+  const source = page.locator('#controlSource');
+  assert.equal(await source.inputValue(), 'saved');
+  await page.route('**/api/rules/current', route => route.fulfill({ json: {
+    revision: 'b'.repeat(64), publishEnabled: false, content: { ...rules, rulesVersion: 'external-version' }
+  } }), { times: 1 });
+  await page.locator('#mappingRunValidation').click();
+  await page.locator('#controlVersion').filter({ hasText: 'external-version' }).waitFor();
+  await source.selectOption('draft');
+  await page.locator('#mappingRunValidation').click();
+  await page.locator('#controlVersion').filter({ hasText: 'Текущий черновик' }).waitFor();
+  assert.doesNotMatch(await page.locator('#controlVersion').textContent(), /external-version/);
+  await page.locator('[data-view="general"]').click();
+  await page.locator('#generalReload:enabled').waitFor();
+  assert.equal(await rename.isChecked(), false);
+  assert.equal(await save.isEnabled(), true);
+  await rename.check();
+  assert.equal(await save.isDisabled(), true);
+  await page.locator('[data-view="eventRoutes"]').click();
+  await page.locator('#eventRoutesReload:enabled').waitFor();
+}
+
 test('profile creation from starter requires explicit event route confirmation', async () => {
   const directory = await mkdtemp(join(serviceRoot, 'state', '.starter-profile-browser-'));
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.json'), 'utf8'));
   rules.hostProfiles = [];
+  rules.source.fields.Network = { source: 'Network', cmdbPath: 'Server.Network' };
   for (const route of rules.eventRoutingRules) route.publish = false;
   await writeFile(activeRulesPath, `${JSON.stringify(rules, null, 2)}\n`, 'utf8');
   const server = startServer(port, directory, activeRulesPath);
@@ -67,26 +243,40 @@ test('profile creation from starter requires explicit event route confirmation',
   try {
     await waitForReady(port, server);
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-    await mockApi(page, rules, browserTestCmdbuildCatalog(), browserTestZabbixCatalog(), {
+    const catalog = browserTestCmdbuildCatalog();
+    catalog.classes.push({ name: 'Server', active: true });
+    catalog.attributes.push({ className: 'Server', items: [{ name: 'rack', description: 'Стойка' }] });
+    await mockApi(page, rules, catalog, browserTestZabbixCatalog(), {
       role: 'admin',
       rulesValidation: { valid: false, errors: ['Active hostProfiles require a publish-enabled create or update event route.'], warnings: [] }
     });
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
     await page.locator('[data-view="profiles"]').click();
+    await checkHostNameEditor(page);
     await page.locator('#mappingProfileClass').selectOption('ARM');
     assert.equal(await page.locator('#mappingHostNamingHost').inputValue(), '${Code}');
     assert.equal(await page.locator('#mappingHostNamingSame').isChecked(), true);
     await page.locator('#mappingHostNamingSame').uncheck();
     await assertVisible(page, '#mappingHostNamingVisible');
-    await page.locator('#mappingHostNamingVisible').fill('Visible ${Code}');
-    await page.locator('#mappingHostNamingHost').fill('');
-    await page.locator('#mappingHostNamingAttribute').selectOption('aRMCritical');
-    await page.locator('#mappingHostNamingFallback').selectOption('Code');
-    await page.locator('#mappingHostNamingInsert').click();
-    assert.equal(await page.locator('#mappingHostNamingHost').inputValue(), '${aRMCritical|Code}');
-    await page.locator('#mappingProfileName').fill('arm-test');
+    const visible = page.locator('#mappingHostNamingVisible');
+    await visible.fill('Visible ${');
+    await page.locator('#visibleNameOptions [data-name="Code"]').click();
+    assert.equal(await visible.inputValue(), 'Visible ${Code}');
+    const host = page.locator('#mappingHostNamingHost');
+    await host.fill('${');
+    await assertVisible(page, '#hostNameOptions');
+    await host.pressSequentially('aRm');
+    assert.deepEqual(await page.locator('#hostNameOptions [role="option"]').allTextContents(), ['aRMCriticalКритичность']);
+    await host.press('Enter');
+    assert.equal(await host.inputValue(), '${aRMCritical}');
+    await host.press('ArrowLeft');
+    await host.pressSequentially('|');
+    await assertVisible(page, '#hostNameOptions');
+    await host.press('Tab');
+    assert.equal(await host.inputValue(), '${aRMCritical|Code}');
     const field = page.locator('#mappingProfileField option:not([value=""])').first();
     await page.locator('#mappingProfileField').selectOption(await field.getAttribute('value'));
+    await page.locator('#mappingProfileName').fill('arm-test');
     assert.equal(await page.locator('#mappingProfileCreate').isEnabled(), true, await page.locator('#mappingProfileStatus').textContent());
     page.once('dialog', dialog => dialog.dismiss());
     await page.locator('#mappingProfileCreate').click();
@@ -95,7 +285,40 @@ test('profile creation from starter requires explicit event route confirmation',
     page.once('dialog', dialog => dialog.accept());
     await page.locator('#mappingProfileCreate').click();
     assert.match(await page.locator('#mappingProfileStatus').textContent(), /загружен в форму/);
+    await page.locator('#mappingProfileSave').click();
+    await page.locator('#mappingProfileClass').selectOption('Server');
+    await page.locator('#mappingProfileClass').selectOption('ARM');
+    await page.locator('[data-profile-action="select"][data-profile-name="arm-test"]').click();
+    assert.equal(await host.inputValue(), '${aRMCritical|Code}');
     assert.equal(await page.locator('#mappingHostNamingVisible').inputValue(), 'Visible ${Code}');
+    await host.fill('arm-${Net');
+    await page.locator('#hostNameOptions [data-name="Network"]').click();
+    await visible.fill('Label ${aRMCritical|Network|Code}');
+    await page.locator('#mappingProfileSave').click();
+    await page.locator('[data-view="mapping"]').click();
+    await page.locator('#mappingUndo').click();
+    await page.locator('[data-view="profiles"]').click();
+    assert.equal(await host.inputValue(), '${aRMCritical|Code}');
+    assert.equal(await visible.inputValue(), 'Visible ${Code}');
+    await page.locator('[data-view="mapping"]').click();
+    await page.locator('#mappingRedo').click();
+    await page.locator('[data-view="profiles"]').click();
+    assert.equal(await host.inputValue(), 'arm-${Network}');
+    assert.equal(await visible.inputValue(), 'Label ${aRMCritical|Network|Code}');
+    await page.locator('[data-view="mapping"]').click();
+    const [draft, snippets] = await captureDraftExport(page);
+    const alias = Object.keys(draft.source.fields).find(key => draft.source.fields[key].cmdbPath === 'ARM.Network');
+    assert.ok(alias && alias !== 'Network');
+    assert.equal(draft.source.fields.Network.cmdbPath, 'Server.Network');
+    assert.deepEqual(draft.hostProfiles[0].hostNaming, {
+      host: 'arm-${' + alias + '}', name: 'Label ${aRMCritical|' + alias + '|Code}'
+    });
+    const expected = buildDesiredCmdbuildWebhooks(draft, catalog, [], { defaultUrl: 'http://example.test' })
+      .find(hook => hook.target === 'ARM' && hook.eventType === 'create');
+    assert.equal(expected.body.Network, '{card:Network}');
+    assert.equal(expected.body.aRMCritical, '{card:aRMCritical}');
+    assert.ok(snippets.includes(JSON.stringify(expected.body, null, 2)));
+    await page.locator('[data-view="profiles"]').click();
     assert.ok((await page.locator('#mappingProfileStatus').boundingBox()).width > 0);
     await page.locator('[data-view="eventRoutes"]').click();
     await page.getByRole('checkbox', { name: 'update -> host.update' }).click();
@@ -121,6 +344,24 @@ test('profile creation from starter requires explicit event route confirmation',
   }
 });
 
+async function captureDraftExport(page) {
+  await page.evaluate(() => {
+    window.savedProfileFiles = [];
+    window.showSaveFilePicker = async () => ({ name: 'test.json', createWritable: async () => ({
+      write: async content => window.savedProfileFiles.push(content), close: async () => {}
+    }) });
+  });
+  const accept = dialog => dialog.accept();
+  page.on('dialog', accept);
+  try {
+    await page.locator('#mappingSaveAs').click();
+    await page.waitForFunction(() => window.savedProfileFiles.length === 2);
+    return await page.evaluate(() => [JSON.parse(window.savedProfileFiles[0]), window.savedProfileFiles[1]]);
+  } finally {
+    page.off('dialog', accept);
+  }
+}
+
 test('mapping editor keeps the profile-bound condition flow usable in Russian and English', async () => {
   assert.ok(chromeExecutable, 'Set BROWSER_EXECUTABLE_PATH to a Chrome or Chromium executable.');
   const directory = await mkdtemp(join(serviceRoot, 'state', '.mapping-editor-browser-'));
@@ -131,6 +372,7 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
   const zabbixCatalog = browserTestZabbixCatalog();
   const runtimeScenario = {};
   addBrowserTemplateRule(rules);
+  rules.source.fields.Network = { source: 'Network', cmdbPath: 'Server.Network' };
   const originalProfile = rules.hostProfiles.find(profile => profile.name === 'arm-main');
   originalProfile.hostNameTemplate = '<#= Model.Field("customHost") #>';
   originalProfile.visibleNameTemplate = 'Custom <#= Model.Code #>';
@@ -161,33 +403,68 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     });
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
 
+    await page.locator('[data-view="general"]').click();
+    await page.locator('#generalReload:enabled').waitFor();
+    const globalStrategy = page.locator('#generalStrategies [data-strategy="templates"]');
+    assert.equal(await globalStrategy.inputValue(), 'allMatches');
+    assert.equal(await page.locator('#generalStrategies select:disabled').count(), 5);
+    await globalStrategy.selectOption('firstMatch');
+    assert.equal(await page.locator('#generalPublish').isEnabled(), true);
+    await page.locator('[data-view="ruleControl"]').click();
+    await page.locator('#controlSource').selectOption('draft');
+    await page.locator('#mappingRunValidation').click();
+    const warning = page.locator('.validation-issue-warning', { hasText: 'browser-template-rule' }).first();
+    await warning.waitFor();
+    assert.match(await warning.textContent(), /arm-main.*100.*browser-template-rule.*browser-missing-template-rule/);
+
     await page.locator('[data-view="profiles"]').click();
     await page.locator('#profiles.active #mappingProfilesPanel').waitFor({ state: 'visible' });
-    assert.deepEqual(await rulesNavigationOrder(page), ['profiles', 'eventRoutes', 'mapping']);
+    assert.deepEqual(await navigationOrder(page, 'rules'), ['profiles', 'mapping', 'ruleControl']);
     await assertVisible(page, '#mappingProfilesPanel');
     await page.locator('#mappingProfileClass').selectOption('ARM');
     await page.locator('[data-profile-action="select"][data-profile-name="arm-main"]').click();
+    await page.locator('.profile-strategies summary').click();
+    const override = page.locator('#profileStrategies [data-strategy="templates"]');
+    assert.match(await override.locator('option:checked').textContent(), /Наследовать: Первое совпадение/);
+    await override.selectOption('allMatches');
+    await page.setViewportSize({ width: 1024, height: 900 });
+    const panel = await page.locator('#mappingProfilesPanel').boundingBox();
+    for (const control of await page.locator('#profileStrategies select, .mapping-profile-row-actions button').all()) {
+      const box = await control.boundingBox();
+      assert.ok(box.x + box.width <= panel.x + panel.width, 'Profile actions and overrides must fit the panel.');
+    }
+    await page.setViewportSize({ width: 1440, height: 1200 });
     await page.locator('#mappingProfileSave').click();
-    await page.evaluate(() => {
-      window.savedProfileFiles = [];
-      window.showSaveFilePicker = async () => ({ name: 'test.json', createWritable: async () => ({
-        write: async content => window.savedProfileFiles.push(content), close: async () => {}
-      }) });
-    });
-    const acceptSaveDialog = dialog => dialog.accept();
-    page.on('dialog', acceptSaveDialog);
+    await page.locator('[data-profile-action="select"][data-profile-name="arm-second"]').click();
+    assert.equal(await override.inputValue(), '');
+    await page.locator('[data-profile-action="select"][data-profile-name="arm-main"]').click();
+    assert.equal(await override.inputValue(), 'allMatches');
+    await override.selectOption('');
+    await page.locator('#mappingProfileSave').click();
     await page.locator('[data-view="mapping"]').click();
-    await page.locator('#mappingSaveAs').click();
-    await page.waitForFunction(() => window.savedProfileFiles?.length > 0);
-    const savedTemplates = await page.evaluate(() => {
-      const profile = JSON.parse(window.savedProfileFiles[0]).hostProfiles.find(item => item.name === 'arm-main');
-      return [profile.hostNameTemplate, profile.visibleNameTemplate];
-    });
+    assert.equal(await override.inputValue(), '');
+    await page.locator('#mappingUndo').click();
+    assert.equal(await override.inputValue(), 'allMatches');
+    await page.locator('#mappingUndo').click();
+    assert.equal(await override.inputValue(), '');
+    await page.locator('#mappingRedo').click();
+    assert.equal(await override.inputValue(), 'allMatches');
+    await page.locator('[data-view="ruleControl"]').click();
+    await page.locator('#controlSource').selectOption('draft');
+    await page.locator('#mappingRunValidation').click();
+    await page.locator('#controlVersion:not(:empty)').waitFor();
+    assert.equal(await warning.count(), 0);
+    await page.locator('[data-view="mapping"]').click();
+    const [profileExport] = await captureDraftExport(page);
+    const profile = profileExport.hostProfiles.find(item => item.name === 'arm-main');
+    const savedTemplates = [profile.hostNameTemplate, profile.visibleNameTemplate];
     assert.deepEqual(savedTemplates, ['<#= Model.Field("customHost") #>', 'Custom <#= Model.Code #>']);
-    page.off('dialog', acceptSaveDialog);
 
     await page.locator('[data-view="mapping"]').click();
     await page.locator('#mappingEditor').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#mappingRulesSourceStatus, .mapping-workflow, .mapping-diagnostics-details').count(), 0);
+    const tree = page.locator('#mappingRuleTree');
+    assert.match(await tree.textContent(), /Выберите профиль/);
     await page.locator('#mappingEditAction').selectOption('modify');
     await assertVisible(page, '#mappingRuleProfile');
     assert.match(await page.locator('#mappingModifyRule').textContent(), /выберите профиль/i);
@@ -198,6 +475,17 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     await assertVisible(page, '#mappingRuleProfile');
     assert.match(await page.locator('#mappingDeleteRules').textContent(), /browser-second-profile-rule/);
     assert.doesNotMatch(await page.locator('#mappingDeleteRules').textContent(), /browser-template-rule/);
+    await assertRuleLayout(page, 'delete');
+    await page.locator('#mappingDeleteSelectAll').click();
+    assert.match(await page.locator('#mappingDeleteSummary').textContent(), /Выбрано правил: 1/);
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#mappingDeleteSelected').click();
+    assert.match(await tree.textContent(), /Для выбранного профиля нет правил/);
+    await page.locator('#mappingUndo').click();
+    assert.match(await tree.textContent(), /browser-second-profile-rule/);
+    await page.locator('#mappingRedo').click();
+    assert.doesNotMatch(await tree.textContent(), /browser-second-profile-rule/);
+    await page.locator('#mappingUndo').click();
     await page.locator('#mappingDeleteSelectAll').click();
     await page.locator('#mappingRuleProfile').selectOption('arm-main');
     assert.equal(await page.locator('.mapping-delete-checkbox:checked').count(), 0);
@@ -205,14 +493,43 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     await page.locator('#mappingEditAction').selectOption('add');
     await page.locator('#mappingRuleProfile').selectOption('arm-main');
     await assertVisible(page, '#mappingConditionEditor');
-    assert.equal(await page.locator('#mappingConditionProfileConstraint').textContent(), 'hostProfile = arm-main');
+    await page.locator('#conditionHelp').click();
+    await assertVisible(page, '#conditionGuide');
+    assert.match(await page.locator('#conditionGuide').textContent(), /MonitoringNetwork/);
+    await page.keyboard.press('Escape');
+    assert.match(await page.locator('#mappingRuleProfile option:checked').textContent(), /arm-main \/ ARM/);
+    await assertRuleLayout(page, 'add');
+    await page.locator('#mappingRuleProfile').selectOption('arm-second');
+    assert.doesNotMatch(await tree.textContent(), /browser-template-rule/);
+    await page.locator('#mappingRuleProfile').selectOption('arm-main');
+    assert.match(await tree.textContent(), /browser-template-rule/);
+    assert.doesNotMatch(await tree.textContent(), /browser-second-profile-rule/);
+    const longName = 'new-rule-' + 'x'.repeat(80);
+    await page.locator('#mappingEditTargetType').selectOption('templates');
+    const target = page.locator('#mappingEditZabbixObject option', { hasText: 'Template browser catalog match' }).first();
+    await page.locator('#mappingEditZabbixObject').selectOption(await target.getAttribute('value'));
+    await page.locator('#mappingEditRuleName').fill(longName);
+    await page.locator('#mappingAddRule').click();
+    await page.locator('#mappingDeleteView').selectOption('rules');
+    const newRule = tree.getByText(longName, { exact: true });
+    await tree.locator('.mapping-delete-group', { hasText: longName }).locator('button').first().click();
+    assert.equal(await newRule.isVisible(), true);
+    await assertRuleLayout(page, 'add');
+    await page.locator('#mappingUndo').click();
+    assert.equal(await newRule.count(), 0);
+    await page.locator('#mappingDeleteView').selectOption('cmdbuild');
+    await tree.locator('.mapping-delete-group-toggle').first().click();
+    assert.equal(await tree.locator('.mapping-delete-group-toggle').first().getAttribute('aria-expanded'), 'true');
     assert.equal(await page.locator('#mappingEditClassRow').isVisible(), false);
     assert.equal(await page.locator('#mappingConditionBuilder option[value="hostProfile"]').count(), 0);
 
     await page.getByLabel('Оператор условия').first().selectOption('any');
     await page.getByRole('button', { name: '+ Группа' }).first().click();
     await page.locator('[data-condition-action="add-leaf"][data-condition-path="root/1"]').click();
-    await setLeaf(page, 'root/0', 'aRMCritical', 'regex', '(?i)^3$');
+    await setLeaf(page, 'root/0', 'aRMCritical', 'regex', '(?i)^${Co');
+    const pattern = page.locator('[data-condition-path="root/0"][data-condition-property="pattern"]');
+    await pattern.press('Enter');
+    assert.equal(await pattern.inputValue(), '(?i)^${Code}');
     await setLeaf(page, 'root/1/0', 'aRMCritical', 'equals', '1');
     await setLeaf(page, 'root/1/1', 'aRMCritical', 'notEquals', '2');
     await assertVisible(page, '[data-condition-path="root/1/1"][data-condition-property="value"]');
@@ -222,19 +539,51 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     const templateRule = page.locator('#mappingModifyRule option', { hasText: 'browser-template-rule' });
     assert.equal(await templateRule.count(), 1);
     await page.locator('#mappingModifyRule').selectOption(await templateRule.getAttribute('value'));
+    assert.match(await page.locator('#ruleStrategy').textContent(), /Все совпадения.*Настройка профиля/);
+    await page.locator('#strategyHelp').click();
+    await assertVisible(page, '#strategyGuide');
+    await page.keyboard.press('Escape');
+    await assertRuleLayout(page, 'modify');
+    for (const view of ['rules', 'zabbix', 'cmdbuild']) {
+      await page.locator('#mappingDeleteView').selectOption(view);
+      const current = tree.locator('[aria-current="true"]').first();
+      assert.equal(await current.isVisible(), true, view);
+      assert.match(await current.textContent(), /browser-template-rule/);
+      assert.doesNotMatch(await tree.textContent(), /browser-second-profile-rule/);
+    }
     const selectedTemplate = JSON.parse(await page.locator('#mappingEditZabbixObject').inputValue());
     assert.equal(selectedTemplate.templateid, '90001');
     assert.equal(selectedTemplate.parentTemplates[0].templateid, '90000');
     assert.doesNotMatch(await page.locator('#mappingEditZabbixObject option:checked').textContent(), /Текущий target rule/);
     await page.locator('#mappingEditPriority').fill('101');
+    const path = await page.locator('#mappingConditionBuilder [data-condition-property="field"]').first().getAttribute('data-condition-path');
+    await setLeaf(page, path, 'aRMCritical', 'ipv4In', '10.0.0.0/33');
+    assert.equal(await page.locator('#mappingAddRule').isDisabled(), true);
+    const operand = page.locator(`[data-condition-path="${path}"][data-condition-property="value"]`);
+    await operand.fill('10.0.0.0/8,${Net');
+    await page.locator('#mappingConditionBuilder [data-name="Network"]').click();
+    assert.equal(await operand.inputValue(), '10.0.0.0/8,${Network}');
     await assertVisible(page, '#mappingAddRule');
     assert.equal(await page.locator('#mappingAddRule').isEnabled(), true);
     await page.locator('#mappingAddRule').click();
-    await assertVisible(page, '#mappingRulesSourceStatus.is-warning');
-    assert.match(
-      await page.locator('#mappingRulesSourceStatus').textContent(),
-      /Черновик не применен/
-    );
+    await page.locator('#mappingModifyRule').selectOption(await templateRule.getAttribute('value'));
+    assert.equal(await operand.inputValue(), '10.0.0.0/8,${Network}');
+    await operand.fill('${Net');
+    await page.locator('#mappingConditionBuilder [data-name="Network"]').click();
+    assert.equal(await operand.inputValue(), '${Network}');
+    const [exported, snippets] = await captureDraftExport(page);
+    assert.deepEqual(exported.selectionStrategies, { templates: 'firstMatch' });
+    assert.deepEqual(exported.hostProfiles.find(p => p.name === 'arm-main').selectionStrategies, { templates: 'allMatches' });
+    assert.deepEqual(exported.templateSelectionRules.map(r => r.name), rules.templateSelectionRules.map(r => r.name));
+    assert.equal(exported.source.fields.Network.cmdbPath, 'Server.Network');
+    const alias = Object.keys(exported.source.fields).find(key => exported.source.fields[key].cmdbPath === 'ARM.Network');
+    assert.ok(alias && alias !== 'Network');
+    assert.match(snippets, /"Network": "\{card:Network\}"/);
+    const saved = exported.templateSelectionRules.find(rule => rule.name === 'browser-template-rule');
+    assert.equal(saved.when.expression.items[1].operator, 'ipv4In');
+    assert.equal(saved.when.expression.items[1].value, '10.0.0.0/8,${' + alias + '}');
+    await assertVisible(page, '#mapping .view-header #mappingDraftWarning');
+    assert.match(await page.locator('#mappingDraftWarning').textContent(), /Черновик не применен/);
 
     await page.locator('[data-view="webhooks"]').click();
     await page.locator('#webhooksAnalyze').click();
@@ -242,7 +591,9 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     await assertVisible(page, '#webhooksDetails');
     assert.match(await page.locator('#webhooksDetails').textContent(), /http:\/\/cmdbwebhooks2kafka:8080\/webhooks\/cmdbuild/);
 
+    const runtimeLoad = page.waitForResponse('**/api/settings/runtime');
     await page.locator('[data-view="runtimeSettings"]').click();
+    await (await runtimeLoad).finished();
     await assertVisible(page, '#runtimeSettingsForm input[name="cmdbuildWebhookTargetUrl"]');
     await page.locator('#runtimeSettingsForm input[name="cmdbuildWebhookTargetUrl"]').fill('https://monitoring-webhook.example.local/webhooks/cmdbuild');
     page.once('dialog', dialog => dialog.accept());
@@ -306,6 +657,7 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     await page.reload({ waitUntil: 'networkidle' });
     await page.locator('[data-view="mapping"]').click();
     await page.locator('#mappingRuleProfile').selectOption('arm-main');
+    assert.equal(await page.locator('#mappingRuleTreeTitle').textContent(), 'Profile rules');
     await page.getByLabel('Condition operator').first().selectOption('any');
     assert.equal(await page.locator('[data-condition-path="root"][data-condition-property="operator"] option:checked').textContent(), 'OR');
     assert.ok(await page.getByLabel('Condition field').count() > 0);
@@ -662,7 +1014,7 @@ async function mockApi(page, rules, cmdbuildCatalog, zabbixCatalog, options = {}
               zabbix: { allowDynamicTagsFromCmdbLeaf: false, allowDynamicHostGroupsFromCmdbLeaf: false }
             }
             : path === '/api/rules/current'
-              ? { source: 'active', rulesVersion: rules.rulesVersion, revision: 'a'.repeat(64), publishEnabled: true, content: rules }
+              ? { source: 'active', rulesVersion: rules.rulesVersion, revision: 'a'.repeat(64), publishEnabled: options.publishEnabled ?? true, content: rules }
               : path === '/api/rules/event-routes'
                 ? { routes: rules.eventRoutingRules.map(route => ({ eventType: route.eventType, present: true, enabled: route.publish !== false, method: route.method })) }
               : path === '/api/rules/validate'
@@ -678,12 +1030,54 @@ async function mockApi(page, rules, cmdbuildCatalog, zabbixCatalog, options = {}
   });
 }
 
+async function checkHostNameEditor(page) {
+  const help = page.locator('#mappingHostNamingHelp');
+  const guide = page.locator('#hostNamingGuide');
+  await help.click();
+  await assertVisible(page, '#hostNamingGuide');
+  await guide.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const closeButton = guide.getByRole('button');
+  assert.ok((await closeButton.boundingBox()).y >= (await guide.boundingBox()).y);
+  const examples = await guide.locator('tbody tr').evaluateAll(rows => rows.map(row => [
+    row.cells[0].firstChild.textContent, !!row.querySelector('small'), row.cells[1].textContent
+  ]));
+  assert.equal(examples.length, 7);
+  for (const [pattern, empty, expected] of examples) {
+    const values = { Code: 'R4B0354997', brlCIName: empty ? '' : 'pc-001' };
+    assert.equal(renderHostNamePattern(pattern, name => values[name]), expected);
+  }
+  await closeButton.click();
+  assert.equal(await guide.isVisible(), false);
+  await help.click();
+  await page.keyboard.press('Escape');
+  assert.equal(await guide.isVisible(), false);
+  const host = page.locator('#mappingHostNamingHost');
+  await page.locator('#mappingProfileClass').selectOption('Server');
+  await host.fill('srv-${.ru-${Code}');
+  await host.press('Home');
+  for (let i = 0; i < 6; i++) await host.press('ArrowRight');
+  const options = page.locator('#hostNameOptions');
+  assert.deepEqual(await options.locator('[role="option"]').allTextContents(), ['Code', 'rackСтойка']);
+  await host.press('Escape');
+  assert.equal(await options.isVisible(), false);
+  await host.press('ArrowDown');
+  await host.press('ArrowDown');
+  await host.press('Enter');
+  assert.equal(await host.inputValue(), 'srv-${rack}.ru-${Code}');
+  await host.fill('${сто');
+  await options.locator('[data-name="rack"]').click();
+  assert.equal(await host.inputValue(), '${rack}');
+}
+
 function browserTestCmdbuildCatalog() {
   return {
     classes: [{ name: 'ARM', description: 'ARM', active: true }],
     attributes: [{
       className: 'ARM',
-      items: [{ name: 'aRMCritical', type: 'lookup', active: true, readable: true }]
+      items: [
+        { name: 'aRMCritical', description: 'Критичность', type: 'lookup', active: true, readable: true },
+        { name: 'Network', description: 'Подсеть', type: 'string' }
+      ]
     }],
     lookups: [],
     domains: []
@@ -762,16 +1156,44 @@ async function setLeaf(page, path, field, operator, value) {
   await page.locator(`[data-condition-path="${path}"][data-condition-property="${property}"]`).fill(value);
 }
 
-async function rulesNavigationOrder(page) {
-  return page.evaluate(() => {
-    const section = document.querySelector('[data-view="profiles"]')?.closest('.nav-section');
-    return [...(section?.querySelectorAll('.nav-item[data-view]') ?? [])].map(item => item.dataset.view);
-  });
+async function navigationOrder(page, group) {
+  return page.locator(`.nav-section:has([data-i18n="nav.group.${group}"]) .nav-item[data-view]`)
+    .evaluateAll(items => items.map(item => item.dataset.view));
 }
 
 async function assertVisible(page, selector) {
   const box = await page.locator(selector).boundingBox();
   assert.ok(box && box.width > 0 && box.height > 0, `${selector} must be visibly usable.`);
+}
+
+async function assertRuleLayout(page, action) {
+  const tree = page.locator('#mappingRuleTree');
+  assert.equal(await tree.count(), 1);
+  assert.equal(await tree.locator('input[type=checkbox]').count() > 0, action === 'delete');
+  assert.equal(await page.locator('#mappingDeleteSelected').isVisible(), action === 'delete');
+  const original = page.viewportSize();
+  for (const width of [1440, 1024, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const box = selector => page.locator(selector).boundingBox();
+    const actionBox = await box('#mappingEditAction');
+    const profile = await box('#mappingRuleProfile');
+    assert.equal(actionBox.width, profile.width);
+    assert.equal(actionBox.y === profile.y, width !== 390);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${action} at ${width}px`);
+    if (action === 'delete') {
+      const list = await box('#mappingDeleteRules');
+      assert.ok((await box('#mappingDeleteView')).y < list.y);
+      assert.ok((await box('#mappingDeleteSelected')).y >= list.y + list.height);
+    } else {
+      const fullWidth = (await box('.mapping-editor-toolbar')).width;
+      assert.equal((await box('#mappingConditionEditor')).width, fullWidth);
+      if (action === 'modify') assert.equal((await box('#mappingModifyRule')).width, fullWidth);
+      for (const [a, b] of [['#mappingEditTargetType', '#mappingEditZabbixObject'], ['#mappingEditRuleName', '#mappingEditPriority']]) {
+        assert.equal((await box(a)).y === (await box(b)).y, width !== 390);
+      }
+    }
+  }
+  await page.setViewportSize(original);
 }
 
 async function assertUsableMobileGeometry(page) {

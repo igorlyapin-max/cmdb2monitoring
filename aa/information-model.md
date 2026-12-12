@@ -22,7 +22,7 @@
 | H0 | monitoring-ui-api `:5090` и deployment/monitoring platform | .NET services `:5080/:5081/:5082/:5083` и monitoring-ui-api `:5090` | HTTP GET `/health`, `GET /ready` | Dashboard health и platform health/readiness probes |
 | IF4 | Browser | Local downloads | rules JSON и `*-webhook-bodies.txt` | `Управление правилами конвертации` / `Save file as`: draft rules и webhook Body/DELETE-инструкции только по изменениям текущей UI-сессии |
 | OAPI6 | cmdbkafka2zabbix `:5081` | CMDBuild REST API `:8090` | HTTP GET `/classes/{class}/attributes`, `/classes/{class}/cards/{id}`, `/classes/{class}/cards/{id}/relations`, `/lookup_types/{type}/values` | Подъем reference/lookup/domain leaf-значений по `source.fields[].cmdbPath` |
-| OAPI7 | monitoring-ui-api `:5090` | cmdbkafka2zabbix `:5081` | HTTP POST `/admin/reload-rules` с Bearer token | Сигнал перечитывания conversion rules через provider abstraction |
+| OAPI7 | monitoring-ui-api `:5090` | cmdbkafka2zabbix `:5081` | HTTP POST `/admin/rules-validate` и `/admin/reload-rules` с Bearer token | Проверка кандидата до записи и сигнал перечитывания conversion rules через provider abstraction |
 | OAPI8 | monitoring-ui-api `:5090` | CMDBuild REST API `:8090` | HTTP GET/POST/PUT/DELETE `/etl/webhook/` | Чтение и применение выбранного плана CMDBuild webhooks в разделе `Настройка webhooks` |
 | AAPI4 | zabbixrequests2api `:5082` | Kafka `:9092` | topic `zabbix.host.bindings.*` | Событие связи CMDBuild card/profile -> Zabbix hostid после успешного host.create/update/delete |
 | OAPI9 | zabbixbindings2cmdbuild `:5083` | CMDBuild REST API `:8090` | HTTP GET/POST/PUT `/classes/.../cards` | Запись `zabbix_main_hostid` или карточки `ZabbixHostBinding` |
@@ -88,7 +88,7 @@
 
 Для `host.update` поля `groups`, `templates`, `tags`, `macros` и `inventory` являются merge-полями на стороне `zabbixrequests2api`: текущие значения Zabbix host сохраняются, если rules не передают значение с тем же ключом. `templates_clear` явно удаляет конфликтующие linked templates. `interfaces` остаются authoritative по rules, writer только переносит существующие `interfaceid`.
 
-При `update/delete` `cmdbkafka2zabbix` сначала использует explicit `zabbix_hostid` из события/rules, затем сохраненную CMDBuild связь `zabbix_main_hostid` или `ZabbixHostBinding`, и только после этого fallback `host.get` по technical host name.
+При `update/delete` `cmdbkafka2zabbix` сначала использует explicit `zabbix_hostid` из события/rules, затем сохраненную CMDBuild связь `zabbix_main_hostid` или `ZabbixHostBinding`, и только после этого fallback `host.get` по точному тегу `cmdb2monitoring.identity` (источник, класс, карточка, профиль).
 
 Zabbix template metadata из OAPI5 хранится рядом с catalog cache и содержит `itemKeys`, `discoveryRuleKeys`, `inventoryLinks`, parent templates, existing host templates и индекс конфликтов. UI использует индекс для предупреждений и блокировок в редакторе rules и Logical Control, а `zabbixrequests2api` повторяет проверку непосредственно перед `host.create/update`.
 

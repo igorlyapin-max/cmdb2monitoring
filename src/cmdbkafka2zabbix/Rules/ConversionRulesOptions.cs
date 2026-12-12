@@ -4,6 +4,8 @@ public sealed class ConversionRulesOptions
 {
     public const string SectionName = "ConversionRules";
 
+    public string SourceId { get; init; } = string.Empty;
+
     public string RepositoryPath { get; init; } = string.Empty;
 
     public string BaseDirectory { get; init; } = ".";

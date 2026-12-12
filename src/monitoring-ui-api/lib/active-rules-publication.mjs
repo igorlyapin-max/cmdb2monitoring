@@ -15,8 +15,12 @@ export function rulesRevision(content) {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
+export function serializeRules(rules) {
+  return JSON.stringify(rules, null, 2) + '\n';
+}
+
 export async function writeRulesAtomically(path, rules) {
-  const content = JSON.stringify(rules, null, 2) + '\n';
+  const content = serializeRules(rules);
   await mkdir(dirname(path), { recursive: true });
   const temporaryPath = join(dirname(path), '.' + basename(path) + '.' + randomUUID() + '.tmp');
   try {

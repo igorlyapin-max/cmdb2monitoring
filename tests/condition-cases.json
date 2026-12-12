@@ -1,0 +1,110 @@
+[
+  {"expression":{"operator":"ipv4Equals","field":"Left","value":"10.0.0.1/32"},"fields":{"Left":"10.0.0.1"},"expected":true},
+  {"expression":{"operator":"ipv4NotEquals","field":"Left","value":"10.0.0.2"},"fields":{"Left":"10.0.0.1"},"expected":true},
+  {"expression":{"operator":"ipv4Equals","field":"Left","value":"192.168.0.0/0.0.0.63"},"fields":{"Left":"192.168.0.63/26"},"expected":true},
+  {"expression":{"operator":"ipv4Equals","field":"Left","value":"192.168.1.0/255.255.255.0"},"fields":{"Left":"192.168.1.0/24"},"expected":true},
+  {"expression":{"operator":"ipv4Equals","field":"Left","value":"0.0.0.0-255.255.255.255"},"fields":{"Left":"0.0.0.0/0"},"expected":true},
+  {"expression":{"operator":"ipv4Equals","field":"Left","value":"10.0.0.0/30"},"fields":{"Left":"10.0.0.1, 10.0.0.0 10.0.0.0,10.0.0.2-10.0.0.3"},"expected":true},
+  {"expression":{"operator":"ipv4Contains","field":"Left","value":"10.0.0.0/24 10.1.2.3"},"fields":{"Left":"10.0.0.0/8"},"expected":true},
+  {"expression":{"operator":"ipv4NotContains","field":"Left","value":"10.1.1.1,172.16.0.1"},"fields":{"Left":"10.0.0.0/8"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.0/8"},"fields":{"Left":"10.0.0.1 172.16.0.1"},"expected":false},
+  {"expression":{"operator":"ipv4NotIn","field":"Left","value":"10.0.0.0/8"},"fields":{"Left":"10.0.0.1 172.16.0.1"},"expected":true},
+  {"expression":{"operator":"ipv4Intersects","field":"Left","value":"10.0.0.0/8"},"fields":{"Left":"10.0.0.1 172.16.0.1"},"expected":true},
+  {"expression":{"operator":"ipv4NotIntersects","field":"Left","value":"10.1.2.0-10.1.2.23"},"fields":{"Left":"10.1.1.0/24"},"expected":true},
+  {"expression":{"operator":"ipv4Intersects","field":"Left","value":"10.0.0.6-10.0.0.9"},"fields":{"Left":"10.0.0.2-10.0.0.6"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Network}/${Mask}"},"fields":{"Left":"10.1.1.1","Network":"10.0.0.0","Mask":"8"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Start}-${End}"},"fields":{"Left":"10.1.1.1","Start":"10.1.1.0","End":"10.1.1.2"},"expected":true},
+  {"expression":{"operator":"ipv4NotIn","field":"Left","value":"${Network}"},"fields":{"Left":"10.2.1.1","Network":"invalid"},"expected":false},
+  {"expression":{"operator":"not","items":[{"operator":"ipv4NotIn","field":"Left","value":"${Network}"}]},"fields":{"Left":"10.2.1.1"},"expected":false},
+  {"expression":{"operator":"not","items":[{"operator":"ipv4NotEquals","field":"Left","value":"10.0.0.1"}]},"fields":{"Left":"invalid"},"expected":false},
+  {"expression":{"operator":"ipv4NotIntersects","field":"Left","value":"10.0.0.1"},"fields":{"Left":""},"expected":false},
+  {"expression":{"operator":"equals","field":"Left","value":"${Alias|Code}.example"},"fields":{"Left":"pc.01.example","Alias":" ","Code":"pc.01"},"expected":true},
+  {"expression":{"operator":"notEquals","field":"Left","value":"${Missing}"},"fields":{"Left":"abc"},"expected":false},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^${Code}-(DEV|TEST)[0-9]+$"},"fields":{"Left":"srv.01-DEV1","Code":"srv.01"},"expected":true},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^${Code}-(DEV|TEST)[0-9]+$"},"fields":{"Left":"srvX01-DEV1","Code":"srv.01"},"expected":false},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^${Code}$"},"fields":{"Left":"foo.*(x)+[0]","Code":"foo.*(x)+[0]"},"expected":true},
+  {"expression":{"operator":"not","items":[{"operator":"notRegex","field":"Left","pattern":"^${Code}$"}]},"fields":{"Left":"foo"},"expected":false},
+  {"expression":{"operator":"not","items":[{"operator":"equals","field":"Left","value":"a"}]},"fields":{"Left":"a"},"expected":false},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.0/33"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.1.1.256"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.1.1.1-10.1.1.0"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.1/255.0.255.0"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.1/0.0.0.0"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.1.1.1,,10.1.1.2"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"::1"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Network}/38"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.01"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Broken"},"fields":{"Left":"10.0.0.1"},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":["10.0.0.1"]},"fields":{"Left":"10.0.0.1"},"expected":null,"invalidType":"value","runtime":false},
+  {"expression":{"operator":"equals","field":"Left","value":42},"fields":{"Left":"42"},"expected":null,"invalidType":"value","runtime":false},
+  {"expression":{"operator":"notEquals","field":"Left","value":false},"fields":{"Left":"text"},"expected":null,"invalidType":"value","runtime":false},
+  {"expression":{"operator":"regex","field":"Left","pattern":["^text$"]},"fields":{"Left":"text"},"expected":null,"invalidType":"pattern","runtime":false},
+  {"expression":{"operator":"notRegex","field":"Left","pattern":{}},"fields":{"Left":"text"},"expected":null,"invalidType":"pattern","runtime":false},
+  {"expression":{"operator":"notRegex","field":"Left","pattern":null},"fields":{"Left":"text"},"expected":null,"runtime":false},
+  {"expression":{"operator":"notEquals","field":"Left","value":null},"fields":{"Left":"text"},"expected":null,"runtime":false},
+  {"expression":{"operator":" all ","items":[{"operator":" ipv4IN ","field":"Left","value":"${Network}"},{"operator":" not ","items":[{"operator":" notRegex ","field":"Label","pattern":"^${Code}$"}]}]},"fields":{"Left":"10.0.0.1","Network":"10.0.0.0/8","Label":"a.b","Code":"a.b"},"expected":true},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^[${Code}]$"},"fields":{"Left":"M","Code":"A-Z"},"expected":null,"runtime":false},
+  {"expression":{"operator":"not","items":[{"operator":"notRegex","field":"Left","pattern":"^[^a\\]${Code|Alt}]$"}]},"fields":{"Left":"M","Code":"A-Z"},"expected":null,"runtime":false},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^\\\\[${Code}]$"},"fields":{"Left":"\\M","Code":"A-Z"},"expected":null,"runtime":false},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^\\[${Code}\\]$"},"fields":{"Left":"[A-Z]","Code":"A-Z"},"expected":true},
+  {"expression":{"operator":"regex","field":"Left","pattern":"^[a-z]${Code}$"},"fields":{"Left":"s.01","Code":".01"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"999.0.0.${Octet}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.1-10.01.0.${Last}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.2.0.${First}-10.1.0.${Last}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.1.0.${First}-10.2.0.${Last}"},"fields":{"First":"1","Last":"10","Left":"10.1.1.1"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Base}..1"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.0.${Last}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Network}/255.0.255.${Mask}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Network}/4${Digit}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"10.0.0.26${Digit}"},"fields":{},"expected":null},
+  {"expression":{"operator":"ipv4Equals","field":"Left","value":"10.0.0.${Octet}/255.255.${Mask}.0"},"fields":{"Left":"10.0.0.0/24","Octet":"5","Mask":"255"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${Base}.0/2${Digit}"},"fields":{"Left":"10.0.0.1","Base":"10.0.0","Digit":"4"},"expected":true},
+  {"expression":{"operator":"ipv4In","field":"Left","value":"${List}"},"fields":{"Left":"10.0.0.1","List":"10.0.0.1,10.0.0.2"},"expected":true},
+  {
+    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Server.Net"}}},
+      "hostProfiles":[{"name":"main","when":{"expression":{"operator":"any","items":[
+        {"operator":"equals","field":"className","value":"Server"},
+        {"operator":"ipv4In","field":"ip","value":"${net}"}
+      ]}}}]},
+    "error":"cannot derive exactly one CMDBuild class"
+  },
+  {
+    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Server.Net"}}},
+      "hostProfiles":[{"name":"main","when":{"expression":{"operator":" all ","items":[
+        {"operator":" regex ","field":"className","pattern":"(?i)^Server$"},
+        {"operator":" ipv4In ","field":"ip","value":"${net|Code}"}
+      ]}}}]},
+    "error":null
+  },
+  {
+    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],
+      "hostProfiles":[{"name":"main","when":{"expression":{"operator":"all","items":[
+        {"operator":"equals","field":"className","value":"Server"},
+        {"operator":"not","items":[{"operator":" regex ","field":"label","pattern":"^${Code|Typo}$"}]}
+      ]}}}]},
+    "error":"unknown source field 'Typo'"
+  },
+  {
+    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
+      "hostProfiles":[{"name":"main","when":{"expression":{"operator":"all","items":[
+        {"operator":"equals","field":"className","value":"Server"},
+        {"operator":" ipv4In ","field":"ip","value":"${net}"}
+      ]}}}]},
+    "error":"field 'net' belongs to CMDBuild class 'Router'"
+  },
+  {
+    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
+      "hostProfiles":[{"name":"main","when":{"expression":{"operator":"equals","field":"className","value":"Server"}},
+        "interfaces":[{"when":{"expression":{"operator":"equals","field":"label","value":"${net}"}}}]}]},
+    "error":"hostProfiles[0].interfaces[0] field 'net' belongs to CMDBuild class 'Router'"
+  },
+  {
+    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
+      "hostProfiles":[{"name":"main","when":{"expression":{"operator":"equals","field":"className","value":"Server"}}}],
+      "templateSelectionRules":[{"when":{"expression":{"operator":"all","items":[
+        {"operator":" equals ","field":"hostProfile","value":"main"},
+        {"operator":" ipv4In ","field":"ip","value":"${Code|net}"}
+      ]}}}]},
+    "error":"templateSelectionRules[0] field 'net' belongs to CMDBuild class 'Router'"
+  }
+]

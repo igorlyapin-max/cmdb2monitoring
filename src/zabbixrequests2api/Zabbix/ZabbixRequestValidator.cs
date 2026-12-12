@@ -42,7 +42,7 @@ public sealed class ZabbixRequestValidator(
         return result;
     }
 
-    private static ZabbixValidationResult ValidateShape(ZabbixRequestDocument request)
+    internal static ZabbixValidationResult ValidateShape(ZabbixRequestDocument request)
     {
         var result = new ZabbixValidationResult();
 
@@ -178,6 +178,9 @@ public sealed class ZabbixRequestValidator(
             result.AddError("missing_params", "host.get params object is required.");
             return;
         }
+
+        // Fallback envelopes are never sent to Zabbix. The worker builds a bounded identity query.
+        if (request.IsUpdateFallback || request.IsDeleteFallback) return;
 
         var hasHostFilter = request.Params.TryGetProperty("filter", out var filter)
             && filter.ValueKind == JsonValueKind.Object

@@ -97,6 +97,7 @@
 | monitoring-ui-api `:5090` | CMDBuild REST API `:8090` | HTTP |
 | monitoring-ui-api `:5090` | Zabbix API `:8081` | HTTP JSON-RPC |
 | monitoring-ui-api `:5090` | .NET services health endpoints `http://<compose-service>:8080/health` | HTTP внутри Compose network; localhost ports только dev |
+| monitoring-ui-api `:5090` | cmdbkafka2zabbix `http://cmdbkafka2zabbix:8080/admin/rules-validate` | HTTP POST кандидата с токеном reload, проверка схемы и SHA-256 до записи |
 | monitoring-ui-api `:5090` | cmdbkafka2zabbix `http://cmdbkafka2zabbix:8080/admin/reload-rules` | HTTP POST с Bearer token внутри Compose network |
 | monitoring-ui-api `:5090` | cmdbkafka2zabbix `http://cmdbkafka2zabbix:8080/admin/rules-status` | HTTP GET с Bearer token внутри Compose network; UI сравнивает `contentSha256` с active rules |
 | monitoring-ui-api | Kafka `localhost:9092` / `kafka:29092` | Kafka protocol, read-only Events |
@@ -106,7 +107,7 @@
 | cmdbkafka2zabbix | Git repository/working copy | local FS или git |
 | zabbixrequests2api `:5082` | Kafka `:9092` | Kafka protocol |
 
-`scripts/smoke-rules-artifact-contract.sh` собирает реальные UI/converter images, поднимает изолированный Kafka broker без host ports, монтирует один временный rules directory в оба контейнера и проверяет `publish -> reload -> applied=true` с равными SHA-256 и `/app/rules/...` путями. Затем он отправляет invalid JSON в test input topic и подтверждает DLQ message с опубликованной `rulesVersion`; это доказывает, что Kafka worker загрузил активный artifact. Сценарий не использует customer Kafka/CMDBuild.
+`scripts/smoke-rules-artifact-contract.sh` собирает UI, конвертер и writer, запускает изолированный Kafka без публикации портов и HTTP-имитатор Zabbix `mock:8081`. Сценарий проверяет отказ валидации без токена и при ошибках схемы, публикацию с подтверждением SHA-256, выбор первого шаблона при равных приоритетах, диагностику файла и DLQ. Повтор одного запроса создания должен дать один вызов `host.create` и два события одной привязки. Записи в реальные CMDBuild и Zabbix не выполняются.
 | zabbixrequests2api `:5082` | Zabbix API `:8081` | HTTP JSON-RPC |
 | zabbixbindings2cmdbuild `:5083` | Kafka `:9092` | Kafka protocol |
 | zabbixbindings2cmdbuild `:5083` | CMDBuild REST API `:8090` | HTTP для записи binding-ов |

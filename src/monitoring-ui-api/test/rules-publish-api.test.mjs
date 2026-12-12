@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { pbkdf2Sync, randomBytes } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -171,7 +171,44 @@ test('publish rejects a stale active-rules revision without overwriting the file
   }
 });
 
-test('publish reports saved but not applied when converter reads a different rules artifact', async () => {
+test('server write policy blocks publication and reload even for an admin', async () => {
+  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-read-only-'));
+  const port = await reservePort();
+  const activeRulesPath = join(directory, 'rules.json');
+  const usersPath = join(directory, 'users.json');
+  const initial = await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'), 'utf8');
+  const password = 'test-local-admin-password';
+  await writeFile(activeRulesPath, initial);
+  await writeFile(usersPath, JSON.stringify({
+    version: 1,
+    users: [{ username: 'admin', displayName: 'Test Admin', role: 'admin', password: passwordHash(password), mustChangePassword: false }]
+  }));
+  const server = startServer(port, directory, activeRulesPath, usersPath, { RULES_ACTIVE_WRITE_ENABLED: 'false' });
+  try {
+    await waitForReady(port, server);
+    const login = await request(port, '/api/auth/login', { method: 'POST', body: { username: 'admin', password } });
+    assert.equal(login.status, 200);
+    const headers = { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken };
+    const current = await request(port, '/api/rules/current', { headers });
+    assert.equal(current.body.publishEnabled, false);
+    const rules = current.body.content;
+    rules.eventRoutingRules.find(route => route.eventType === 'create').publish = true;
+    for (const action of ['publish', 'retry-reload']) {
+      const response = await request(port, '/api/rules/' + action, {
+        method: 'POST', headers, body: { rules, expectedRevision: current.body.revision }
+      });
+      assert.equal(response.status, 403);
+      assert.equal(response.body.error, 'rules_publish_disabled');
+    }
+    assert.equal(await readFile(activeRulesPath, 'utf8'), initial);
+  } finally {
+    server.kill('SIGTERM');
+    await onceExit(server);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('route publication requires the converter to confirm the saved artifact', async () => {
   const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-rules-mismatch-'));
   const port = await reservePort();
   const converterPort = await reservePort();
@@ -190,9 +227,28 @@ test('publish reports saved but not applied when converter reads a different rul
     }]
   }), 'utf8');
 
-  const converter = createServer((request, response) => {
+  let converterSha = '0'.repeat(64);
+  let validationMode = 'reject';
+  let validatedSha;
+  let reloads = 0;
+  const converter = createServer(async (request, response) => {
     response.setHeader('content-type', 'application/json');
+    if (request.url === '/admin/rules-validate') {
+      assert.equal(request.method, 'POST');
+      assert.equal(request.headers.authorization, 'Bearer test-rules-token');
+      const hash = createHash('sha256');
+      for await (const bytes of request) hash.update(bytes);
+      validatedSha = hash.digest('hex');
+      if (validationMode === 'reject') {
+        response.statusCode = 422;
+        response.end(JSON.stringify({ stage: 'parse_json', detail: 'private-candidate-content' }));
+      } else {
+        response.end(JSON.stringify({ valid: true, contentSha256: validationMode === 'accept' ? validatedSha : converterSha }));
+      }
+      return;
+    }
     if (request.url === '/admin/reload-rules') {
+      reloads++;
       response.end(JSON.stringify({ status: 'ok' }));
       return;
     }
@@ -201,7 +257,8 @@ test('publish reports saved but not applied when converter reads a different rul
         rules: {
           rulesVersion: 'same-version',
           schemaVersion: '0.2',
-          contentSha256: '0'.repeat(64),
+          contentSha256: converterSha,
+          reachabilityIssues: [],
           location: '/app/rules/other.json'
         }
       }));
@@ -228,8 +285,25 @@ test('publish reports saved but not applied when converter reads a different rul
       body: { username: 'admin', password }
     });
     const current = await request(port, '/api/rules/current', { headers: { cookie: login.headers.get('set-cookie') } });
+    assert.equal(current.body.publishEnabled, true);
     const rules = structuredClone(current.body.content);
     rules.rulesVersion = 'same-version';
+    rules.selectionStrategies = { templates: 'firstMatch' };
+    rules.eventRoutingRules.find(route => route.eventType === 'update').publish = true;
+    const before = await readFile(activeRulesPath);
+    for (const [mode, status] of [['reject', 422], ['wrong-hash', 502]]) {
+      validationMode = mode;
+      const failed = await request(port, '/api/rules/publish', {
+        method: 'POST',
+        headers: { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken },
+        body: { rules, expectedRevision: current.body.revision }
+      });
+      assert.equal(failed.status, status);
+      assert.doesNotMatch(JSON.stringify(failed.body), /private-candidate-content/);
+      assert.deepEqual(await readFile(activeRulesPath), before);
+      assert.equal(reloads, 0);
+    }
+    validationMode = 'accept';
     const publish = await request(port, '/api/rules/publish', {
       method: 'POST',
       headers: {
@@ -257,6 +331,19 @@ test('publish reports saved but not applied when converter reads a different rul
     assert.equal(retry.body.applied, false);
     assert.equal(retry.body.converterStatus.reason, 'content_sha256_mismatch');
     assert.equal(retry.body.resolvedPath, activeRulesPath);
+    const saved = await readFile(activeRulesPath);
+    assert.equal(JSON.parse(saved).eventRoutingRules.find(route => route.eventType === 'update').publish, true);
+    assert.deepEqual(JSON.parse(saved).selectionStrategies, { templates: 'firstMatch' });
+    converterSha = createHash('sha256').update(saved).digest('hex');
+    assert.equal(validatedSha, converterSha);
+    const confirmed = await request(port, '/api/rules/retry-reload', {
+      method: 'POST',
+      headers: { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken },
+      body: {}
+    });
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.body.applied, true);
+    assert.deepEqual(await readFile(activeRulesPath), saved);
   } finally {
     process.kill('SIGTERM');
     await onceExit(process);
@@ -588,6 +675,16 @@ test('production rules starter validates as a safe no-op', async () => {
     assert.equal(validation.status, 200);
     assert.equal(validation.body.valid, true);
     assert.deepEqual(validation.body.errors, []);
+
+    for (const selectionStrategies of [null, [], { unknown: 'firstMatch' }, { proxies: 'allMatches' }, { templates: 'first' }]) {
+      const invalid = await request(port, '/api/rules/validate', {
+        method: 'POST',
+        headers: { cookie: login.headers.get('set-cookie'), 'x-csrf-token': login.body.csrfToken },
+        body: { rules: { ...starter, selectionStrategies } }
+      });
+      assert.equal(invalid.body.valid, false);
+      assert.ok(invalid.body.errors.some(error => error.includes('selectionStrategies')));
+    }
 
     const legacyRules = structuredClone(starter);
     legacyRules.templateSelectionRules.push({

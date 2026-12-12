@@ -4,6 +4,8 @@ namespace CmdbKafka2Zabbix.Rules;
 
 public sealed class ConversionRulesDocument
 {
+    public Dictionary<string, string> SelectionStrategies { get; init; } = new();
+
     public bool RenameExistingHosts { get; init; } = true;
 
     public string SchemaVersion { get; init; } = string.Empty;
@@ -93,6 +95,8 @@ public sealed class SuppressionRule
 
 public sealed class HostProfileRule
 {
+    public Dictionary<string, string> SelectionStrategies { get; init; } = new();
+
     public HostNamingRule? HostNaming { get; init; }
 
     public string Name { get; init; } = string.Empty;
@@ -292,6 +296,8 @@ public sealed class InterfaceAddressRule
 {
     public string Name { get; init; } = string.Empty;
 
+    public bool Enabled { get; init; } = true;
+
     public int Priority { get; init; } = 1000;
 
     public RuleCondition When { get; init; } = new();
@@ -424,6 +430,8 @@ public sealed class RegexReplacement
 public sealed class SelectionRule
 {
     public string Name { get; init; } = string.Empty;
+
+    public bool Enabled { get; init; } = true;
 
     public int Priority { get; init; } = 1000;
 

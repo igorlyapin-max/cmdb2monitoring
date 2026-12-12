@@ -34,11 +34,17 @@ public static class ConversionRulesSchemaValidator
     {
         var errors = new List<string>();
         using var document = JsonDocument.Parse(json);
+        SelectionStrategies.ValidateCasing(document.RootElement, errors);
+        if (rules.Defaults.Tags.Concat(rules.TagSelectionRules.SelectMany(rule => rule.Tags))
+            .Any(item => string.Equals(item.Tag?.Trim(), "cmdb2monitoring.identity", StringComparison.OrdinalIgnoreCase)))
+            errors.Add("The tag cmdb2monitoring.identity is reserved for the Zabbix writer.");
         RejectLegacyProperties(document.RootElement, "$", errors);
         ValidateConditionRules(rules, errors);
         ValidateEventRoutingRules(rules, errors);
+        SelectionStrategies.Validate(rules.SelectionStrategies, "$", errors);
         for (var index = 0; index < rules.HostProfiles.Length; index++)
         {
+            SelectionStrategies.Validate(rules.HostProfiles[index].SelectionStrategies, $"hostProfiles[{index}]", errors);
             if (rules.HostProfiles[index].HostNaming is not { } naming) continue;
             foreach (var pattern in naming.Name is null ? new[] { naming.Host } : new[] { naming.Host, naming.Name })
             {
@@ -94,9 +100,14 @@ public static class ConversionRulesSchemaValidator
     {
         ValidateConditions(rules.MonitoringSuppressionRules, "monitoringSuppressionRules", rule => rule.When, errors);
         ValidateConditions(rules.HostProfiles, "hostProfiles", rule => rule.When, errors);
-        foreach (var profile in rules.HostProfiles)
+        for (var index = 0; index < rules.HostProfiles.Length; index++)
         {
-            ValidateConditions(profile.Interfaces, $"hostProfiles[{profile.Name}].interfaces", rule => rule.When, errors);
+            var profile = rules.HostProfiles[index];
+            var path = $"hostProfiles[{index}]";
+            ValidateProfileFields(profile.When.Expression, profile, path, rules, errors);
+            ValidateConditions(profile.Interfaces, $"{path}.interfaces", rule => rule.When, errors);
+            for (var i = 0; i < profile.Interfaces.Length; i++)
+                ValidateProfileFields(profile.Interfaces[i].When.Expression, profile, $"{path}.interfaces[{i}]", rules, errors);
         }
 
         ValidateConditions(rules.GroupSelectionRules, "groupSelectionRules", rule => rule.When, errors);
@@ -203,39 +214,60 @@ public static class ConversionRulesSchemaValidator
         {
             return;
         }
-        var fields = CollectConditionFields(rule.When.Expression).ToArray();
-
-        foreach (var field in fields.Where(field => SameField(field, "className") || SameField(field, "outputProfile")))
-        {
-            errors.Add($"{path} cannot use '{field}' when scoped to hostProfile; derive the class from the profile.");
-        }
-
         var profile = rules.HostProfiles.First(item => string.Equals(item.Name, profileName, StringComparison.OrdinalIgnoreCase));
+        ValidateProfileFields(rule.When.Expression, profile, path, rules, errors, rule);
+    }
+
+    private static void ValidateProfileFields(
+        ConditionExpression expression,
+        HostProfileRule profile,
+        string path,
+        ConversionRulesDocument rules,
+        List<string> errors,
+        SelectionRule? selection = null)
+    {
+        var dependencies = ConditionEvaluator.Dependencies(expression).ToHashSet(StringComparer.Ordinal);
+        if (selection is null && dependencies.Count == 0) return;
+        foreach (var dependency in dependencies)
+        {
+            if (!dependency.Equals("Code", StringComparison.OrdinalIgnoreCase) && !rules.Source.Fields.ContainsKey(dependency))
+                errors.Add($"{path} references unknown source field '{dependency}' in a substitution.");
+        }
+        var fields = new HashSet<string>(dependencies);
+        if (selection is not null)
+        {
+            fields.UnionWith(CollectConditionFields(expression));
+            foreach (var field in fields.Where(field => SameField(field, "className") || SameField(field, "outputProfile")))
+                errors.Add($"{path} cannot use '{field}' when scoped to hostProfile; derive the class from the profile.");
+            if (!string.IsNullOrWhiteSpace(selection.ValueField)) fields.Add(selection.ValueField);
+        }
 
         var profileClasses = CollectRequiredClassValues(profile.When.Expression)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        if (profileClasses.Length != 1)
+        if (selection is not null && profileClasses.Length != 1)
         {
             errors.Add($"{path}.when.expression cannot derive exactly one CMDBuild class from hostProfile '{profile.Name}'.");
             return;
         }
 
-        foreach (var field in fields.Append(rule.ValueField).Where(field => !string.IsNullOrWhiteSpace(field)))
+        foreach (var field in fields)
         {
-            if (SameField(field, "eventType") || SameField(field, "hostProfile"))
-            {
+            var dependency = dependencies.Contains(field);
+            if (!dependency && (SameField(field, "eventType") || SameField(field, "hostProfile")
+                || SameField(field, "className") || SameField(field, "outputProfile")))
                 continue;
-            }
-            if (SameField(field, "className") || SameField(field, "outputProfile"))
-            {
-                continue;
-            }
 
-            var sourceField = rules.Source.Fields.FirstOrDefault(item => SameField(item.Key, field)).Value;
+            var sourceField = dependency ? rules.Source.Fields.GetValueOrDefault(field)
+                : rules.Source.Fields.FirstOrDefault(item => SameField(item.Key, field)).Value;
             var sourceClass = CmdbPathClassName(sourceField?.CmdbPath);
-            if (!string.IsNullOrWhiteSpace(sourceClass)
-                && !string.Equals(sourceClass, profileClasses[0], StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(sourceClass)) continue;
+            if (profileClasses.Length != 1)
+            {
+                errors.Add($"{path}.when.expression cannot derive exactly one CMDBuild class from hostProfile '{profile.Name}'.");
+                return;
+            }
+            if (!string.Equals(sourceClass, profileClasses[0], StringComparison.OrdinalIgnoreCase))
             {
                 errors.Add($"{path} field '{field}' belongs to CMDBuild class '{sourceClass}', not hostProfile '{profile.Name}' class '{profileClasses[0]}'.");
             }
@@ -319,7 +351,7 @@ public static class ConversionRulesSchemaValidator
 
     private static bool TryGetRegexLiteral(string pattern, out string value)
     {
-        value = pattern.Replace("(?i)", string.Empty, StringComparison.Ordinal).Trim();
+        value = (pattern ?? string.Empty).Replace("(?i)", string.Empty, StringComparison.Ordinal).Trim();
         if (value.StartsWith('^') && value.EndsWith('$'))
         {
             value = value[1..^1];
@@ -385,7 +417,7 @@ public static class ConversionRulesSchemaValidator
             return;
         }
 
-        if (operation is not ("equals" or "notequals" or "regex" or "notregex" or "exists" or "empty"))
+        if (!IPv4Set.Supports(operation) && operation is not ("equals" or "notequals" or "regex" or "notregex" or "exists" or "empty"))
         {
             errors.Add($"{path}.operator '{expression.Operator}' is unsupported.");
             return;
@@ -395,6 +427,13 @@ public static class ConversionRulesSchemaValidator
         {
             errors.Add($"{path}.field is required for operator '{expression.Operator}'.");
         }
+
+        var template = ConditionEvaluator.Template(expression, operation);
+        if (template.Contains("${", StringComparison.Ordinal) ||
+            (ConditionEvaluator.Dependencies(expression).Any() && expression.Field?.ToLowerInvariant() is "hostprofile" or "classname" or "outputprofile"))
+            errors.Add($"{path} contains an invalid attribute substitution.");
+        if (IPv4Set.Supports(operation) && (expression.Value?.Contains('#') == true || !IPv4Set.ValidTemplate(template)))
+            errors.Add($"{path}.value is not a valid IPv4 set.");
 
         if (operation is "equals" or "notequals")
         {
@@ -410,11 +449,16 @@ public static class ConversionRulesSchemaValidator
             {
                 errors.Add($"{path}.pattern is required for operator '{expression.Operator}'.");
             }
+            else if (expression.Pattern.Contains("${", StringComparison.Ordinal)
+                && ConditionEvaluator.UnsafeRegexSubstitution(expression.Pattern))
+            {
+                errors.Add($"{path}.pattern cannot substitute attributes inside a character class or escape sequence.");
+            }
             else
             {
                 try
                 {
-                    _ = new System.Text.RegularExpressions.Regex(expression.Pattern, System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(500));
+                    _ = new System.Text.RegularExpressions.Regex(template, System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(500));
                 }
                 catch (ArgumentException ex)
                 {

@@ -11,12 +11,80 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using ZabbixRequests2Api.Zabbix;
 
-var repositoryRoot = args.Length > 0
+var conditionsOnly = args is ["--conditions-only"];
+var repositoryRoot = args.Length > 0 && !conditionsOnly
     ? Path.GetFullPath(args[0])
     : FindRepositoryRoot(Directory.GetCurrentDirectory());
 
 var errors = new List<string>();
 var warnings = new List<string>();
+
+ValidateConditionCases(repositoryRoot, errors);
+ValidateProfileScopedRuleContract(errors);
+if (conditionsOnly)
+{
+    foreach (var error in errors) Console.Error.WriteLine(error);
+    if (errors.Count == 0) Console.WriteLine("Condition and profile validation passed.");
+    return errors.Count == 0 ? 0 : 1;
+}
+
+foreach (var (json, valid) in new[]
+{
+    ("""{"selectionStrategies":{"templates":"firstMatch","tags":"allMatches","hostStatuses":"firstMatch"}}""", true),
+    ("""{"selectionStrategies":null}""", false),
+    ("""{"selectionStrategies":{"templates":"first"}}""", false),
+    ("""{"selectionStrategies":{"proxies":"allMatches"}}""", false),
+    ("""{"selectionStrategies":{"typo":"firstMatch"}}""", false),
+    ("""{"hostProfiles":[{"enabled":false,"selectionStrategies":{"hostStatuses":"allMatches"}}]}""", false),
+    ("""{"hostProfiles":[{"enabled":false,"selectionStrategies":{"templates":"allMatches"}}]}""", true)
+})
+{
+    var document = JsonSerializer.Deserialize<ConversionRulesDocument>(json, JsonSerializerOptions.Web)!;
+    var issues = ConversionRulesSchemaValidator.Validate(json, document);
+    if (issues.Any(error => error.Contains("selectionStrategies", StringComparison.Ordinal)) == valid)
+        errors.Add($"Unexpected selection strategy validation: {json}.");
+}
+
+static void ValidateConditionCases(string repositoryRoot, List<string> errors)
+{
+    using var cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(repositoryRoot, "tests/condition-cases.json")));
+    foreach (var item in cases.RootElement.EnumerateArray())
+    {
+        if (item.TryGetProperty("rules", out var rulesJson))
+        {
+            var rules = rulesJson.Deserialize<ConversionRulesDocument>(JsonSerializerOptions.Web)!;
+            var findings = ConversionRulesSchemaValidator.Validate(rulesJson.GetRawText(), rules);
+            var expectedError = item.GetProperty("error").GetString();
+            if (expectedError is null ? findings.Count != 0 : !findings.Any(error => error.Contains(expectedError, StringComparison.Ordinal)))
+                errors.Add($"Profile condition failed: {item}; validation: {string.Join("; ", findings)}");
+            continue;
+        }
+
+        var input = item.GetProperty("expression");
+        if (item.TryGetProperty("invalidType", out var property))
+        {
+            try
+            {
+                input.Deserialize<ConditionExpression>(JsonSerializerOptions.Web);
+                errors.Add($"Unexpectedly deserialized invalid operand: {input}");
+            }
+            catch (JsonException ex) when (ex.Path == "$." + property.GetString()) { }
+            continue;
+        }
+        var expression = input.Deserialize<ConditionExpression>(JsonSerializerOptions.Web)!;
+        var fields = item.GetProperty("fields").Deserialize<Dictionary<string, string>>()!;
+        var expected = item.GetProperty("expected").Deserialize<bool?>();
+        var document = new ConversionRulesDocument
+        {
+            MonitoringSuppressionRules = [new SuppressionRule { When = new RuleCondition { Expression = expression } }]
+        };
+        var issues = ConversionRulesSchemaValidator.Validate("{}", document);
+        var match = item.TryGetProperty("runtime", out var runtime) ? runtime.GetBoolean() : expected;
+        if (issues.Count > 0 != (expected is null) ||
+            (match is not null && ConditionEvaluator.Matches(expression, key => fields.GetValueOrDefault(key)) != match))
+            errors.Add($"Condition failed: {item}; validation: {string.Join("; ", issues)}");
+    }
+}
 
 var services = new[]
 {
@@ -47,7 +115,6 @@ foreach (var service in services)
 ValidateTopicChain(configs, "base", errors);
 ValidateTopicChain(configs, "development", errors);
 ValidateRulesFile(repositoryRoot, errors);
-ValidateProfileScopedRuleContract(errors);
 ValidateEventRoutingRuleContract(errors);
 await ValidateKafkaConsumerReadiness(errors);
 await ValidateRulesArtifactFailureClassification(errors);
@@ -56,6 +123,7 @@ await ValidateRulesStatusEndpoint(errors);
 ValidateProductionRulesStarter(repositoryRoot, errors);
 ValidateDevelopmentRulesStarter(repositoryRoot, errors);
 await ValidateRulesT4Rendering(repositoryRoot, errors);
+await ValidateHostIdentity(repositoryRoot, errors);
 if (ActiveRulesHaveHostProfiles(repositoryRoot, "main", "separate-profile-1", "separate-profile-2"))
 {
     await ValidateC2MTestMultiProfileConversion(repositoryRoot, errors);
@@ -1136,6 +1204,72 @@ static async Task ValidateRulesT4Rendering(string repositoryRoot, List<string> e
     }
 }
 
+static async Task ValidateHostIdentity(string repositoryRoot, List<string> errors)
+{
+    var namingFixture = JsonNode.Parse(File.ReadAllText(Path.Combine(repositoryRoot, "rules/cmdbuild-to-zabbix-host-create.production-empty.json")))!;
+    foreach (var pair in JsonNode.Parse(File.ReadAllText(Path.Combine(repositoryRoot, "tests/identity-rules-overlay.json")))!.AsObject())
+        namingFixture[pair.Key] = pair.Value?.DeepClone();
+    namingFixture["source"]!["entityClasses"] = new JsonArray("Server");
+    foreach (var route in namingFixture["eventRoutingRules"]!.AsArray()) route!["publish"] = true;
+    var options = Options.Create(new ConversionRulesOptions { SourceId = "test-cmdb" });
+    var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(options), options);
+    var rules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var source = new CmdbEventReader().Read(
+        """{"source":"cmdbuild","eventType":"create","entityId":"2001","className":"Server","payload":{"id":"2001","className":"Server","code":"srv-01","ip_address":"192.0.2.10"}}""", rules);
+    var mainNamingProfile = namingFixture["hostProfiles"]!.AsArray().First(node => node?["name"]?.GetValue<string>() == "main")!;
+    mainNamingProfile["hostNaming"] = new JsonObject { ["host"] = "${brlCIName|Code}", ["name"] = "Visible ${Code}" };
+    var namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var namedCreate = (await converter.ConvertAsync(source, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
+    if (!namedCreate.ShouldPublish || namedCreate.Host != source.Code)
+        errors.Add("Configured naming must use the original Code when the primary attribute is absent.");
+    if (namedCreate.Value is { } namedJson && JsonNode.Parse(namedJson)?["params"]?["name"]?.GetValue<string>() != $"Visible {source.Code}")
+        errors.Add("Configured naming must render the independent visible name.");
+
+    var missingId = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = null }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
+    var recovery = JsonNode.Parse(missingId.Value ?? "{}")?["cmdb2monitoring"];
+    var identity = JsonNode.Parse(namedCreate.Value ?? "{}")?["cmdb2monitoring"]?["identity"]?.GetValue<string>();
+    if (identity?.Length != 67 || missingId.Method != "host.get" || !missingId.ShouldPublish
+        || recovery?["identity"]?.GetValue<string>() != identity || recovery?["createOnUpdateWhenMissing"]?.GetValue<bool>() != false)
+        errors.Add("Missing ID must request identity recovery, never create a configured host on update.");
+
+    var additional = mainNamingProfile.DeepClone();
+    additional["name"] = "separate-profile-1";
+    additional["isMainProfile"] = false;
+    namingFixture["hostProfiles"]!.AsArray().Add(additional);
+    var template = namingFixture["templateSelectionRules"]![0]!.DeepClone();
+    template["when"]!["expression"]!["items"]![0]!["value"] = "separate-profile-1";
+    namingFixture["templateSelectionRules"]!.AsArray().Add(template);
+    additional["hostNaming"] = new JsonObject { ["host"] = "extra-${Code}" };
+    additional["zabbixHostIdField"] = "secondaryId";
+    var withSecondary = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var explicitSource = source with
+    {
+        EventType = "update", ZabbixHostId = "10001",
+        SourceFields = new Dictionary<string, string>(source.SourceFields) { ["secondaryId"] = "10002" }
+    };
+    var secondary = (await converter.ConvertAsync(explicitSource, withSecondary, CancellationToken.None))
+        .Single(result => result.ProfileName == "separate-profile-1");
+    var secondaryRequest = JsonNode.Parse(secondary.Value ?? "{}");
+    if (secondary.Method != "host.update" || secondaryRequest?["params"]?["hostid"]?.GetValue<string>() != "10002"
+        || secondaryRequest?["cmdb2monitoring"]?["identity"]?.GetValue<string>() == identity)
+        errors.Add("Additional host must use the explicit profile ID and an independent identity.");
+
+    namingFixture["renameExistingHosts"] = false;
+    namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var noRename = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = "10001" }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
+    var noRenameParams = noRename.Value is { } updateJson ? JsonNode.Parse(updateJson)?["params"]?.AsObject() : null;
+    if (noRenameParams is null || noRenameParams["hostid"]?.GetValue<string>() != "10001" || noRenameParams.ContainsKey("host") || noRenameParams.ContainsKey("name"))
+        errors.Add("Disabling rename must keep the update by ID and omit both name fields.");
+
+    namingFixture["renameExistingHosts"] = true;
+    additional.AsObject().Remove("hostNaming");
+    additional["hostNameTemplate"] = "srv-01";
+    var collision = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+    var conflicts = await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = "10001" }, collision, CancellationToken.None);
+    if (conflicts.Count != 2 || conflicts.Any(item => item.SkipReason != "host_name_profile_conflict"))
+        errors.Add("Mixed naming and fallback must detect same-name conflicts.");
+}
+
 static async Task ValidateC2MTestMultiProfileConversion(string repositoryRoot, List<string> errors)
 {
     var rulesPath = Path.Combine(repositoryRoot, "rules/cmdbuild-to-zabbix-host-create.json");
@@ -1193,29 +1327,10 @@ static async Task ValidateC2MTestMultiProfileConversion(string repositoryRoot, L
         renderer,
         Options.Create(new ConversionRulesOptions
         {
+            SourceId = "test-cmdb",
             AddDefaultDirectives = true
         }));
     var results = await converter.ConvertAsync(source, rules, CancellationToken.None);
-    var namingFixture = JsonSerializer.SerializeToNode(rules, new JsonSerializerOptions(JsonSerializerDefaults.Web))!.AsObject();
-    var mainNamingProfile = namingFixture["hostProfiles"]!.AsArray().First(node => node?["name"]?.GetValue<string>() == "main")!;
-    mainNamingProfile["hostNaming"] = new JsonObject { ["host"] = "${brlCIName|Code}", ["name"] = "Visible ${Code}" };
-    var namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
-    var namedCreate = (await converter.ConvertAsync(source, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
-    if (!namedCreate.ShouldPublish || namedCreate.Host != source.Code)
-        errors.Add("Configured naming must use the original Code when the primary attribute is absent.");
-    if (namedCreate.Value is { } namedJson && JsonNode.Parse(namedJson)?["params"]?["name"]?.GetValue<string>() != $"Visible {source.Code}")
-        errors.Add("Configured naming must render the independent visible name.");
-
-    var missingId = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = null }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
-    if (missingId.ShouldPublish || missingId.SkipReason != "missing_zabbix_hostid")
-        errors.Add("Configured naming must not fall back to lookup or creation without the saved ID.");
-
-    namingFixture["renameExistingHosts"] = false;
-    namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
-    var noRename = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = "10001" }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
-    var noRenameParams = noRename.Value is { } updateJson ? JsonNode.Parse(updateJson)?["params"]?.AsObject() : null;
-    if (noRenameParams is null || noRenameParams["hostid"]?.GetValue<string>() != "10001" || noRenameParams.ContainsKey("host") || noRenameParams.ContainsKey("name"))
-        errors.Add("Disabling rename must keep the update by ID and omit both name fields.");
 
     var publishedProfiles = results
         .Where(result => result.ShouldPublish)

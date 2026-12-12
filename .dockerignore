@@ -1,5 +1,15 @@
 .git
+.aws
+.codex
+.agents
+.idea
+AGENTS.md
+**/.env
+**/.env.*
+**/secrets
+**/*.local.json
 .dotnet
+.dotnet_home
 .nuget
 **/bin
 **/obj
@@ -9,5 +19,6 @@ src/monitoring-ui-api/state
 state
 reports
 rules-git-working-copy
+rules/.backup
 *.log
 *.tmp

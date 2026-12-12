@@ -1,6 +1,116 @@
 import assert from 'node:assert/strict';
 import { hostNameFields, renderHostNamePattern } from '../public/lib/host-naming.js';
+import { hostNameCompletion } from '../public/lib/host-name-editor.js';
 import test from 'node:test';
+import { resolveStrategy, selectMatchingRules, strategyErrors, strategyTies, strategyTypes, strategyWarnings } from '../public/lib/selection-strategies.js';
+
+test('reserved identity cannot be supplied by static tags or rules', () => {
+  const tags = [{ tag: ' CMDB2Monitoring.identity ', value: 'override' }];
+  assert.equal(strategyErrors({ defaults: { tags } }).length, 1);
+  assert.equal(strategyErrors({ tagSelectionRules: [{ tags }] }).length, 1);
+});
+
+test('strategy selection is stable, scoped and stops before evaluating later rules', () => {
+  const profile = { name: 'one', selectionStrategies: { templates: 'firstMatch' } };
+  const rules = { hostProfiles: [profile, { name: 'two' }] };
+  const entries = [20, 10, 10].map((priority, i) => ({ priority, templates: [{ templateid: String(i) }] }));
+  let checked = 0;
+  assert.deepEqual(selectMatchingRules(rules, 'one', 'templates', entries, () => ++checked === 1), [entries[1]]);
+  assert.equal(checked, 1);
+  assert.deepEqual(selectMatchingRules(rules, 'two', 'templates', entries, () => true), [entries[1], entries[2], entries[0]]);
+  assert.equal(entries[0].priority, 20);
+  assert.deepEqual(selectMatchingRules(rules, 'one', 'tags', entries, () => false), []);
+  for (const type of strategyTypes) {
+    assert.equal(resolveStrategy(rules, null, type.key), type.single ? 'firstMatch' : 'allMatches');
+    const invalid = { selectionStrategies: { [type.key]: type.single ? 'allMatches' : 'other' } };
+    assert.equal(strategyErrors(invalid).length, 1);
+    assert.equal(strategyErrors({ hostProfiles: [invalid] }).length, 1);
+  }
+  const rule = (name, value) => ({ name, priority: 10, when: { expression: {
+    operator: 'all', items: [{ field: 'hostProfile', operator: 'equals', value }]
+  } } });
+  rules.templateSelectionRules = [rule('z', 'one'), rule('x', 'two'), rule('a', 'one')];
+  assert.deepEqual(strategyTies(rules), [{ profile: 'one', key: 'templates', priority: 10, names: ['z', 'a'] }]);
+  profile.selectionStrategies.templates = 'allMatches';
+  assert.deepEqual(strategyTies(rules), []);
+});
+
+test('strategy owners require exact casing even alongside the canonical property', () => {
+  for (const key of ['SelectionStrategies', 'SELECTIONSTRATEGIES', 'selectionstrategies']) {
+    const owner = { selectionStrategies: {}, [key]: { templates: 'firstMatch' } };
+    assert.match(strategyErrors(owner)[0], /must be spelled selectionStrategies/);
+    assert.match(strategyErrors({ hostProfiles: [owner] })[0], /hostProfiles\[0\]/);
+  }
+});
+
+test('interface ties are independent, numeric, stable and exclude disabled rules', () => {
+  const when = { expression: { operator: 'all', items: [{ operator: 'equals', field: 'hostProfile', value: 'main' }] } };
+  const rules = {
+    hostProfiles: [{ name: 'main' }],
+    interfaceProfileSelectionRules: [{ when, name: 'z' }, { when, name: 'a', priority: 1000 }],
+    interfaceSelectionRules: [{ when, enabled: false }, { when, name: 'b', priority: '1000' }, { when, name: 'c' }]
+  };
+  assert.deepEqual(strategyTies(rules).map(tie => tie.names), [['z', 'a'], ['b', 'c']]);
+  rules.hostProfiles[0].enabled = false;
+  assert.deepEqual(strategyTies(rules), []);
+  assert.deepEqual(strategyWarnings(rules), []);
+});
+
+test('empty assignments warn, disabled rules are never evaluated and only usable outputs stop selection', () => {
+  for (const [key, collection, empty, valid] of [
+    ['templates', 'templateSelectionRules', { templates: [{ name: 'no id' }] }, { templates: [{ templateid: '1' }, { templateid: '2' }] }],
+    ['hostGroups', 'groupSelectionRules', { hostGroupsRef: 'defaults.hostGroups' }, { hostGroups: [{ groupid: '3' }] }],
+    ['tags', 'tagSelectionRules', { tags: [{}] }, { tags: [{ tag: 'tag' }] }],
+    ['hostMacros', 'hostMacroSelectionRules', { hostMacro: {} }, { hostMacro: { macro: '{$TEST}' } }],
+    ['inventoryFields', 'inventorySelectionRules', { inventoryField: { field: 'os' } }, { inventoryField: { field: 'os', value: 'Linux' } }],
+    ['maintenances', 'maintenanceSelectionRules', {}, { maintenance: { maintenanceid: '1' } }],
+    ['valueMaps', 'valueMapSelectionRules', {}, { valueMap: { valuemapid: '2' } }],
+    ['proxies', 'proxySelectionRules', { proxies: [{}] }, { proxy: { proxyid: '3' } }],
+    ['proxyGroups', 'proxyGroupSelectionRules', {}, { proxyGroup: { proxy_groupid: '4' } }],
+    ['hostStatuses', 'hostStatusSelectionRules', { hostStatusRef: 'defaults.hostStatus' }, { hostStatus: { status: 0 } }],
+    ['tlsPskModes', 'tlsPskSelectionRules', {}, { tlsPskMode: { tls_connect: 1 } }],
+    ['interfaceProfiles', 'interfaceSelectionRules', {}, { interfaceRef: 'agentInterface' }],
+    ['interfaceProfiles', 'interfaceProfileSelectionRules', { interfaceProfileRef: 'missing' }, { interfaceProfileRef: 'snmpInterface' }]
+  ]) {
+    const entries = [{ enabled: false }, empty, valid, { ...valid }];
+    const rules = { selectionStrategies: { [key]: 'firstMatch' }, [collection]: entries };
+    const warnings = strategyWarnings(rules);
+    assert.equal(warnings.length, 1, collection);
+    assert.ok(warnings[0].includes(collection + '[1]'));
+    const seen = [];
+    const result = selectMatchingRules(rules, 'main', key, entries, rule => seen.push(rule),
+      { collection, render: text => text });
+    assert.deepEqual(seen, [empty, valid], collection);
+    assert.deepEqual(result, [valid], collection);
+    if (!strategyTypes.find(type => type.key === key).single) {
+      rules.selectionStrategies[key] = 'allMatches';
+      assert.deepEqual(selectMatchingRules(rules, 'main', key, entries, () => true), entries.slice(2));
+    }
+  }
+});
+
+test('runtime evaluates rendered and dynamic outputs before stopping, preserving complete assignments', () => {
+  const context = { outputs: true, read: () => '', render: () => '' };
+  const rules = { selectionStrategies: { inventoryFields: 'firstMatch', hostGroups: 'firstMatch', templates: 'firstMatch' } };
+  const templates = [{ templateid: '1' }, { templateid: '2' }];
+  assert.deepEqual(selectMatchingRules(rules, 'main', 'templates', [
+    { enabled: false, templates: [{ templateid: 'ignore' }] }, { templates: [] }, { templates }, { templates }
+  ], () => true, context), templates);
+  assert.deepEqual(selectMatchingRules(rules, 'main', 'hostGroups', [
+    { targetMode: 'dynamicFromLeaf', valueField: 'empty' }, { hostGroups: [{ groupid: '42' }] }
+  ], () => true, context), [{ groupid: '42' }]);
+  assert.deepEqual(selectMatchingRules(rules, 'main', 'inventoryFields', [
+    { inventoryField: { field: 'os', valueTemplate: 'empty' } }, { inventoryField: { field: 'os', value: 'Linux' } }
+  ], () => true, context), [{ field: 'os', value: 'Linux' }]);
+});
+
+test('host name completion targets only the alternative at the caret', () => {
+  assert.equal(hostNameCompletion('srv-${Code}', 11), null);
+  assert.equal(hostNameCompletion('${Code||', 8), null);
+  assert.deepEqual(hostNameCompletion('srv-${BR.test', 8), { start: 6, end: 8, query: 'br', close: true });
+  assert.deepEqual(hostNameCompletion('${brlCIName|Code}', 4), { start: 2, end: 11, query: 'br', close: false });
+  assert.deepEqual(hostNameCompletion('${A|B|Code}.ru', 6), { start: 6, end: 10, query: '', close: false });
+});
 
 test('host naming resolves text and fallback without inventing missing values', () => {
   const pattern = 'edge-${brlCIName|Code}';

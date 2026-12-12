@@ -38,3 +38,6 @@ node_modules/
 *.local.json
 appsettings.*.local.json
 .codex
+/.aws/
+/AGENTS.md
+secrets/

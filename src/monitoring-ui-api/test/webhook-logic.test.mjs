@@ -83,6 +83,64 @@ function currentNamespacedUpdateWebhook(body = {}) {
   };
 }
 
+test('webhooks isolate profile host, visible name, condition and fallback dependencies by class', () => {
+  const rules = baseRules({
+    fields: {
+      classNamePart: { source: 'namePart', cmdbPath: 'Class.Address' },
+      otherNamePart: { source: 'namePart', cmdbPath: 'Other.Name' },
+      visible: { source: 'visible', cmdbPath: 'Class.LookupRef' },
+      alternate: { source: 'alternate', cmdbPath: 'Class.Address.Alternate' },
+      rhs: { source: 'rhs', cmdbAttribute: 'RHSValue' },
+      backup: { source: 'backup', cmdbAttribute: 'BackupValue' }
+    },
+    rules: {
+      hostProfiles: [
+        { name: 'main', when: { expression: { operator: 'equals', field: 'className', value: 'Class' } },
+          hostNaming: { host: '${classNamePart|Code}', name: '${visible|alternate}' } },
+        { name: 'other', when: { expression: { operator: 'equals', field: 'className', value: 'Other' } },
+          hostNaming: { host: '${otherNamePart}' } }
+      ],
+      tagSelectionRules: [{ name: 'only-main', when: { expression: { operator: 'all', items: [
+        { operator: 'equals', field: 'hostProfile', value: 'main' },
+        { operator: 'regex', field: 'code', pattern: '^${rhs|backup}$' }
+      ] } } }]
+    }
+  });
+  rules.source.entityClasses.push('Other');
+  const shared = structuredClone(catalog);
+  for (const entry of shared.attributes) entry.items.push({ name: 'RHSValue' }, { name: 'BackupValue' });
+  const bodies = Object.fromEntries(buildCmdbuildWebhookOperations(rules, shared, [])
+    .map(({ desired }) => [desired.target, desired.body]));
+  assert.equal(bodies.Class.namePart, '{card:Address}');
+  assert.equal(bodies.Class.visible, '{card:LookupRef}');
+  assert.equal(bodies.Class.alternate, '{card:Address}');
+  assert.equal(bodies.Class.rhs, '{card:RHSValue}');
+  assert.equal(bodies.Class.backup, '{card:BackupValue}');
+  assert.equal(bodies.Other.namePart, '{card:Name}');
+  for (const key of ['visible', 'alternate', 'rhs', 'backup']) assert.ok(!Object.hasOwn(bodies.Other, key));
+});
+
+test('webhook includes fields used only in a comparison operand and its fallback', () => {
+  const rules = baseRules({
+    fields: {
+      network: { source: 'network', cmdbPath: 'Class.Address.Network' },
+      backup: { source: 'backup', cmdbPath: 'Class.LookupRef.Backup' }
+    },
+    rules: {
+      hostProfiles: [{ name: 'class-main', when: { expression: { operator: 'equals', field: 'className', value: 'Class' } } }],
+      templateSelectionRules: [{ when: { expression: { operator: 'all', items: [
+        { operator: 'equals', field: 'hostProfile', value: 'class-main' },
+        { operator: 'ipv4In', field: 'code', value: '${network|backup}' }
+      ] } } }]
+    }
+  });
+  const requirements = buildWebhookRequirements(rules, catalog)[0].fields;
+  assert.equal(requirements.find(item => item.payloadKey === 'network')?.placeholderAttribute, 'Address');
+  assert.equal(requirements.find(item => item.payloadKey === 'backup')?.placeholderAttribute, 'LookupRef');
+  rules.templateSelectionRules = [];
+  assert.ok(!buildWebhookRequirements(rules, catalog)[0].fields.some(item => ['network', 'backup'].includes(item.payloadKey)));
+});
+
 test('webhook requirements derive reference leaf payload from the root reference attribute', () => {
   const rules = baseRules({
     fields: {

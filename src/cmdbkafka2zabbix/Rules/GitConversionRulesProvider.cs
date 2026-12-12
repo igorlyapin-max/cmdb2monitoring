@@ -140,32 +140,7 @@ public sealed class GitConversionRulesProvider(
                     ex);
             }
 
-            ConversionRulesDocument rules;
-            try
-            {
-                rules = JsonSerializer.Deserialize<ConversionRulesDocument>(rulesJson, JsonOptions)
-                    ?? throw new JsonException("Conversion rules document is empty.");
-            }
-            catch (JsonException ex)
-            {
-                throw new RulesArtifactException(
-                    RulesArtifactFailureCodes.Invalid,
-                    "parse_json",
-                    options.Value.RulesFilePath,
-                    rulesFilePath,
-                    ex);
-            }
-
-            var validationErrors = ConversionRulesSchemaValidator.Validate(rulesJson, rules);
-            if (validationErrors.Count > 0)
-            {
-                throw new RulesArtifactException(
-                    RulesArtifactFailureCodes.Invalid,
-                    "validate_schema",
-                    options.Value.RulesFilePath,
-                    rulesFilePath,
-                    new InvalidOperationException(string.Join(" ", validationErrors)));
-            }
+            var rules = ParseAndValidate(rulesJson, options.Value.RulesFilePath, rulesFilePath);
             foreach (var ignoredRule in ProfileScopedRulePolicy.FindIgnoredRules(rules))
             {
                 logger.LogWarning(
@@ -197,6 +172,26 @@ public sealed class GitConversionRulesProvider(
         {
             reloadLock.Release();
         }
+    }
+
+    internal static ConversionRulesDocument ParseAndValidate(string json, string configuredPath, string? resolvedPath)
+    {
+        ConversionRulesDocument rules;
+        try
+        {
+            rules = JsonSerializer.Deserialize<ConversionRulesDocument>(json, JsonOptions)
+                ?? throw new JsonException("Conversion rules document is empty.");
+        }
+        catch (JsonException ex)
+        {
+            throw new RulesArtifactException(RulesArtifactFailureCodes.Invalid, "parse_json", configuredPath, resolvedPath, ex);
+        }
+
+        var errors = ConversionRulesSchemaValidator.Validate(json, rules);
+        if (errors.Count > 0)
+            throw new RulesArtifactException(RulesArtifactFailureCodes.Invalid, "validate_schema", configuredPath,
+                resolvedPath, new InvalidOperationException(string.Join(" ", errors)));
+        return rules;
     }
 
     private async Task PullOnStartupAsync(CancellationToken cancellationToken)

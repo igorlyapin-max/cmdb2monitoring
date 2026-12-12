@@ -8,5 +8,6 @@
   <Folder Name="/tests/">
     <Project Path="tests/configvalidation/configvalidation.csproj" />
     <Project Path="tests/zabbixbindings/zabbixbindings.csproj" />
+    <Project Path="tests/zabbixwriter/zabbixwriter.csproj" />
   </Folder>
 </Solution>

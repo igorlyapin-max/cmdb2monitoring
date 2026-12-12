@@ -137,13 +137,15 @@
             <summary class="nav-section-title" data-i18n="nav.group.rules">Правила мониторинга</summary>
             <div class="nav-section-items">
               <button class="nav-item" data-view="profiles" data-i18n="nav.profiles">Профили</button>
-              <button class="nav-item" data-view="eventRoutes" data-i18n="nav.eventRoutes">События</button>
               <button class="nav-item" data-view="mapping" data-i18n="nav.mapping">Управление правилами конвертации</button>
+              <button class="nav-item" data-view="ruleControl" data-i18n="mapping.validationTitle">Контроль правил</button>
             </div>
           </details>
           <details class="nav-section" open>
             <summary class="nav-section-title" data-i18n="nav.group.admin">Администрирование</summary>
             <div class="nav-section-items">
+              <button class="nav-item" data-view="general" data-i18n="nav.general">Общее</button>
+              <button class="nav-item" data-view="eventRoutes" data-i18n="nav.eventRoutes">Маршруты событий</button>
               <button class="nav-item" data-view="webhooks" data-i18n="nav.webhooks">Настройка webhooks</button>
               <button class="nav-item" data-view="cmdbuild" data-i18n="nav.cmdbuildAdmin">Операции CMDBuild</button>
             </div>
@@ -308,21 +310,56 @@
             </div>
           </section>
 
+          <section class="view" id="ruleControl">
+            <div class="view-header">
+              <h1 id="controlLabel" data-i18n="mapping.validationTitle">Контроль правил</h1>
+            </div>
+            <div class="actions">
+              <select id="controlSource" aria-labelledby="controlLabel">
+                <option value="saved" data-i18n="control.saved">Сохранённые правила</option>
+                <option value="draft" data-i18n="control.draft">Текущий черновик</option>
+              </select>
+              <button id="mappingRunValidation" type="button" data-i18n="mapping.validationRun">Проверить правила</button>
+            </div>
+            <p id="controlVersion" class="mapping-editor-status"></p>
+            <p id="mappingValidationStatus" class="mapping-editor-status" aria-live="polite" data-i18n="mapping.validationNotRun">Проверка еще не запускалась.</p>
+            <div id="mappingValidationSummary" class="mapping-validation-summary"></div>
+          </section>
+
+          <section class="view" id="general">
+            <div class="view-header"><h1 data-i18n="nav.general">Общее</h1></div>
+            <h2 data-i18n="general.hosts">Управление узлами Zabbix</h2>
+            <div class="actions">
+              <label class="mapping-checkbox-row"><input id="mappingRenameHosts" type="checkbox" checked disabled><span data-i18n="mapping.renameHosts">Переименовывать существующие узлы</span></label>
+              <button id="renameHelp" type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="renameGuide" data-help-key="mapping.renameHosts" aria-labelledby="renameTitle">(?)</button>
+            </div>
+            <div class="strategy-heading">
+              <h2 data-i18n="strategy.title">Стратегии обработки правил</h2>
+              <button type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="strategyGuide" data-help-key="strategy.title" aria-labelledby="strategyTitle">(?)</button>
+            </div>
+            <div id="generalStrategies" class="strategy-grid"></div>
+            <div class="actions">
+              <button id="generalPublish" type="button" disabled data-i18n="mapping.publish">Сохранить и применить</button>
+              <button id="generalReload" type="button" class="secondary" data-i18n="eventRoutes.reload">Перезагрузить</button>
+            </div>
+            <p id="generalWriteNotice" class="mapping-editor-status is-warning" hidden data-i18n="eventRoutes.readOnly"></p>
+            <p id="generalStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
+          </section>
+
           <section class="view" id="eventRoutes">
             <div class="view-header">
-              <h1 data-i18n="nav.eventRoutes">События</h1>
-              <div class="actions">
-                <button id="eventRoutesUndo" class="secondary" type="button" data-i18n="common.undo">Отменить</button>
-                <button id="eventRoutesRedo" class="secondary" type="button" data-i18n="common.redo">Вернуть</button>
-                <button id="eventRoutesPublish" type="button" data-i18n="mapping.publish">Сохранить и применить</button>
-                <button id="eventRoutesReload" class="secondary" type="button" data-i18n="common.load">Загрузить</button>
-              </div>
+              <h1 data-i18n="nav.eventRoutes">Маршруты событий</h1>
             </div>
-            <p id="eventRoutesStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
             <table>
               <thead><tr><th>CMDBuild</th><th>Zabbix</th><th data-i18n="eventRoutes.enabled">Включено</th></tr></thead>
               <tbody id="eventRoutesList"></tbody>
             </table>
+            <div class="actions">
+              <button id="eventRoutesPublish" type="button" disabled hidden data-i18n="mapping.publish">Сохранить и применить</button>
+              <button id="eventRoutesReload" class="secondary" type="button" data-i18n="eventRoutes.reload">Перезагрузить</button>
+            </div>
+            <p id="eventRoutesWriteNotice" class="mapping-editor-status is-warning" hidden data-i18n="eventRoutes.readOnly"></p>
+            <p id="eventRoutesStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
           </section>
 
           <section class="view" id="profiles">
@@ -363,18 +400,29 @@
                   <span data-i18n="mapping.profileCreateOnUpdate">Создавать host при update, если он отсутствует</span>
                 </label>
                 <fieldset class="mapping-host-naming">
-                  <legend data-i18n="mapping.hostNaming">Имя узла Zabbix</legend>
+                  <legend>
+                    <span data-i18n="mapping.hostNaming">Имя узла Zabbix</span>
+                    <button id="mappingHostNamingHelp" type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="hostNamingGuide" data-help-key="mapping.namingHelpTitle" aria-labelledby="hostNamingGuideTitle">(?)</button>
+                  </legend>
                   <label class="mapping-checkbox-row"><input id="mappingHostNamingEnabled" type="checkbox" checked><span data-i18n="mapping.hostNamingEnabled">Использовать конструктор имени</span></label>
                   <div id="mappingHostNamingFields" class="mapping-host-naming-fields">
-                    <label><span data-i18n="mapping.hostNamingHost">Техническое имя</span><input id="mappingHostNamingHost" type="text" list="mappingHostNamingAttributes" maxlength="512" value="${Code}"></label>
+                    <div class="host-name-editor">
+                      <label for="mappingHostNamingHost"><span data-i18n="mapping.hostNamingHost">Техническое имя</span></label>
+                      <input id="mappingHostNamingHost" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="hostNameOptions" autocomplete="off" maxlength="512" value="${Code}">
+                      <div id="hostNameOptions" role="listbox" class="host-name-options hidden"></div>
+                    </div>
                     <label class="mapping-checkbox-row"><input id="mappingHostNamingSame" type="checkbox" checked><span data-i18n="mapping.hostNamingSame">Одинаковые имена</span></label>
-                    <label id="mappingHostNamingVisibleField" class="hidden"><span data-i18n="mapping.hostNamingVisible">Видимое имя</span><input id="mappingHostNamingVisible" type="text" list="mappingHostNamingAttributes" maxlength="512" value="${Code}"></label>
-                    <datalist id="mappingHostNamingAttributes"></datalist>
-                    <label><span data-i18n="mapping.hostNamingAttribute">Атрибут класса</span><select id="mappingHostNamingAttribute"></select></label>
-                    <label><span data-i18n="mapping.hostNamingFallback">Резервный атрибут</span><select id="mappingHostNamingFallback"></select></label>
-                    <button id="mappingHostNamingInsert" class="secondary" type="button" data-i18n="mapping.hostNamingInsert">Вставить атрибут</button>
+                    <div id="mappingHostNamingVisibleField" class="host-name-editor hidden">
+                      <label for="mappingHostNamingVisible"><span data-i18n="mapping.hostNamingVisible">Видимое имя</span></label>
+                      <input id="mappingHostNamingVisible" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="visibleNameOptions" autocomplete="off" maxlength="512" value="${Code}">
+                      <div id="visibleNameOptions" role="listbox" class="host-name-options hidden"></div>
+                    </div>
                   </div>
                 </fieldset>
+                <details class="profile-strategies">
+                  <summary><span data-i18n="strategy.title">Стратегии обработки правил</span> <span id="profileStrategyCount"></span></summary>
+                  <div id="profileStrategies" class="strategy-grid"></div>
+                </details>
                 <div class="mapping-profile-actions">
                   <button id="mappingProfileCreate" type="button" data-i18n="mapping.profileCreate">Создать профиль</button>
                   <button id="mappingProfileSave" class="secondary" type="button" disabled data-i18n="mapping.profileSave">Сохранить профиль</button>
@@ -399,50 +447,22 @@
                 <button id="mappingUndo" class="secondary" type="button" disabled data-i18n="common.undo">Отменить</button>
                 <button id="mappingRedo" class="secondary" type="button" disabled data-i18n="common.redo">Вернуть</button>
                 <button id="mappingSaveAs" class="secondary" type="button" disabled data-i18n="common.saveFileAs">Сохранить файл как</button>
+                <span id="mappingDraftWarning" class="rules-source-status is-warning hidden" role="status" data-i18n="mapping.draftWarning">Черновик не применен</span>
                 <button id="mappingPublish" type="button" disabled data-i18n="mapping.publish">Сохранить и применить</button>
                 <button id="mappingRetryReload" class="secondary hidden" type="button" disabled data-i18n="mapping.retryReload">Повторить применение</button>
                 <button id="loadMapping" type="button" data-i18n="common.load">Загрузить</button>
               </div>
             </div>
             <p id="mappingActionStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
-            <p id="mappingRulesSourceStatus" class="mapping-editor-status rules-source-status" aria-live="polite"></p>
-            <div class="mapping-workflow surface">
-              <div class="mapping-pipeline" aria-label="CMDBuild to Zabbix">
-                <div class="mapping-pipeline-step">
-                  <span class="mapping-pipeline-title">CMDBuild</span>
-                  <span class="mapping-pipeline-meta" data-i18n="mapping.pipelineCmdbuild">Классы, атрибуты, lookup/reference/domain</span>
-                </div>
-                <div class="mapping-pipeline-arrow">-></div>
-                <div class="mapping-pipeline-step">
-                  <span class="mapping-pipeline-title">Rules</span>
-                  <span class="mapping-pipeline-meta" data-i18n="mapping.pipelineRules">Профили, regexp, условия, преобразования</span>
-                </div>
-                <div class="mapping-pipeline-arrow">-></div>
-                <div class="mapping-pipeline-step">
-                  <span class="mapping-pipeline-title">Zabbix</span>
-                  <span class="mapping-pipeline-meta" data-i18n="mapping.pipelineZabbix">Payload host.create/update/delete</span>
-                </div>
-              </div>
-              <div class="mapping-validation-panel">
-                <div>
-                  <h2 data-i18n="mapping.validationTitle">Контроль правил</h2>
-                  <p id="mappingValidationStatus" class="mapping-editor-status" aria-live="polite" data-i18n="mapping.validationNotRun">Проверка еще не запускалась.</p>
-                </div>
-                <div class="actions">
-                  <button id="mappingRunValidation" class="secondary" type="button" data-i18n="mapping.validationRun">Проверить правила</button>
-                </div>
-                <div id="mappingValidationSummary" class="mapping-validation-summary"></div>
-              </div>
-            </div>
+            <p id="mappingLoadStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
             <div id="mappingEditor" class="mapping-editor surface hidden">
               <div class="mapping-editor-toolbar">
-                <label class="mapping-checkbox-row"><input id="mappingRenameHosts" type="checkbox" checked><span data-i18n="mapping.renameHosts">Переименовывать существующие узлы</span></label>
                 <label>
                   <span data-i18n="mapping.action">Действие</span>
                   <select id="mappingEditAction">
                     <option value="add" data-i18n="mapping.actionAdd">Добавление правила</option>
                     <option value="modify" data-i18n="mapping.actionModify">Модификация правила</option>
-                    <option value="delete" data-i18n="mapping.actionDelete">Удаление правил и классов</option>
+                    <option value="delete" data-i18n="mapping.actionDelete">Удаление правил</option>
                   </select>
                 </label>
                 <label id="mappingRuleProfileField"><span data-i18n="mapping.ruleProfile">Профиль мониторинга</span><select id="mappingRuleProfile"></select></label>
@@ -451,20 +471,21 @@
                 <div class="mapping-editor-grid">
                   <label id="mappingModifyRuleField" class="wide-field hidden"><span data-i18n="mapping.modifyRule">Правило для изменения</span><select id="mappingModifyRule"></select></label>
                   <p id="mappingModifyRuleContext" class="mapping-modify-context wide-field hidden"></p>
-                  <p id="mappingRuleProfileContext" class="mapping-editor-form-state wide-field"></p>
                   <div id="mappingConditionEditor" class="mapping-condition-builder wide-field">
                     <div class="mapping-condition-header">
                       <span data-i18n="mapping.conditions">Условия срабатывания</span>
                       <button id="mappingResetCondition" class="secondary" type="button" data-i18n="mapping.conditionReset">Сбросить условие</button>
                     </div>
-                    <p id="mappingConditionProfileConstraint" class="mapping-condition-profile-constraint"></p>
                     <div class="mapping-condition-object">
-                      <span data-i18n="mapping.conditionObject">Условия объекта</span>
+                      <div class="actions">
+                        <strong data-i18n="mapping.conditionObject">Условия объекта</strong>
+                        <button id="conditionHelp" class="session-help-button" type="button" aria-haspopup="dialog" aria-controls="conditionGuide" data-help-key="mapping.conditionObject" aria-labelledby="conditionTitle">(?)</button>
+                      </div>
                       <div id="mappingConditionBuilder" class="mapping-condition-tree"></div>
                     </div>
                   </div>
                   <label id="mappingEditClassRow" class="hidden" aria-hidden="true"><span data-i18n="mapping.cmdbClass">Класс CMDBuild</span><select id="mappingEditClass" autocomplete="off" tabindex="-1"></select></label>
-                  <label id="mappingEditFieldRow" class="hidden"><span id="mappingEditFieldLabel" data-i18n="mapping.dynamicValueField">Поле для динамического значения</span><select id="mappingEditField"></select></label>
+                  <label id="mappingEditFieldRow" class="wide-field hidden"><span id="mappingEditFieldLabel" data-i18n="mapping.dynamicValueField">Поле для динамического значения</span><select id="mappingEditField"></select></label>
                   <label><span data-i18n="mapping.structure">Структура конвертации</span><select id="mappingEditTargetType"></select></label>
                   <label><span data-i18n="mapping.zabbixTarget">Объект/payload Zabbix</span><select id="mappingEditZabbixObject"></select></label>
                   <div id="mappingStringBuilder" class="mapping-string-builder wide-field hidden">
@@ -482,16 +503,29 @@
                       <button id="mappingInsertRegex" class="secondary" type="button" data-i18n="mapping.insertRegex">Вставить regex</button>
                     </div>
                   </div>
-                  <label><span data-i18n="mapping.priority">Приоритет</span><input id="mappingEditPriority" type="number" min="1" step="1" value="100"></label>
-                  <label class="wide-field"><span data-i18n="mapping.ruleName">Имя правила</span><input id="mappingEditRuleName" type="text" placeholder="автоматически" data-i18n-placeholder="mapping.ruleNameAuto"></label>
-                  <button id="mappingResetForm" class="secondary" type="button" data-i18n="mapping.resetFields">Сбросить поля</button>
-                  <button id="mappingAddRule" type="button" data-i18n="mapping.addRule">Добавить правило конвертации</button>
+                  <label><span data-i18n="mapping.ruleName">Имя правила</span><input id="mappingEditRuleName" type="text" placeholder="автоматически" data-i18n-placeholder="mapping.ruleNameAuto"></label>
+                  <div class="priority-and-strategy">
+                    <label><span data-i18n="mapping.priority">Приоритет</span><input id="mappingEditPriority" type="number" min="1" step="1" value="100"></label>
+                    <div>
+                      <div class="strategy-heading">
+                        <span data-i18n="strategy.label">Стратегия обработки</span>
+                        <button id="strategyHelp" type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="strategyGuide" data-help-key="strategy.title" aria-labelledby="strategyTitle">(?)</button>
+                      </div>
+                      <output id="ruleStrategy" for="mappingEditTargetType mappingRuleProfile"></output>
+                    </div>
+                  </div>
+                  <div class="actions mapping-form-actions wide-field">
+                    <button id="mappingResetForm" class="secondary" type="button" data-i18n="mapping.resetFields">Сбросить поля</button>
+                    <button id="mappingAddRule" type="button" data-i18n="mapping.addRule">Добавить правило конвертации</button>
+                  </div>
                   <p id="mappingEditorFormState" class="mapping-editor-form-state wide-field"></p>
-                  <p class="mapping-reference-warning wide-field" data-i18n="mapping.referenceWarning">Внимание: при пользовании итеративными запросами атрибутов через reference/domain типы, в случае отсутствия модификации самой карточки объекта, модификация атрибутов reference или связанных domain-карточек не приведет к изменениям на мониторинге.</p>
+                  <p class="mapping-reference-warning wide-field" data-i18n="mapping.referenceWarning">Изменения связанной карточки не запускают мониторинг автоматически. Для повторного чтения атрибутов reference/domain измените исходную карточку КЕ.</p>
                 </div>
               </div>
-              <div id="mappingDeletePanel" class="mapping-editor-panel mapping-delete-panel hidden">
+              <p id="mappingEditorStatus" class="mapping-editor-status" aria-live="polite"></p>
+              <section id="mappingRuleTree" aria-labelledby="mappingRuleTreeTitle">
                 <div class="mapping-delete-actions">
+                  <h2 id="mappingRuleTreeTitle" data-i18n="mapping.profileRules">Правила профиля</h2>
                   <label class="mapping-delete-view-field">
                     <span data-i18n="mapping.grouping">Группировка</span>
                     <select id="mappingDeleteView">
@@ -500,36 +534,19 @@
                       <option value="rules" data-i18n="mapping.deleteTreeRules">Дерево правил</option>
                     </select>
                   </label>
-                  <button id="mappingDeleteSelectAll" class="secondary" type="button" data-i18n="common.selectAll">Выбрать все</button>
-                  <button id="mappingDeleteClear" class="secondary" type="button" data-i18n="common.clear">Очистить</button>
+                  <div class="actions mapping-delete-only hidden">
+                    <button id="mappingDeleteSelectAll" class="secondary" type="button" data-i18n="common.selectAll">Выбрать все</button>
+                    <button id="mappingDeleteClear" class="secondary" type="button" data-i18n="common.clear">Очистить</button>
+                  </div>
+                </div>
+                <p class="mapping-delete-note mapping-delete-only hidden" data-i18n="mapping.deleteIntro">Удаление меняет только черновик. Классы, поля и объекты CMDBuild и Zabbix не удаляются.</p>
+                <div id="mappingDeleteRules" class="mapping-delete-list"></div>
+                <div class="mapping-delete-footer mapping-delete-only hidden">
+                  <div id="mappingDeleteSummary" class="mapping-delete-summary" aria-live="polite"></div>
                   <button id="mappingDeleteSelected" class="danger" type="button" disabled data-i18n="mapping.deleteSelectedRules">Удалить выбранные правила</button>
                 </div>
-                <p class="mapping-delete-note" data-i18n="mapping.deleteIntro">Удаление меняет только draft JSON: классы, source fields и объекты CMDBuild/Zabbix не удаляются.</p>
-                <div id="mappingDeleteSummary" class="mapping-delete-summary"></div>
-                <div id="mappingDeleteRules" class="mapping-delete-list"></div>
-              </div>
-            <p id="mappingEditorStatus" class="mapping-editor-status" aria-live="polite"></p>
+              </section>
             </div>
-            <details class="mapping-diagnostics-details">
-              <summary data-i18n="mapping.diagnosticsDetails">Детальная схема связей</summary>
-              <div class="mapping-grid-toolbar">
-                <button id="mappingClearSelection" class="secondary" type="button" disabled data-i18n="common.clearSelection">Снять выделение</button>
-              </div>
-              <div class="mapping-grid">
-                <div class="mapping-column surface">
-                  <h2>CMDBuild</h2>
-                  <div id="mappingCmdbuild" class="mapping-tree"></div>
-                </div>
-                <div class="mapping-column surface">
-                  <h2>Conversion Rules</h2>
-                  <div id="mappingRules" class="mapping-tree"></div>
-                </div>
-                <div class="mapping-column surface">
-                  <h2>Zabbix</h2>
-                  <div id="mappingZabbix" class="mapping-tree"></div>
-                </div>
-              </div>
-            </details>
           </section>
 
           <section class="view" id="webhooks">
@@ -952,26 +969,26 @@
               <div class="surface">
                 <h2 data-i18n="help.mapping.title">Управление правилами конвертации</h2>
                 <ul>
-                  <li data-i18n="help.mapping.1">Страница показывает цепочку CMDBuild -> Conversion Rules -> Zabbix.</li>
-                  <li data-i18n="help.mapping.2">Режим просмотра показывает выбранную цепочку и скрывает лишние атрибуты классов, другие rule-подблоки и несвязанные элементы списков Zabbix.</li>
-                  <li data-i18n="help.mapping.3">Снять выделение доступно в режиме просмотра и возвращает обычный обзор без подсветки цепочки.</li>
-                  <li data-i18n="help.mapping.4">Режим редактирования скрывает нижний просмотр и меняет draft JSON текущей сессии: можно начать с любого узла формы, а зависимые поля фильтруются и подсвечиваются.</li>
-                  <li data-i18n="help.mapping.5">Действие Модификация правила начинается без автоматически выбранного rule: можно начать с rule, class, field или conversion structure. Связанные списки фильтруются, единственный найденный rule выбирается автоматически, а Сбросить поля возвращает форму к пустым фильтрам. Target, отсутствующий в Zabbix catalog, считается неконсистентным и блокирует сохранение.</li>
-                  <li data-i18n="help.mapping.6">Действие Удаление правил и классов показывает rules текущего draft JSON деревом по CMDBuild, Zabbix или коллекциям правил. Можно отметить весь класс, атрибут CMDBuild, Zabbix payload field, Zabbix object group или отдельное rule; source classes/class attribute fields очищаются через логический контроль правил конвертации.</li>
+                  <li data-i18n="help.mapping.1">Выберите действие и профиль мониторинга. Рядом с именем профиля указан класс CMDBuild.</li>
+                  <li data-i18n="help.mapping.2">Дерево «Правила профиля» показывает правила выбранного профиля из текущего черновика.</li>
+                  <li data-i18n="help.mapping.3">Группировка меняет представление дерева: по классам и полям CMDBuild, объектам Zabbix или типам правил.</li>
+                  <li data-i18n="help.mapping.4">При добавлении и изменении дерево доступно только для просмотра. Форма над ним изменяет черновик текущей сессии.</li>
+                  <li data-i18n="help.mapping.5">Выберите правило для изменения. Его ветка раскроется, а само правило будет выделено. Кнопка «Сбросить поля» снимает выбор. Если объекта нет в каталоге Zabbix, сохранение недоступно.</li>
+                  <li data-i18n="help.mapping.6">В режиме «Удаление правил» отметьте правила или целые группы. Под деревом проверьте список и подтвердите удаление. Классы и объекты CMDBuild и Zabbix не удаляются.</li>
                   <li data-i18n="help.mapping.7">Undo и Redo работают с историей изменений текущей сессии. Save file as сохраняет отдельный JSON-файл, а Сохранить и применить публикует активный файл и перезагружает конвертер, если deployment разрешает запись.</li>
                   <li data-i18n="help.mapping.8">Save file as дополнительно проверяет, что каждый настроенный класс имеет IP или DNS class attribute field, связанный с Zabbix interface rules или hostProfiles[].interfaces.</li>
-                  <li data-i18n="help.mapping.9">Повторное нажатие на выбранный элемент снимает выделение.</li>
+                  <li data-i18n="help.mapping.9">Предупреждение «Черновик не применен» означает, что конвертер продолжает использовать опубликованные правила.</li>
                   <li data-i18n="help.mapping.10">Правила выбора адреса интерфейса выбирают, чем заполнить Zabbix interfaces[]: ipAddress дает useip=1, dnsName дает useip=0.</li>
                   <li data-i18n="help.mapping.11">Host profiles описывают два режима: несколько interfaces[] внутри одного Zabbix host или несколько Zabbix hosts из одного CMDB object.</li>
                   <li data-i18n="help.mapping.12">Внутри host profile профиль Zabbix interfaces[] выбирает тип мониторинга agent/SNMP/IPMI/JMX, а valueField указывает, какой CMDB атрибут станет IP или DNS.</li>
                   <li data-i18n="help.mapping.13">Source keys webhook могут отличаться от имен CMDBuild attributes; связь задается через cmdbAttribute или cmdbPath и не добавляет скрытые alias в обработку payload.</li>
-                  <li data-i18n="help.mapping.14">Для lookup выделяется только конкретная связка класса, lookup и значения, например Notebook.zabbixTag.tag1.</li>
+                  <li data-i18n="help.mapping.14">После смены профиля дерево обновляется и отметки удаления сбрасываются.</li>
                   <li data-i18n="help.mapping.15">Regex в правилах показывает, по каким class attribute fields выбираются группы, шаблоны, tags и расширенные Zabbix-объекты.</li>
                   <li data-i18n="help.mapping.16">Domain path вида Класс.{domain:СвязанныйКласс}.Атрибут читает связанные карточки через CMDBuild relations; поля, которые могут вернуть несколько значений, недоступны для скалярных Zabbix structures.</li>
                   <li data-i18n="help.mapping.17">monitoringSuppressionRules используется, когда атрибуты экземпляра означают осознанный отказ от постановки на мониторинг; create/update пропускаются, delete не блокируется.</li>
                   <li data-i18n="help.mapping.18">Правило template проверяется по Метаданные Zabbix: конфликт item key, LLD rule key или inventory link подсвечивается красным и блокирует сохранение до исправления templateConflictRules или выбора совместимого template set.</li>
-                  <li data-i18n="help.mapping.19">Правило всегда связано с выбранным profile. Связь hostProfile показывается как системное условие и добавляется при сохранении; пользователь редактирует только условия объекта.</li>
-                  <li data-i18n="help.mapping.20">Профили мониторинга создаются, изменяются и удаляются в отдельном блоке редактора. После создания и выбора profile назначайте templates/groups/tags отдельными profile-bound правилами с условиями объекта по полям класса профиля.</li>
+                  <li data-i18n="help.mapping.19">При сохранении правило автоматически получает условие hostProfile. Вручную редактируются только условия объекта.</li>
+                  <li data-i18n="help.mapping.20">Профили мониторинга создаются, изменяются и удаляются в Правила мониторинга -> Профили. После создания выберите профиль в форме правила и назначайте templates/groups/tags отдельными правилами с условиями объекта по полям класса профиля.</li>
                 </ul>
               </div>
               <div class="surface">
@@ -1022,6 +1039,65 @@
     </main>
 
     <div id="toast" class="toast hidden"></div>
+    <dialog class="rules-guide" id="strategyGuide" aria-labelledby="strategyTitle">
+      <form method="dialog"><h2 id="strategyTitle" data-i18n="strategy.title"></h2><button data-i18n="common.close"></button></form>
+      <p data-i18n="strategy.scope"></p>
+      <p data-i18n="strategy.order"></p>
+      <p data-i18n="strategy.example"></p>
+      <p data-i18n="strategy.merge"></p>
+    </dialog>
+    <dialog class="rules-guide" id="renameGuide" aria-labelledby="renameTitle">
+      <form method="dialog"><h2 id="renameTitle" data-i18n="mapping.renameHosts"></h2><button data-i18n="common.close"></button></form>
+      <p data-i18n="general.scope"></p>
+      <p data-i18n="general.rename"></p>
+      <p data-i18n="general.keep"></p>
+      <p data-i18n="general.risk"></p>
+    </dialog>
+    <dialog class="rules-guide" id="conditionGuide" aria-labelledby="conditionTitle">
+      <form method="dialog"><h2 id="conditionTitle" data-i18n="mapping.conditionObject"></h2><button data-i18n="common.close"></button></form>
+      <p data-i18n="conditions.scope"></p>
+      <h3 data-i18n="conditions.values"></h3>
+      <p data-i18n="conditions.text"></p>
+      <p data-i18n="conditions.regex"></p>
+      <code>^${Code}-(DEV|TEST)[0-9]+$</code>
+      <h3 data-i18n="conditions.ip"></h3>
+      <p data-i18n="conditions.formats"></p>
+      <p data-i18n="conditions.sets"></p>
+      <p data-i18n="conditions.difference"></p>
+      <p data-i18n="conditions.invalid"></p>
+      <h3 data-i18n="conditions.groups"></h3>
+      <p data-i18n="conditions.logic"></p>
+      <pre data-i18n="conditions.example"></pre>
+      <p data-i18n="conditions.result"></p>
+    </dialog>
+    <dialog class="rules-guide" id="hostNamingGuide" aria-labelledby="hostNamingGuideTitle">
+      <form method="dialog">
+        <h2 id="hostNamingGuideTitle" data-i18n="mapping.namingHelpTitle"></h2>
+        <button data-i18n="common.close">Закрыть</button>
+      </form>
+      <p data-i18n="mapping.namingTechnical"></p>
+      <p data-i18n="mapping.namingVisible"></p>
+      <h3 data-i18n="mapping.namingOrder"></h3>
+      <ol>
+        <li data-i18n="mapping.namingSource"></li>
+        <li data-i18n="mapping.namingFallback"></li>
+        <li data-i18n="mapping.namingResult"></li>
+      </ol>
+      <h3 data-i18n="mapping.namingExamples"></h3>
+      <p><code>Code = R4B0354997</code>, <code>brlCIName = pc-001</code></p>
+      <table>
+        <thead><tr><th data-i18n="mapping.namingPattern"></th><th data-i18n="mapping.namingOutput"></th></tr></thead>
+        <tbody>
+          <tr><td>${Code}</td><td>R4B0354997</td></tr>
+          <tr><td>${brlCIName}</td><td>pc-001</td></tr>
+          <tr><td>${brlCIName|Code}</td><td>pc-001</td></tr>
+          <tr><td>${brlCIName|Code}<small data-i18n="mapping.namingEmpty"></small></td><td>R4B0354997</td></tr>
+          <tr><td>srv-${Code}</td><td>srv-R4B0354997</td></tr>
+          <tr><td>${brlCIName}.company.ru</td><td>pc-001.company.ru</td></tr>
+          <tr><td>${brlCIName}-${Code}</td><td>pc-001-R4B0354997</td></tr>
+        </tbody>
+      </table>
+    </dialog>
     <div id="helpPopover" class="help-popover hidden" role="dialog" aria-live="polite">
       <button id="helpPopoverClose" class="help-popover-close" type="button" data-i18n="common.close">Закрыть</button>
       <div id="helpPopoverText"></div>

@@ -88,6 +88,7 @@ services:
       Kafka__Output__SaslMechanism: ${KAFKA_SASL_MECHANISM:-Plain}
       DeadLetter__Topic: ${CMDB_WEBHOOKS_DLQ_TOPIC:-cmdbuild.webhooks.dlq}
       ConversionRules__BaseDirectory: /app
+      ConversionRules__SourceId: ${CMDBUILD_SOURCE_ID:?set stable CMDBUILD_SOURCE_ID}
       ConversionRules__RepositoryPath: /app
       ConversionRules__ReadFromGit: "false"
       ConversionRules__RulesFilePath: ${CONVERSION_RULES_FILE_PATH:-rules/cmdbuild-to-zabbix-host-create.production-empty.json}

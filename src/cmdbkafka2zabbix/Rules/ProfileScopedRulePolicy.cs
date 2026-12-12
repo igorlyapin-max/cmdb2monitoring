@@ -55,7 +55,7 @@ public static class ProfileScopedRulePolicy
 
     public static string RequiredHostProfileName(SelectionRule rule)
     {
-        if (!string.Equals(rule.When.Expression.Operator, "all", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(rule.When.Expression.Operator?.Trim(), "all", StringComparison.OrdinalIgnoreCase))
         {
             return string.Empty;
         }

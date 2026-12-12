@@ -14,6 +14,8 @@ import { parseStringPromise } from 'xml2js';
 import {
   createSerialExecutor,
   readActiveRulesDocument,
+  rulesRevision,
+  serializeRules,
   writeRulesAtomically
 } from './lib/active-rules-publication.mjs';
 import { applyHealthEndpointsConfig } from './lib/health-endpoints-config.mjs';
@@ -35,6 +37,7 @@ import {
   validateRulesConditions
 } from './public/lib/condition-expression.js';
 import { ruleClassConditions } from './public/lib/mapping-logic.js';
+import { selectMatchingRules, strategyErrors, strategyTies, strategyWarnings } from './public/lib/selection-strategies.js';
 import { hostNameFields, renderHostNamePattern } from './public/lib/host-naming.js';
 
 const serviceRoot = resolve(fileURLToPath(new URL('.', import.meta.url)));
@@ -3366,7 +3369,7 @@ async function reloadServiceRules(serviceName) {
   }
 }
 
-async function reloadServiceRulesCore(serviceName) {
+function rulesAdminEndpoint(serviceName) {
   const endpoint = (config.Services.HealthEndpoints ?? [])
     .find(item => String(item.Name ?? item.name ?? '').toLowerCase() === String(serviceName ?? '').toLowerCase());
   if (!endpoint) {
@@ -3379,9 +3382,48 @@ async function reloadServiceRulesCore(serviceName) {
   }
 
   const token = endpoint.RulesReloadToken ?? endpoint.rulesReloadToken ?? '';
+  return { endpoint, reloadUrl, token };
+}
+
+async function validateConverterCandidate(rules) {
+  const { reloadUrl, token } = rulesAdminEndpoint('cmdbkafka2zabbix');
+  const content = serializeRules(rules);
+  let response;
+  try {
+    response = await fetch(new URL('/admin/rules-validate', reloadUrl), {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        ...(isBlank(token) ? {} : { authorization: `Bearer ${token}` })
+      },
+      body: content,
+      signal: AbortSignal.timeout(10000)
+    });
+  } catch {
+    throw httpError(503, 'rules_validation_unavailable', 'Конвертер недоступен для проверки. Файл не изменён.');
+  }
+  const result = await safeJson(response);
+  if (response.status === 422) {
+    const stage = result?.stage === 'parse_json' ? 'parse_json' : 'validate_schema';
+    const message = `Конвертер отклонил правила (${stage}). Файл не изменён.`;
+    throw httpError(422, 'rules_validation_failed', message, {
+      validation: { valid: false, errors: [message], warnings: [] }
+    });
+  }
+  if (!response.ok || result?.valid !== true || result.contentSha256 !== rulesRevision(content)) {
+    throw httpError(502, 'rules_validation_unconfirmed',
+      `Конвертер не подтвердил проверку файла (HTTP ${response.status}). Файл не изменён.`);
+  }
+}
+
+async function reloadServiceRulesCore(serviceName) {
+  const { endpoint, reloadUrl, token } = rulesAdminEndpoint(serviceName);
   const startedAt = Date.now();
   const response = await fetch(reloadUrl, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       accept: 'application/json',
       ...(isBlank(token) ? {} : { authorization: `Bearer ${token}` })
@@ -3617,15 +3659,18 @@ async function publishActiveRules(payload) {
 
   return runActiveRulesOperation(async () => {
     const path = resolveActiveRulesPath(settings);
-    const current = await readActiveRulesDocument(path);
-    if (current.revision !== expectedRevision) {
+    const checkRevision = async () => {
+      const current = await readActiveRulesDocument(path);
+      if (current.revision === expectedRevision) return;
       throw httpError(409, 'rules_revision_conflict', 'The active rules file changed. Reload it before publishing your draft.', {
         expectedRevision,
         currentRevision: current.revision,
         currentRulesVersion: current.rules.rulesVersion ?? ''
       });
-    }
-
+    };
+    await checkRevision();
+    await validateConverterCandidate(rules);
+    await checkRevision();
     const written = await writeRulesAtomically(path, rules);
     try {
       const reload = await reloadServiceRules('cmdbkafka2zabbix');
@@ -3718,6 +3763,11 @@ async function validateRulesObject(rules) {
   requireArrayProperty(rules, 'interfaceSelectionRules', errors);
   requireArrayProperty(rules, 'tagSelectionRules', errors);
   errors.push(...validateRulesConditions(rules));
+  errors.push(...strategyErrors(rules));
+  warnings.push(...strategyWarnings(rules));
+  for (const tie of strategyTies(rules)) {
+    warnings.push(`${tie.profile}: ${tie.key}, priority ${tie.priority}: ${tie.names.join(', ')}. firstMatch uses file order.`);
+  }
   errors.push(...ignoredProfileScopedRules(rules).map(item => {
     const profile = item.profileName ? " '" + item.profileName + "'" : '';
     return item.collection + '[' + item.index + '] must declare one known hostProfile with root all/equals scope: '
@@ -5993,7 +6043,7 @@ function buildQuickAuditExpectation({ rules, card, source, profile, profileName,
     ? readCmdbuildCardField(card, auditMainHostIdAttributeName)
     : readCmdbuildCardField(bindingCard, 'ZabbixHostId');
   const groupModel = { ...model, Host: host, VisibleName: visibleName };
-  const hostStatus = selectSingleRuleItem(rules.hostStatusSelectionRules, rules, source, 'hostStatus', 'hostStatusRef')
+  const hostStatus = selectedOutputs(rules, source, 'hostStatuses', 'hostStatusSelectionRules')[0]
     ?? rules.defaults?.hostStatus
     ?? rules.defaults?.host;
 
@@ -6004,9 +6054,9 @@ function buildQuickAuditExpectation({ rules, card, source, profile, profileName,
     bindingSource: isMainProfile ? auditMainHostIdAttributeName : auditBindingClassName,
     bindingStatus: isMainProfile ? (isBlank(bindingHostId) ? 'missing' : 'active') : readCmdbuildCardField(bindingCard, 'BindingStatus'),
     interfaces,
-    groups: auditLookupItems(rules.groupSelectionRules, rules, source, 'hostGroups', 'hostGroupsRef', groupModel),
-    templates: auditLookupItems(rules.templateSelectionRules, rules, source, 'templates', 'templatesRef', groupModel),
-    maintenances: auditLookupItems(rules.maintenanceSelectionRules, rules, source, 'maintenances', 'maintenancesRef', groupModel),
+    groups: auditLookupItems(rules, source, 'hostGroups', 'groupSelectionRules', groupModel),
+    templates: auditLookupItems(rules, source, 'templates', 'templateSelectionRules', groupModel),
+    maintenances: auditLookupItems(rules, source, 'maintenances', 'maintenanceSelectionRules', groupModel),
     status: hostStatus?.status ?? rules.defaults?.host?.status ?? 0
   };
 }
@@ -6034,7 +6084,7 @@ function quickAuditTemplateModel(rules, source, profileName, firstInterface = {}
 }
 
 function auditProfileInterfaces(rules = {}, profile = {}, source = {}) {
-  const profileRules = Array.isArray(profile.interfaces) ? profile.interfaces : [];
+  const profileRules = Array.isArray(profile.interfaces) ? profile.interfaces.filter(rule => rule.enabled !== false) : [];
   if (profileRules.length === 0) {
     const fallback = selectInterface(rules, source);
     return fallback ? [fallback] : [];
@@ -6081,24 +6131,8 @@ function resolveAuditInterfaceProfile(rules = {}, profileRef = '') {
   return rules.defaults?.agentInterface ?? {};
 }
 
-function auditLookupItems(rulesList = [], rules = {}, source = {}, propertyName, refName, model = {}) {
-  const matched = rulesList
-    .filter(rule => rule?.enabled !== false)
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .filter(rule => auditRuleMatches(rule, source, false));
-  const items = matched.flatMap(rule => {
-    if (Array.isArray(rule[propertyName]) && rule[propertyName].length > 0) {
-      return rule[propertyName];
-    }
-    if (rule[propertyName] && typeof rule[propertyName] === 'object') {
-      return [rule[propertyName]];
-    }
-    if (rule[refName] === `defaults.${propertyName}`) {
-      const value = rules.defaults?.[propertyName];
-      return Array.isArray(value) ? value : value && typeof value === 'object' ? [value] : [];
-    }
-    return [];
-  });
+function auditLookupItems(rules, source, key, collection, model) {
+  const items = selectedOutputs(rules, source, key, collection, model);
 
   const unique = new Map();
   for (const item of items) {
@@ -8139,6 +8173,8 @@ function buildDryRunModel(rules, source, route) {
   const host = normalizeHostName(rules, className, hostInput, source);
   const fallbackForMethod = route?.requiresZabbixHostId && !source.zabbixHostId ? route.method : null;
   const model = {
+    HostProfileName: source.hostProfile,
+    OutputProfileName: source.outputProfile ?? source.hostProfile,
     ClassName: className,
     EntityId: source.entityId || source.id,
     Code: source.code,
@@ -8151,13 +8187,13 @@ function buildDryRunModel(rules, source, route) {
     VisibleName: `${className} ${source.code || source.id || source.entityId || ''}`.trim(),
     Fields: source
   };
-  const hostStatus = selectSingleRuleItem(rules.hostStatusSelectionRules, rules, source, 'hostStatus', 'hostStatusRef')
+  const hostStatus = selectedOutputs(rules, source, 'hostStatuses', 'hostStatusSelectionRules')[0]
     ?? rules.defaults?.hostStatus;
-  const proxy = selectSingleRuleItem(rules.proxySelectionRules, rules, source, 'proxy', 'proxyRef');
-  const proxyGroup = selectSingleRuleItem(rules.proxyGroupSelectionRules, rules, source, 'proxyGroup', 'proxyGroupRef');
-  const tlsPsk = selectSingleRuleItem(rules.tlsPskSelectionRules, rules, source, 'tlsPsk', 'tlsPskRef')
-    ?? selectSingleRuleItem(rules.tlsPskSelectionRules, rules, source, 'tlsPskMode', 'tlsPskModeRef')
+  const proxy = selectedOutputs(rules, source, 'proxies', 'proxySelectionRules')[0] ?? rules.defaults?.proxy ?? null;
+  const proxyGroup = selectedOutputs(rules, source, 'proxyGroups', 'proxyGroupSelectionRules')[0] ?? rules.defaults?.proxyGroup ?? null;
+  const tlsPsk = selectedOutputs(rules, source, 'tlsPskModes', 'tlsPskSelectionRules')[0]
     ?? rules.defaults?.tlsPsk;
+  model.Interface = selectInterface(rules, source);
 
   return {
     host,
@@ -8168,14 +8204,14 @@ function buildDryRunModel(rules, source, route) {
     proxy,
     proxyGroup,
     tlsPsk,
-    groups: selectLookupItems(rules.groupSelectionRules, rules, source, 'hostGroups', 'hostGroupsRef'),
-    templates: selectLookupItems(rules.templateSelectionRules, rules, source, 'templates', 'templatesRef'),
-    interface: selectInterface(rules, source),
-    tags: selectTags(rules, source),
-    macros: selectRenderedItems(rules.hostMacroSelectionRules, rules, source, 'hostMacros', 'hostMacrosRef', rules.defaults?.hostMacros ?? [], model, 'macro'),
-    inventory: selectRenderedItems(rules.inventorySelectionRules, rules, source, 'inventoryFields', 'inventoryFieldsRef', rules.defaults?.inventoryFields ?? [], model, 'field'),
-    maintenances: selectLookupItems(rules.maintenanceSelectionRules, rules, source, 'maintenances', 'maintenancesRef'),
-    valueMaps: selectLookupItems(rules.valueMapSelectionRules, rules, source, 'valueMaps', 'valueMapsRef'),
+    groups: selectLookupItems(rules, source, 'hostGroups', 'groupSelectionRules', model),
+    templates: selectLookupItems(rules, source, 'templates', 'templateSelectionRules', model),
+    interface: model.Interface,
+    tags: selectTags(rules, source, model),
+    macros: selectRenderedItems(rules, source, 'hostMacros', 'hostMacroSelectionRules', model, 'macro'),
+    inventory: selectRenderedItems(rules, source, 'inventoryFields', 'inventorySelectionRules', model, 'field'),
+    maintenances: selectLookupItems(rules, source, 'maintenances', 'maintenanceSelectionRules', model),
+    valueMaps: selectLookupItems(rules, source, 'valueMaps', 'valueMapSelectionRules', model),
     requestId: buildRequestId(source.entityId || source.id || host)
   };
 }
@@ -8194,30 +8230,18 @@ function normalizeHostName(rules, className, hostInput, source) {
   return rules.normalization?.hostName?.lowercase ? value.toLowerCase() : value;
 }
 
-function selectLookupItems(rulesList = [], rules, source, propertyName, refName) {
-  const matches = rulesList
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .filter(rule => matchesCondition(rule.when, source));
-  const items = matches.flatMap(rule => {
-    if (Array.isArray(rule[propertyName]) && rule[propertyName].length > 0) {
-      return rule[propertyName];
-    }
+function selectedOutputs(rules, source, key, collection, model = {}) {
+  return selectMatchingRules(rules, source.hostProfile, key, rules[collection] ?? [],
+    rule => auditRuleMatches(rule, source, false), {
+      collection,
+      outputs: true,
+      render: template => renderSimple(template, model),
+      read: field => readSourceField(source, field)
+    });
+}
 
-    if (rule[propertyName] && typeof rule[propertyName] === 'object') {
-      return [rule[propertyName]];
-    }
-
-    if (rule[refName] === `defaults.${propertyName}`) {
-      const value = rules.defaults?.[propertyName];
-      if (Array.isArray(value)) {
-        return value;
-      }
-
-      return value && typeof value === 'object' ? [value] : [];
-    }
-
-    return [];
-  });
+function selectLookupItems(rules, source, key, collection, model) {
+  const items = selectedOutputs(rules, source, key, collection, model);
 
   const unique = new Map();
   for (const item of items) {
@@ -8237,14 +8261,9 @@ function selectLookupItems(rulesList = [], rules, source, propertyName, refName)
   return [...unique.values()];
 }
 
-function selectSingleRuleItem(rulesList = [], rules, source, propertyName, refName) {
-  return selectLookupItems(rulesList, rules, source, `${propertyName}s`, `${propertyName}sRef`)[0]
-    ?? selectLookupItems(rulesList, rules, source, propertyName, refName)[0]
-    ?? null;
-}
-
-function selectRenderedItems(rulesList = [], rules, source, propertyName, refName, defaults, model, keyName) {
-  const selected = selectLookupItems(rulesList, rules, source, propertyName, refName);
+function selectRenderedItems(rules, source, propertyName, collection, model, keyName) {
+  const defaults = rules.defaults?.[propertyName] ?? [];
+  const selected = selectedOutputs(rules, source, propertyName, collection, model);
   const items = [...defaults, ...selected].map(item => ({
     ...item,
     value: item.value || renderSimple(item.valueTemplate, model)
@@ -8261,27 +8280,14 @@ function selectRenderedItems(rulesList = [], rules, source, propertyName, refNam
 }
 
 function selectInterface(rules, source) {
-  const profileRule = (rules.interfaceProfileSelectionRules ?? [])
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .find(item => matchesCondition(item.when, source));
-  if (profileRule?.interfaceProfileRef && rules.defaults?.interfaceProfiles?.[profileRule.interfaceProfileRef]) {
-    return applyInterfaceAddress(
-      rules.defaults.interfaceProfiles[profileRule.interfaceProfileRef],
-      selectInterfaceAddress(rules, source),
-      source);
-  }
-
-  const rule = (rules.interfaceSelectionRules ?? [])
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .find(item => matchesCondition(item.when, source));
-  const profile = rule?.interfaceRef === 'snmpInterface'
-    ? rules.defaults?.snmpInterface
-    : rules.defaults?.agentInterface;
+  const profile = selectedOutputs(rules, source, 'interfaceProfiles', 'interfaceProfileSelectionRules')[0]
+    ?? selectedOutputs(rules, source, 'interfaceProfiles', 'interfaceSelectionRules')[0]
+    ?? rules.defaults?.agentInterface;
   return applyInterfaceAddress(profile, selectInterfaceAddress(rules, source), source);
 }
 
 function selectInterfaceAddress(rules, source) {
-  const rulesList = rules.interfaceAddressRules ?? [];
+  const rulesList = (rules.interfaceAddressRules ?? []).filter(rule => rule.enabled !== false);
   if (rulesList.length === 0) {
     if (!isBlank(readSourceField(source, 'ipAddress'))) {
       return { mode: 'ip', value: readSourceField(source, 'ipAddress') };
@@ -8294,23 +8300,15 @@ function selectInterfaceAddress(rules, source) {
     return null;
   }
 
-  const rule = rulesList
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .find(item => matchesCondition(item.when, source));
-  if (!rule) {
-    return null;
+  for (const rule of rulesList.sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))) {
+    if (!matchesCondition(rule.when, source)) continue;
+    const valueField = rule.valueField || rule.mode;
+    const value = readSourceField(source, valueField);
+    if (!isBlank(value)) {
+      return { mode: rule.mode || (canonicalSourceField(valueField) === 'dnsName' ? 'dns' : 'ip'), value };
+    }
   }
-
-  const valueField = rule.valueField || rule.mode;
-  const value = readSourceField(source, valueField);
-  if (isBlank(value)) {
-    return null;
-  }
-
-  return {
-    mode: rule.mode || (canonicalSourceField(valueField) === 'dnsName' ? 'dns' : 'ip'),
-    value
-  };
+  return null;
 }
 
 function applyInterfaceAddress(profile = {}, address, source) {
@@ -8323,25 +8321,15 @@ function applyInterfaceAddress(profile = {}, address, source) {
   };
 }
 
-function selectTags(rules, source) {
-  const defaults = rules.defaults?.tags ?? [];
-  const matched = (rules.tagSelectionRules ?? [])
-    .sort((left, right) => (left.priority ?? 1000) - (right.priority ?? 1000))
-    .filter(item => matchesCondition(item.when, source));
-  const tags = [...defaults, ...matched.flatMap(item => item.tags ?? [])]
-    .map(tag => ({
-      tag: tag.tag,
-      value: tag.value || renderSimple(tag.valueTemplate, {
-        ClassName: source.className,
-        EntityId: source.entityId || source.id,
-        Code: source.code
-      })
-    }));
+function selectTags(rules, source, model) {
+  const selected = selectedOutputs(rules, source, 'tags', 'tagSelectionRules', model);
   const unique = new Map();
-  for (const tag of tags) {
-    unique.set(tag.tag, tag);
+  for (const item of [...(rules.defaults?.tags ?? []), ...selected]) {
+    if (isBlank(item.tag)) continue;
+    const value = isBlank(item.value) ? renderSimple(item.valueTemplate, model) : item.value;
+    const key = item.allowMultipleValues ? item.tag + '\u001f' + value : item.tag;
+    unique.set(key.toLowerCase(), { tag: item.tag, value });
   }
-
   return [...unique.values()];
 }
 

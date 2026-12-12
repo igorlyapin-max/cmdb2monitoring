@@ -24,6 +24,7 @@ services:
       Service__RulesReloadToken: ${RULES_ARTIFACT_TOKEN:?set RULES_ARTIFACT_TOKEN}
       Service__RulesStatusToken: ${RULES_ARTIFACT_TOKEN:?set RULES_ARTIFACT_TOKEN}
       ConversionRules__BaseDirectory: /app
+      ConversionRules__SourceId: rules-contract
       ConversionRules__RepositoryPath: /app
       ConversionRules__RulesFilePath: rules/cmdbuild-to-zabbix-host-create.json
       ConversionRules__ReadFromGit: "false"
@@ -46,6 +47,34 @@ services:
         condition: service_started
     volumes:
       - ${RULES_ARTIFACT_RULES_HOST_PATH:?set RULES_ARTIFACT_RULES_HOST_PATH}:/app/rules:ro
+
+  writer:
+    image: ${RULES_ARTIFACT_WRITER_IMAGE:?set RULES_ARTIFACT_WRITER_IMAGE}
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+      Kafka__Input__BootstrapServers: kafka:9092
+      Kafka__Input__Topic: rules-artifact-output
+      Kafka__Output__BootstrapServers: kafka:9092
+      Kafka__Output__Topic: writer-output
+      Kafka__BindingOutput__BootstrapServers: kafka:9092
+      Kafka__BindingOutput__Topic: writer-bindings
+      Zabbix__ApiEndpoint: http://mock:8081/api_jsonrpc.php
+      Zabbix__ApiToken: test-dummy
+      Zabbix__ValidateHostGroups: "false"
+      Zabbix__ValidateTemplates: "false"
+      Zabbix__ValidateTemplateGroups: "false"
+      Zabbix__ValidateTemplateCompatibility: "false"
+      ElkLogging__Enabled: "false"
+    depends_on: [kafka, mock]
+
+  mock:
+    image: ${RULES_ARTIFACT_UI_IMAGE:?set RULES_ARTIFACT_UI_IMAGE}
+    command: ["node", "/fixtures/mock.mjs"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ../tests/zabbixwriter/mock.mjs:/fixtures/mock.mjs:ro
 
   monitoring-ui-api:
     image: ${RULES_ARTIFACT_UI_IMAGE:?set RULES_ARTIFACT_UI_IMAGE}

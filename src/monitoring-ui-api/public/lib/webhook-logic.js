@@ -7,6 +7,7 @@ import {
 import { hostNameFields } from './host-naming.js';
 import {
   conditionFields,
+  requiredHostProfileName,
   ruleMayApplyToClass
 } from './condition-expression.js';
 
@@ -320,9 +321,11 @@ function sourceFieldUsageForClass(rules, className) {
     add(fieldName, 'normalization');
   }
 
+  const profiles = new Map(asArray(rules.hostProfiles).map(profile => [profile.name?.toLowerCase(), profile]));
   for (const collection of ruleCollections) {
     for (const rule of asArray(rules[collection.key])) {
-      if (!ruleAppliesToClass(rule, className)) {
+      const profile = profiles.get(requiredHostProfileName(rule).toLowerCase());
+      if (!ruleAppliesToClass(rule, className) || (profile && !ruleAppliesToClass(profile, className))) {
         continue;
       }
       const reason = `${collection.label}: ${ruleDisplayName(rule)}`;
@@ -549,7 +552,7 @@ function sourceFieldsForRuleOwnScope(rule = {}) {
   return uniqueTokens(fields.map(canonicalSourceField));
 }
 
-function sourceFieldsForRule(rule = {}) {
+export function sourceFieldsForRule(rule = {}) {
   const fields = sourceFieldsForRuleOwnScope(rule);
   fields.push(...sourceFieldsFromTemplateText(JSON.stringify(rule)));
   return uniqueTokens(fields.map(canonicalSourceField));
@@ -602,7 +605,7 @@ function isCmdbCatalogSuperclass(catalog, classItem) {
     || catalog?.superclasses?.some(item => normalizeClassName(item.name) === normalizeClassName(classItem?.name)));
 }
 
-function webhookEventsForRules(rules) {
+export function webhookEventsForRules(rules) {
   const supported = rules.source?.supportedEvents?.length
     ? rules.source.supportedEvents
     : ['create', 'update', 'delete'];

@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Cryptography;
+using Cmdb2Monitoring.Logging;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -10,7 +12,9 @@ namespace CmdbKafka2Zabbix.Conversion;
 public sealed class CmdbToZabbixConverter(
     T4TemplateRenderer templateRenderer,
     IOptions<ConversionRulesOptions> options,
-    ICmdbZabbixHostBindingResolver hostBindingResolver)
+    ICmdbZabbixHostBindingResolver hostBindingResolver,
+    ILogger<CmdbToZabbixConverter>? logger = null,
+    IOptions<ExtendedDebugLoggingOptions>? debugLoggingOptions = null)
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(500);
 
@@ -47,12 +51,8 @@ public sealed class CmdbToZabbixConverter(
             var profileName = ProfileName(profile);
             var isMainProfile = IsMainProfile(profile);
             var profiledSource = AddHostProfileFields(source, profileName);
-            var zabbixHostId = profile.HostNaming is not null && !isMainProfile ? null : ResolveProfileZabbixHostId(
-                profiledSource,
-                profile,
-                allowSourceHostId: profile.HostNaming is null && profiles.Count == 1);
-            var requiresHostId = route.RequiresZabbixHostId || (profile.HostNaming is not null
-                && (route.Method is "host.update" or "host.delete"));
+            var zabbixHostId = ResolveProfileZabbixHostId(profiledSource, profile);
+            var requiresHostId = route.RequiresZabbixHostId || route.Method is "host.update" or "host.delete";
             if (requiresHostId && string.IsNullOrWhiteSpace(zabbixHostId))
             {
                 zabbixHostId = await hostBindingResolver.ResolveHostIdAsync(
@@ -68,7 +68,7 @@ public sealed class CmdbToZabbixConverter(
 
             if (requiresHostId && string.IsNullOrWhiteSpace(zabbixHostId))
             {
-                if (profile.HostNaming is not null || string.IsNullOrWhiteSpace(route.FallbackMethod) || string.IsNullOrWhiteSpace(route.FallbackTemplateName))
+                if (route.FallbackMethod != "host.get" || string.IsNullOrWhiteSpace(route.FallbackTemplateName))
                 {
                     results.Add(ZabbixConversionResult.Skipped(
                         profiledSource,
@@ -152,10 +152,10 @@ public sealed class CmdbToZabbixConverter(
             return [ZabbixConversionResult.Skipped(source, method, "no_host_profile_matched")];
         }
 
-        if (profiles.Any(profile => profile.HostNaming is not null))
+        if (profiles.Count > 1 && route.Method != "host.delete")
         {
             var conflicts = results.Where(result => result.ShouldPublish && !string.IsNullOrWhiteSpace(result.Host)
-                    && (result.Method == "host.create" || (result.Method == "host.update" && rules.RenameExistingHosts)))
+                    && (result.Method == "host.create" || rules.RenameExistingHosts && result.Method is "host.update" or "host.get"))
                 .GroupBy(result => result.Host, StringComparer.OrdinalIgnoreCase)
                 .Where(group => group.Count() > 1).SelectMany(group => group).ToHashSet();
             return results.Select(result => conflicts.Contains(result)
@@ -165,7 +165,7 @@ public sealed class CmdbToZabbixConverter(
         return results;
     }
 
-    private static SuppressionRule? ResolveSuppressionRule(
+    private SuppressionRule? ResolveSuppressionRule(
         CmdbSourceEvent source,
         ConversionRulesDocument rules)
     {
@@ -207,7 +207,7 @@ public sealed class CmdbToZabbixConverter(
             SchemaVersion = rules.SchemaVersion,
             CurrentMethod = currentMethod,
             FallbackForMethod = fallbackForMethod,
-            CreateOnUpdateWhenMissing = profile.CreateOnUpdateWhenMissing
+            CreateOnUpdateWhenMissing = profile.HostNaming is null && profile.CreateOnUpdateWhenMissing
                 && string.Equals(fallbackForMethod, "host.update", StringComparison.OrdinalIgnoreCase),
             SourceFields = source.SourceFields,
             Status = rules.Defaults.Host.Status,
@@ -244,8 +244,7 @@ public sealed class CmdbToZabbixConverter(
             SchemaVersion = rules.SchemaVersion,
             CurrentMethod = currentMethod,
             FallbackForMethod = fallbackForMethod,
-            CreateOnUpdateWhenMissing = profile.CreateOnUpdateWhenMissing
-                && string.Equals(fallbackForMethod, "host.update", StringComparison.OrdinalIgnoreCase),
+            CreateOnUpdateWhenMissing = initialModel.CreateOnUpdateWhenMissing,
             SourceFields = source.SourceFields,
             Status = status,
             InventoryMode = rules.Defaults.Host.InventoryMode,
@@ -274,8 +273,7 @@ public sealed class CmdbToZabbixConverter(
             SchemaVersion = rules.SchemaVersion,
             CurrentMethod = currentMethod,
             FallbackForMethod = fallbackForMethod,
-            CreateOnUpdateWhenMissing = profile.CreateOnUpdateWhenMissing
-                && string.Equals(fallbackForMethod, "host.update", StringComparison.OrdinalIgnoreCase),
+            CreateOnUpdateWhenMissing = initialModel.CreateOnUpdateWhenMissing,
             SourceFields = source.SourceFields,
             ProxyId = proxy?.ProxyId,
             ProxyGroupId = proxyGroup?.ProxyGroupId,
@@ -371,7 +369,7 @@ public sealed class CmdbToZabbixConverter(
             : $"invalid_{ToSnakeCase(fieldName)}";
     }
 
-    private static IEnumerable<string> ProfileInterfaceValueFields(CmdbSourceEvent source, HostProfileRule profile)
+    private IEnumerable<string> ProfileInterfaceValueFields(CmdbSourceEvent source, HostProfileRule profile)
     {
         var profileInterfaces = SelectProfileInterfaceRules(source, profile);
         if (profileInterfaces.Count > 0)
@@ -416,7 +414,7 @@ public sealed class CmdbToZabbixConverter(
             || !string.IsNullOrWhiteSpace(zabbixInterface.Dns);
     }
 
-    private static IReadOnlyList<HostProfileRule> ResolveHostProfiles(
+    private IReadOnlyList<HostProfileRule> ResolveHostProfiles(
         CmdbSourceEvent source,
         ConversionRulesDocument rules)
     {
@@ -460,18 +458,17 @@ public sealed class CmdbToZabbixConverter(
 
     private static string? ResolveProfileZabbixHostId(
         CmdbSourceEvent source,
-        HostProfileRule profile,
-        bool allowSourceHostId)
+        HostProfileRule profile)
     {
         if (!string.IsNullOrWhiteSpace(profile.ZabbixHostIdField))
         {
             return ReadField(source, profile.ZabbixHostIdField);
         }
 
-        return allowSourceHostId || IsMainProfile(profile) ? source.ZabbixHostId : null;
+        return IsMainProfile(profile) ? source.ZabbixHostId : null;
     }
 
-    private static string EnrichCmdb2MonitoringMetadata(
+    private string EnrichCmdb2MonitoringMetadata(
         string requestJson,
         ZabbixHostCreateModel model,
         ConversionRulesDocument rules,
@@ -495,6 +492,17 @@ public sealed class CmdbToZabbixConverter(
         WriteMetadata(metadata, "rulesVersion", rules.RulesVersion);
         WriteMetadata(metadata, "schemaVersion", rules.SchemaVersion);
         metadata["isMainProfile"] = isMainProfile;
+        // A JSON array avoids collisions between components containing delimiters.
+        metadata.Remove("identity");
+        if (!string.IsNullOrWhiteSpace(options.Value.SourceId) && !string.IsNullOrWhiteSpace(model.EntityId)
+            && !string.IsNullOrWhiteSpace(model.ClassName) && !string.IsNullOrWhiteSpace(model.HostProfileName))
+        {
+            var key = JsonSerializer.SerializeToUtf8Bytes(new[]
+            {
+                options.Value.SourceId.Trim(), model.ClassName, model.EntityId, model.HostProfileName
+            });
+            metadata["identity"] = "v1:" + Convert.ToHexString(SHA256.HashData(key)).ToLowerInvariant();
+        }
 
         return root.ToJsonString();
     }
@@ -619,14 +627,8 @@ public sealed class CmdbToZabbixConverter(
         ConversionRulesDocument rules,
         ZabbixHostCreateModel model)
     {
-        var matched = new List<ZabbixGroupModel>();
-        foreach (var rule in rules.GroupSelectionRules.OrderBy(rule => rule.Priority))
-        {
-            if (MatchesSelectionRule(source, rules, rule))
-            {
-                matched.AddRange(ResolveGroups(rule, rules, source, model));
-            }
-        }
+        var matched = SelectRules(source, rules, "hostGroups", rules.GroupSelectionRules)
+            .SelectMany(rule => ResolveGroups(rule, rules, source, model));
 
         return matched
             .Where(item => !string.IsNullOrWhiteSpace(item.GroupId) || !string.IsNullOrWhiteSpace(item.Name))
@@ -637,18 +639,8 @@ public sealed class CmdbToZabbixConverter(
 
     private TemplateSelectionResult SelectTemplateSelection(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        var matched = new List<LookupItem>();
-        foreach (var rule in rules.TemplateSelectionRules.OrderBy(rule => rule.Priority))
-        {
-            if (MatchesSelectionRule(source, rules, rule))
-            {
-                matched.AddRange(ResolveTemplates(rule, rules));
-            }
-        }
-
-        var templatesWithIds = matched
-            .Where(item => !string.IsNullOrWhiteSpace(item.TemplateId))
-            .ToList();
+        var templatesWithIds = SelectRules(source, rules, "templates", rules.TemplateSelectionRules)
+            .SelectMany(rule => rule.Templates.Where(item => !string.IsNullOrWhiteSpace(item.TemplateId)));
         var conflictResult = ApplyTemplateConflictRules(templatesWithIds, rules.TemplateConflictRules);
         var selectedTemplates = conflictResult.Templates
             .GroupBy(item => item.TemplateId, StringComparer.OrdinalIgnoreCase)
@@ -697,7 +689,7 @@ public sealed class CmdbToZabbixConverter(
 
     private static string FindTemplateName(string templateId, ConversionRulesDocument rules)
     {
-        return rules.TemplateSelectionRules.SelectMany(rule => rule.Templates)
+        return rules.TemplateSelectionRules.Where(rule => rule.Enabled).SelectMany(rule => rule.Templates)
             .FirstOrDefault(template => string.Equals(template.TemplateId, templateId, StringComparison.OrdinalIgnoreCase))
             ?.Name ?? string.Empty;
     }
@@ -712,20 +704,19 @@ public sealed class CmdbToZabbixConverter(
 
     private InterfaceSettings SelectInterface(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        var matchedProfileRule = rules.InterfaceProfileSelectionRules
-            .OrderBy(rule => rule.Priority)
-            .FirstOrDefault(rule => MatchesSelectionRule(source, rules, rule));
+        var selected = SelectRules(source, rules, "interfaceProfiles", rules.InterfaceProfileSelectionRules, "interfaceProfileSelectionRules")
+            .SelectMany(rule => ResolveReference(rule.InterfaceProfileRef)).FirstOrDefault()
+            ?? SelectRules(source, rules, "interfaceProfiles", rules.InterfaceSelectionRules, "interfaceSelectionRules")
+                .SelectMany(rule => ResolveReference(rule.InterfaceRef)).FirstOrDefault();
+        return selected ?? rules.Defaults.AgentInterface;
 
-        if (!string.IsNullOrWhiteSpace(matchedProfileRule?.InterfaceProfileRef))
+        IEnumerable<InterfaceSettings> ResolveReference(string reference)
         {
-            return ResolveInterface(matchedProfileRule.InterfaceProfileRef, rules);
+            if (string.IsNullOrWhiteSpace(reference)) yield break;
+            if (rules.Defaults.InterfaceProfiles.TryGetValue(reference, out var profile)) yield return profile;
+            else if (reference.Equals("snmpInterface", StringComparison.OrdinalIgnoreCase)) yield return rules.Defaults.SnmpInterface;
+            else if (reference.Equals("agentInterface", StringComparison.OrdinalIgnoreCase)) yield return rules.Defaults.AgentInterface;
         }
-
-        var matchedRule = rules.InterfaceSelectionRules
-            .OrderBy(rule => rule.Priority)
-            .FirstOrDefault(rule => MatchesSelectionRule(source, rules, rule));
-
-        return ResolveInterface(matchedRule?.InterfaceRef, rules);
     }
 
     private List<ZabbixInterfaceModel> SelectInterfaces(
@@ -807,7 +798,7 @@ public sealed class CmdbToZabbixConverter(
         };
     }
 
-    private static List<HostProfileInterfaceRule> SelectProfileInterfaceRules(
+    private List<HostProfileInterfaceRule> SelectProfileInterfaceRules(
         CmdbSourceEvent source,
         HostProfileRule profile)
     {
@@ -862,9 +853,9 @@ public sealed class CmdbToZabbixConverter(
         return SelectInterface(source, rules);
     }
 
-    private static InterfaceAddressSelection? SelectInterfaceAddress(CmdbSourceEvent source, ConversionRulesDocument rules)
+    private InterfaceAddressSelection? SelectInterfaceAddress(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        if (rules.InterfaceAddressRules.Length == 0)
+        if (!rules.InterfaceAddressRules.Any(rule => rule.Enabled))
         {
             if (!string.IsNullOrWhiteSpace(source.IpAddress))
             {
@@ -876,31 +867,18 @@ public sealed class CmdbToZabbixConverter(
                 : null;
         }
 
-        var matchedRule = rules.InterfaceAddressRules
-            .OrderBy(rule => rule.Priority)
-            .FirstOrDefault(rule => Matches(source, rule.When));
-
-        if (matchedRule is null)
+        foreach (var rule in rules.InterfaceAddressRules.Where(rule => rule.Enabled).OrderBy(rule => rule.Priority))
         {
-            return null;
+            if (!Matches(source, rule.When)) continue;
+            var field = string.IsNullOrWhiteSpace(rule.ValueField) ? rule.Mode : rule.ValueField;
+            var value = ReadField(source, field);
+            if (!string.IsNullOrWhiteSpace(value))
+                return new InterfaceAddressSelection(string.IsNullOrWhiteSpace(rule.Mode) ? InferAddressMode(field) : rule.Mode, value);
         }
-
-        var valueField = string.IsNullOrWhiteSpace(matchedRule.ValueField)
-            ? matchedRule.Mode
-            : matchedRule.ValueField;
-        var value = ReadField(source, valueField);
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return null;
-        }
-
-        var mode = string.IsNullOrWhiteSpace(matchedRule.Mode)
-            ? InferAddressMode(valueField)
-            : matchedRule.Mode;
-        return new InterfaceAddressSelection(mode, value);
+        return null;
     }
 
-    private static InterfaceAddressSelection? SelectInterfaceAddress(
+    private InterfaceAddressSelection? SelectInterfaceAddress(
         CmdbSourceEvent source,
         ConversionRulesDocument rules,
         HostProfileRule profile,
@@ -945,12 +923,8 @@ public sealed class CmdbToZabbixConverter(
         var tags = new List<TagDefinition>();
         tags.AddRange(rules.Defaults.Tags);
 
-        var matched = rules.TagSelectionRules
-            .OrderBy(rule => rule.Priority)
-            .Where(rule => MatchesSelectionRule(source, rules, rule))
-            .SelectMany(rule => ResolveTags(rule, rules, source, model))
-            .ToArray();
-        tags.AddRange(matched);
+        tags.AddRange(SelectRules(source, rules, "tags", rules.TagSelectionRules)
+            .SelectMany(rule => ResolveTags(rule, rules, source, model).Where(tag => !string.IsNullOrWhiteSpace(tag.Tag))));
 
         return tags
             .Where(tag => !string.IsNullOrWhiteSpace(tag.Tag))
@@ -975,11 +949,8 @@ public sealed class CmdbToZabbixConverter(
     {
         var macros = new List<HostMacroDefinition>();
         macros.AddRange(rules.Defaults.HostMacros);
-        macros.AddRange(SelectManyFromRules(
-            source,
-            rules,
-            rules.HostMacroSelectionRules,
-            rule => ResolveHostMacros(rule, rules)));
+        macros.AddRange(SelectRules(source, rules, "hostMacros", rules.HostMacroSelectionRules)
+            .SelectMany(rule => ResolveHostMacros(rule, rules).Where(HasHostMacro)));
 
         return macros
             .Where(macro => !string.IsNullOrWhiteSpace(macro.Macro))
@@ -1000,57 +971,58 @@ public sealed class CmdbToZabbixConverter(
         ConversionRulesDocument rules,
         ZabbixHostCreateModel model)
     {
-        var fields = new List<InventoryFieldDefinition>();
-        fields.AddRange(rules.Defaults.InventoryFields);
-        fields.AddRange(SelectManyFromRules(
-            source,
-            rules,
-            rules.InventorySelectionRules,
-            rule => ResolveInventoryFields(rule, rules)));
-
-        return fields
-            .Select(field => new
+        IEnumerable<ZabbixInventoryFieldModel> Render(IEnumerable<InventoryFieldDefinition> fields)
+        {
+            foreach (var field in fields.Where(HasInventoryField))
             {
-                Field = string.IsNullOrWhiteSpace(field.Field) ? field.Name : field.Field,
-                Value = !string.IsNullOrWhiteSpace(field.Value)
+                var name = string.IsNullOrWhiteSpace(field.Field) ? field.Name : field.Field;
+                var value = !string.IsNullOrWhiteSpace(field.Value)
                     ? field.Value
-                    : templateRenderer.RenderSimple(field.ValueTemplate, model)
-            })
-            .Where(field => !string.IsNullOrWhiteSpace(field.Field) && !string.IsNullOrWhiteSpace(field.Value))
+                    : templateRenderer.RenderSimple(field.ValueTemplate, model);
+                if (!string.IsNullOrWhiteSpace(value)) yield return new ZabbixInventoryFieldModel(name, value);
+            }
+        }
+
+        var selected = SelectRules(source, rules, "inventoryFields", rules.InventorySelectionRules)
+            .SelectMany(rule => Render(ResolveInventoryFields(rule, rules)));
+        return Render(rules.Defaults.InventoryFields).Concat(selected)
             .GroupBy(field => field.Field, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.Last())
-            .Select(field => new ZabbixInventoryFieldModel(field.Field, field.Value))
             .ToList();
     }
 
     private ProxyDefinition? SelectProxy(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        return SelectFirstFromRules(source, rules, rules.ProxySelectionRules, rule => ResolveProxies(rule, rules))
+        return SelectRules(source, rules, "proxies", rules.ProxySelectionRules)
+            .SelectMany(rule => ResolveProxies(rule, rules).Where(proxy => !string.IsNullOrWhiteSpace(proxy.ProxyId))).FirstOrDefault()
             ?? (HasProxy(rules.Defaults.Proxy) ? rules.Defaults.Proxy : null);
     }
 
     private ProxyGroupDefinition? SelectProxyGroup(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        return SelectFirstFromRules(source, rules, rules.ProxyGroupSelectionRules, rule => ResolveProxyGroups(rule, rules))
+        return SelectRules(source, rules, "proxyGroups", rules.ProxyGroupSelectionRules)
+            .SelectMany(rule => ResolveProxyGroups(rule, rules).Where(group => !string.IsNullOrWhiteSpace(group.ProxyGroupId))).FirstOrDefault()
             ?? (HasProxyGroup(rules.Defaults.ProxyGroup) ? rules.Defaults.ProxyGroup : null);
     }
 
     private int? SelectHostStatus(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        return SelectFirstFromRules(source, rules, rules.HostStatusSelectionRules, rule => ResolveHostStatuses(rule, rules))?.Status
+        return SelectRules(source, rules, "hostStatuses", rules.HostStatusSelectionRules)
+            .SelectMany(rule => ResolveHostStatuses(rule, rules)).FirstOrDefault()?.Status
             ?? rules.Defaults.HostStatus.Status;
     }
 
     private TlsPskDefinition? SelectTlsPsk(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        return SelectFirstFromRules(source, rules, rules.TlsPskSelectionRules, rule => ResolveTlsPsk(rule, rules))
+        return SelectRules(source, rules, "tlsPskModes", rules.TlsPskSelectionRules)
+            .SelectMany(rule => ResolveTlsPsk(rule, rules)).FirstOrDefault()
             ?? (HasTlsPsk(rules.Defaults.TlsPsk) ? rules.Defaults.TlsPsk : null);
     }
 
     private List<ZabbixMaintenanceModel> SelectMaintenances(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        return SelectManyFromRules(source, rules, rules.MaintenanceSelectionRules, rule => ResolveMaintenances(rule, rules))
-            .Where(item => !string.IsNullOrWhiteSpace(item.MaintenanceId) || !string.IsNullOrWhiteSpace(item.Name))
+        return SelectRules(source, rules, "maintenances", rules.MaintenanceSelectionRules)
+            .SelectMany(rule => ResolveMaintenances(rule, rules).Where(HasMaintenance))
             .GroupBy(item => !string.IsNullOrWhiteSpace(item.MaintenanceId) ? item.MaintenanceId : item.Name, StringComparer.OrdinalIgnoreCase)
             .Select(group => new ZabbixMaintenanceModel(group.Last().Name, group.Last().MaintenanceId))
             .ToList();
@@ -1058,76 +1030,75 @@ public sealed class CmdbToZabbixConverter(
 
     private List<ZabbixValueMapModel> SelectValueMaps(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        return SelectManyFromRules(source, rules, rules.ValueMapSelectionRules, rule => ResolveValueMaps(rule, rules))
-            .Where(item => !string.IsNullOrWhiteSpace(item.ValueMapId) || !string.IsNullOrWhiteSpace(item.Name))
+        return SelectRules(source, rules, "valueMaps", rules.ValueMapSelectionRules)
+            .SelectMany(rule => ResolveValueMaps(rule, rules).Where(HasValueMap))
             .GroupBy(item => !string.IsNullOrWhiteSpace(item.ValueMapId) ? item.ValueMapId : item.Name, StringComparer.OrdinalIgnoreCase)
             .Select(group => new ZabbixValueMapModel(group.Last().Name, group.Last().ValueMapId))
             .ToList();
     }
 
-    private static List<T> SelectManyFromRules<T>(
+    private RuleSelection SelectRules(
         CmdbSourceEvent source,
         ConversionRulesDocument document,
-        IEnumerable<SelectionRule> rules,
-        Func<SelectionRule, T[]> resolve)
+        string type,
+        SelectionRule[] rules,
+        string? collection = null)
     {
-        var matched = rules
-            .OrderBy(rule => rule.Priority)
-            .Where(rule => MatchesSelectionRule(source, document, rule))
-            .SelectMany(resolve)
-            .ToList();
-        return matched;
+        var profile = ReadField(source, "hostProfile");
+        return new RuleSelection(rules, profile, type, collection ?? type, SelectionStrategies.Resolve(document, profile, type),
+            rule => ProfileScopedRulePolicy.MatchesProfile(rule, document, profile),
+            rule => Matches(source, rule.When), logger, debugLoggingOptions);
     }
 
-    private static T? SelectFirstFromRules<T>(
-        CmdbSourceEvent source,
-        ConversionRulesDocument document,
-        IEnumerable<SelectionRule> rules,
-        Func<SelectionRule, T[]> resolve)
+    // The resolver must run inside the ordered loop: an empty assignment cannot win firstMatch.
+    private sealed class RuleSelection(
+        SelectionRule[] rules, string? profile, string type, string collection, string strategy,
+        Func<SelectionRule, bool> inScope, Func<SelectionRule, bool> matches,
+        ILogger? logger, IOptions<ExtendedDebugLoggingOptions>? debug)
     {
-        return SelectManyFromRules(source, document, rules, resolve).FirstOrDefault();
-    }
-
-    private static bool MatchesSelectionRule(
-        CmdbSourceEvent source,
-        ConversionRulesDocument rules,
-        SelectionRule rule)
-    {
-        return ProfileScopedRulePolicy.MatchesProfile(
-                rule,
-                rules,
-                ReadField(source, "hostProfile"))
-            && Matches(source, rule.When);
-    }
-
-    private static bool Matches(CmdbSourceEvent source, RuleCondition condition)
-    {
-        return MatchesExpression(source, condition.Expression);
-    }
-
-    private static bool MatchesExpression(CmdbSourceEvent source, ConditionExpression expression)
-    {
-        var operation = expression.Operator.Trim().ToLowerInvariant();
-        return operation switch
+        public List<T> SelectMany<T>(Func<SelectionRule, IEnumerable<T>> resolve)
         {
-            "always" => true,
-            "all" => expression.Items.Length > 0 && expression.Items.All(item => MatchesExpression(source, item)),
-            "any" => expression.Items.Length > 0 && expression.Items.Any(item => MatchesExpression(source, item)),
-            "not" => expression.Items.Length == 1 && !MatchesExpression(source, expression.Items[0]),
-            "exists" => !string.IsNullOrWhiteSpace(ReadField(source, expression.Field)),
-            "empty" => string.IsNullOrWhiteSpace(ReadField(source, expression.Field)),
-            "equals" => MatchesValue(source, expression, value => string.Equals(value, expression.Value, StringComparison.OrdinalIgnoreCase)),
-            "notequals" => MatchesValue(source, expression, value => !string.Equals(value, expression.Value, StringComparison.OrdinalIgnoreCase)),
-            "regex" => MatchesValue(source, expression, value => Regex.IsMatch(value, expression.Pattern, RegexOptions.CultureInvariant, RegexTimeout)),
-            "notregex" => MatchesValue(source, expression, value => !Regex.IsMatch(value, expression.Pattern, RegexOptions.CultureInvariant, RegexTimeout)),
-            _ => false
-        };
+            var output = new List<T>();
+            if (rules.Length == 0) return output;
+            int evaluated = 0, disabled = 0, empty = 0, selected = 0;
+            // OrderBy is stable: equal priorities keep their position in the JSON array.
+            foreach (var (rule, index) in rules.Select((rule, index) => (rule, index)).OrderBy(entry => entry.rule.Priority))
+            {
+                if (!inScope(rule)) continue;
+                if (rule.Enabled) evaluated++;
+                else disabled++;
+                var matched = rule.Enabled && matches(rule);
+                var before = output.Count;
+                if (matched) output.AddRange(resolve(rule));
+                var produced = output.Count - before;
+                if (produced > 0) selected++;
+                else if (matched) empty++;
+                var stop = produced > 0 && strategy == SelectionStrategies.First;
+                if (logger is not null && debug is not null)
+                    logger.LogVerbose(debug,
+                        "Rule selection {Profile} {RuleType} collection {Collection} index {RuleIndex} priority {Priority} matched {Matched} outputs {OutputCount} reason {Reason} decision {Decision}",
+                        profile, type, collection, index, rule.Priority, matched, produced,
+                        !rule.Enabled ? "disabled" : !matched ? "condition_false" : produced == 0 ? "empty_output" : "selected",
+                        stop ? "stop_first_match" : "continue");
+                if (stop) break;
+            }
+
+            if (logger is not null && debug is not null)
+                logger.LogBasic(debug,
+                    "Rule selection {Profile} {RuleType} collection {Collection} strategy {Strategy} evaluated {EvaluatedCount} disabled {DisabledCount} matched {MatchedCount} empty {EmptyCount} selected {SelectedCount} outputs {OutputCount}",
+                    profile, type, collection, strategy, evaluated, disabled, selected + empty, empty, selected, output.Count);
+            return output;
+        }
     }
 
-    private static bool MatchesValue(CmdbSourceEvent source, ConditionExpression expression, Func<string, bool> predicate)
+    private bool Matches(CmdbSourceEvent source, RuleCondition condition)
     {
-        var value = ReadField(source, expression.Field);
-        return !string.IsNullOrWhiteSpace(value) && predicate(value);
+        return ConditionEvaluator.Matches(condition.Expression, field => ReadField(source, field), (op, reason) =>
+        {
+            if (logger is null || debugLoggingOptions is null) return;
+            logger.LogBasic(debugLoggingOptions, "Condition could not be evaluated: {ConditionReason}", reason);
+            logger.LogVerbose(debugLoggingOptions, "Condition operator {ConditionOperator} returned unknown: {ConditionReason}", op, reason);
+        });
     }
 
     private static string? ReadField(CmdbSourceEvent source, string field)
@@ -1226,7 +1197,8 @@ public sealed class CmdbToZabbixConverter(
             ? rules.Defaults.HostGroups
             : [];
 
-        return groups.Select(group => new ZabbixGroupModel(
+        return groups.Where(group => !string.IsNullOrWhiteSpace(group.GroupId) || !string.IsNullOrWhiteSpace(group.Name))
+            .Select(group => new ZabbixGroupModel(
                 group.Name,
                 group.GroupId,
                 group.CreateIfMissing || rule.CreateIfMissing))
@@ -1266,6 +1238,7 @@ public sealed class CmdbToZabbixConverter(
 
         return ConditionFields(rule.When.Expression)
             .FirstOrDefault(field => !string.IsNullOrWhiteSpace(field)
+                && !string.Equals(field.Replace("_", string.Empty), "hostProfile", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(CanonicalFieldName(field), "className", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(CanonicalFieldName(field), "eventType", StringComparison.OrdinalIgnoreCase))
             ?? string.Empty;
@@ -1285,11 +1258,6 @@ public sealed class CmdbToZabbixConverter(
         return !string.IsNullOrWhiteSpace(group.GroupId)
             ? $"id:{group.GroupId}"
             : $"name:{group.Name}";
-    }
-
-    private static LookupItem[] ResolveTemplates(SelectionRule rule, ConversionRulesDocument rules)
-    {
-        return rule.Templates;
     }
 
     private static IEnumerable<string> ConditionFields(ConditionExpression expression)

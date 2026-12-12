@@ -1,10 +1,12 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cmdb2Monitoring.Logging;
 using CmdbKafka2Zabbix.Configuration;
 using CmdbKafka2Zabbix.Conversion;
 using CmdbKafka2Zabbix.Rules;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -21,6 +23,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("safe payload diagnostics do not expose values", SafePayloadDiagnosticsDoNotExposeValues),
     ("safe payload diagnostics identify malformed payloads", SafePayloadDiagnosticsIdentifyMalformedPayloads),
     ("converter applies profile-scoped template group and tag rules", ConverterAppliesProfileScopedSelections),
+    ("selection strategies preserve file order, complete rules and profile overrides", ConverterSelectsByStrategy),
+    ("selection strategy JSON rejects incorrect casing", StrategyCasing),
+    ("selection skips disabled and empty outputs and logs safe decisions", ConverterSkipsEmptyAssignments),
     ("converter ignores legacy selection rule without hostProfile", ConverterSkipsProfileWithoutTemplateRule),
     ("converter keeps delete cleanup without template rule", ConverterKeepsDeleteCleanupWithoutTemplateRule)
 };
@@ -386,7 +391,7 @@ static async Task UpdateMapsReferenceLeafPayloadKeyIntoProfileInterface()
     var resolved = await resolver.ResolveAsync(source, rules, CancellationToken.None);
     AssertField(resolved, "referenceIp", "10.20.0.10");
 
-    var converted = await converter.ConvertAsync(resolved, rules, CancellationToken.None);
+    var converted = await converter.ConvertAsync(resolved with { ZabbixHostId = "101" }, rules, CancellationToken.None);
     AssertInterfaceIp(converted, "10.20.0.10");
     AssertMainProfileMetadata(converted, expected: true);
 }
@@ -544,7 +549,7 @@ static async Task UpdateMapsRereadDomainLeafIntoDynamicHostGroups()
         ["className"] = "Server",
         ["code"] = "server-1"
     }), rules, CancellationToken.None);
-    var first = await converter.ConvertAsync(firstSource, rules, CancellationToken.None);
+    var first = await converter.ConvertAsync(firstSource with { ZabbixHostId = "101" }, rules, CancellationToken.None);
     AssertDynamicGroup(first, "Payments old");
 
     cmdb.Revision = 2;
@@ -554,7 +559,7 @@ static async Task UpdateMapsRereadDomainLeafIntoDynamicHostGroups()
         ["className"] = "Server",
         ["code"] = "server-1"
     }), rules, CancellationToken.None);
-    var second = await converter.ConvertAsync(secondSource, rules, CancellationToken.None);
+    var second = await converter.ConvertAsync(secondSource with { ZabbixHostId = "101" }, rules, CancellationToken.None);
     AssertDynamicGroup(second, "Payments new");
 }
 
@@ -590,10 +595,9 @@ static Task SafePayloadDiagnosticsIdentifyMalformedPayloads()
     return Task.CompletedTask;
 }
 
-static async Task ConverterAppliesProfileScopedSelections()
+static ConversionRulesDocument ProfileSelectionFixture(params SelectionRule[] templates)
 {
-    var converter = CreateConverter();
-    var rules = new ConversionRulesDocument
+    return new ConversionRulesDocument
     {
         SchemaVersion = "test",
         RulesVersion = "test",
@@ -627,7 +631,7 @@ static async Task ConverterAppliesProfileScopedSelections()
                 HostGroups = [new LookupItem { Name = "Test Group", GroupId = "42" }]
             }
         ],
-        TemplateSelectionRules =
+        TemplateSelectionRules = templates.Length > 0 ? templates :
         [
             new SelectionRule
             {
@@ -663,6 +667,142 @@ static async Task ConverterAppliesProfileScopedSelections()
             ]
         }
     };
+}
+
+static async Task ConverterSelectsByStrategy()
+{
+    static SelectionRule Template(int priority, string name, params string[] ids) => new()
+    {
+        Name = name,
+        Priority = priority,
+        When = ProfileCondition("main", new ConditionExpression { Operator = "always" }),
+        Templates = ids.Select(id => new LookupItem { TemplateId = id, Name = id }).ToArray()
+    };
+
+    var rules = ProfileSelectionFixture(
+        Template(20, "last", "4"),
+        new SelectionRule
+        {
+            Priority = 1,
+            When = ProfileCondition("main", new ConditionExpression { Operator = "equals", Field = "code", Value = "other" }),
+            Templates = [new LookupItem { TemplateId = "5" }]
+        },
+        Template(10, "z-first-in-file", "1", "2"),
+        Template(10, "a-second-in-file", "3"));
+    var converter = CreateConverter();
+    var source = UpdateEvent(new() { ["id"] = "server-1", ["className"] = "Server" }) with { EventType = "create" };
+    async Task Check(params string[] expected)
+    {
+        var result = (await converter.ConvertAsync(source, rules, CancellationToken.None)).Single();
+        using var payload = JsonDocument.Parse(result.Value!);
+        var fields = payload.RootElement.GetProperty("params");
+        var ids = fields.GetProperty("templates").EnumerateArray().Select(t => t.GetProperty("templateid").GetString());
+        if (!ids.SequenceEqual(expected) || fields.GetProperty("groups")[0].GetProperty("groupid").GetString() != "42"
+            || fields.GetProperty("tags")[0].GetProperty("value").GetString() != "main")
+            throw new InvalidOperationException($"Unexpected selection for {string.Join(",", expected)}: {fields}");
+    }
+    await Check("1", "2", "3", "4");
+    rules.SelectionStrategies["templates"] = "firstMatch";
+    await Check("1", "2");
+    var overrides = rules.HostProfiles[0].SelectionStrategies;
+    overrides["templates"] = "allMatches";
+    await Check("1", "2", "3", "4");
+    rules.SelectionStrategies.Clear();
+    overrides["templates"] = "firstMatch";
+    await Check("1", "2");
+    overrides.Clear();
+    await Check("1", "2", "3", "4");
+}
+
+static Task StrategyCasing()
+{
+    foreach (var json in new[]
+    {
+        """{"SelectionStrategies":{"templates":"firstMatch"}}""",
+        """{"hostProfiles":[{"enabled":false,"selectionstrategies":{"tags":"allMatches"}}]}""",
+        """{"selectionStrategies":{},"SELECTIONSTRATEGIES":{}}"""
+    })
+    {
+        var document = JsonSerializer.Deserialize<ConversionRulesDocument>(json, JsonSerializerOptions.Web)!;
+        var errors = ConversionRulesSchemaValidator.Validate(json, document);
+        if (!errors.Any(error => error.Contains("must be spelled selectionStrategies", StringComparison.Ordinal)))
+            throw new InvalidOperationException("Incorrect strategy property casing accepted.");
+    }
+    return Task.CompletedTask;
+}
+
+static async Task ConverterSkipsEmptyAssignments()
+{
+    var input = JsonNode.Parse("""
+        {
+          "selectionStrategies":{"templates":"firstMatch","hostGroups":"firstMatch","inventoryFields":"firstMatch"},
+          "defaults":{"host":{"status":0},"snmpInterface":{"type":2,"useip":1,"port":"161"}},
+          "eventRoutingRules":[{"eventType":"create","method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],
+          "hostProfiles":[{"name":"main","when":{"expression":{"operator":"equals","field":"className","value":"Server"}},
+            "selectionStrategies":{"tags":"firstMatch"}}],
+          "templateSelectionRules":[
+            {"enabled":false,"templates":[{"templateid":"9"}]},
+            {"name":"never-log-me","templates":[{"name":"never-log-me"}]},
+            {"templates":[{"templateid":"1"},{"templateid":"2"}]},
+            {"templates":[{"templateid":"3"}]}],
+          "groupSelectionRules":[{"targetMode":"dynamicFromLeaf","valueField":"missing"},{"hostGroups":[{"groupid":"42"}]}],
+          "hostStatusSelectionRules":[{"hostStatusRef":"defaults.hostStatus"},{"hostStatus":{"status":1}}],
+          "proxySelectionRules":[{"proxies":[{}]},{"proxy":{"proxyid":"17"}}],
+          "tlsPskSelectionRules":[{"tlsPskRef":"defaults.tlsPsk"},{"tlsPskMode":{"tls_connect":2}}],
+          "interfaceProfileSelectionRules":[{"interfaceProfileRef":"absent"}],
+          "interfaceSelectionRules":[{},{"interfaceRef":"snmpInterface"},{"interfaceRef":"agentInterface"}],
+          "interfaceAddressRules":[
+            {"enabled":false,"mode":"ip","valueField":"ipAddress","when":{"expression":{"operator":"always"}}},
+            {"mode":"ip","valueField":"missing","when":{"expression":{"operator":"always"}}},
+            {"mode":"ip","valueField":"secondary","when":{"expression":{"operator":"always"}}}],
+          "tagSelectionRules":[{"targetMode":"dynamicFromLeaf","valueField":"missing"},{"tags":[{"tag":"real"}]},{"tags":[{"tag":"later"}]}],
+          "inventorySelectionRules":[{"inventoryFields":[{"field":"os","valueTemplate":"<#= Model.DnsName #>"}]},
+            {"inventoryField":{"field":"os","value":"linux"}}],
+          "t4Templates":{"hostCreateJsonRpcRequestLines":["{}"]}
+        }
+        """)!.AsObject();
+    foreach (var (_, entries) in input.Where(pair => pair.Key.EndsWith("SelectionRules", StringComparison.Ordinal)))
+    {
+        foreach (var entry in entries!.AsArray())
+            entry!["when"] = JsonSerializer.SerializeToNode(ProfileCondition("main", new ConditionExpression { Operator = "always" }), JsonSerializerOptions.Web);
+    }
+    var rules = input.Deserialize<ConversionRulesDocument>(JsonSerializerOptions.Web)!;
+    var errors = ConversionRulesSchemaValidator.Validate(input.ToJsonString(), rules);
+    if (errors.Count != 0) throw new InvalidOperationException(string.Join("; ", errors));
+    var source = UpdateEvent(new() { ["id"] = "never-log-me", ["className"] = "Server", ["secondary"] = "192.0.2.11" })
+        with { EventType = "create", IpAddress = "192.0.2.10" };
+    foreach (var level in new[] { "Off", "Basic", "Verbose" })
+    {
+        var log = new SelectionLog();
+        var options = Options.Create(new ConversionRulesOptions { AddDefaultDirectives = true });
+        var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(options), options,
+            NullCmdbZabbixHostBindingResolver.Instance, log,
+            Options.Create(new ExtendedDebugLoggingOptions { Enabled = level != "Off", Level = level == "Off" ? "Basic" : level }));
+        var result = (await converter.ConvertAsync(source, rules, CancellationToken.None)).Single();
+        if (!result.ShouldPublish) throw new InvalidOperationException(result.SkipReason);
+        var p = JsonNode.Parse(result.Value!)!["params"]!;
+        if (p["templates"]!.AsArray().Count != 2 || p["templates"]![0]!["templateid"]!.ToString() != "1"
+            || p["groups"]![0]!["groupid"]!.ToString() != "42" || p["status"]!.ToString() != "1"
+            || p["proxyid"]!.ToString() != "17" || p["tls_connect"]!.ToString() != "2"
+            || p["interfaces"]![0]!["port"]!.ToString() != "161" || p["interfaces"]![0]!["ip"]!.ToString() != "192.0.2.11"
+            || p["inventory"]!["os"]!.ToString() != "linux"
+            || p["tags"]!.AsArray().Count != 1 || p["tags"]![0]!["tag"]!.ToString() != "real")
+            throw new InvalidOperationException($"Unexpected effective assignments: {p}");
+        if (log.Contains("never-log-me") || log.Contains("192.0.2.10")
+            || (level == "Off" && log.Messages.Count != 0)
+            || (level != "Off" && !log.Contains("evaluated 2 disabled 1 matched 2 empty 1 selected 1 outputs 2"))
+            || (level == "Basic" && log.Contains("reason "))
+            || (level == "Verbose" && (!log.Contains("reason empty_output decision continue")
+                || !log.Contains("reason disabled") || !log.Contains("reason selected decision stop_first_match")
+                || !log.Contains("collection interfaceSelectionRules index 1") || !log.Contains("collection interfaceProfileSelectionRules index 0"))))
+            throw new InvalidOperationException($"Invalid selection diagnostics for {level}.");
+    }
+}
+
+static async Task ConverterAppliesProfileScopedSelections()
+{
+    var converter = CreateConverter();
+    var rules = ProfileSelectionFixture();
     var source = UpdateEvent(new()
     {
         ["id"] = "server-1",
@@ -682,6 +822,47 @@ static async Task ConverterAppliesProfileScopedSelections()
         || parameters.GetProperty("tags")[0].GetProperty("value").GetString() != "main")
     {
         throw new InvalidOperationException("Profile-scoped template, group, or tag selection was not rendered into host.create.");
+    }
+
+    rules.TemplateSelectionRules[0] = new SelectionRule
+    {
+        Name = "conditional-ping",
+        When = ProfileCondition("main", new ConditionExpression
+        {
+            Operator = "all",
+            Items =
+            [
+                new ConditionExpression { Operator = "ipv4In", Field = "ipAddress", Value = "${MonitoringNetwork}" },
+                new ConditionExpression { Operator = "regex", Field = "dnsName", Pattern = "^${NodeName}[.]example$" }
+            ]
+        }),
+        Templates = [new LookupItem { Name = "ICMP Ping", TemplateId = "10564" }]
+    };
+    foreach (var (ip, network, dns, expected) in new[]
+    {
+        ("10.0.0.63", "10.0.0.0/0.0.0.63", "srv.01.example", true),
+        ("10.0.0.64", "10.0.0.0/0.0.0.63", "srv.01.example", false),
+        ("10.0.0.63", "", "srv.01.example", false),
+        ("10.0.0.63", "10.0.0.0/26", "srvX01.example", false)
+    })
+    {
+        var card = source with
+        {
+            IpAddress = ip,
+            DnsName = dns,
+            SourceFields = new Dictionary<string, string>(source.SourceFields)
+            {
+                ["MonitoringNetwork"] = network,
+                ["NodeName"] = "srv.01"
+            }
+        };
+        var result = (await converter.ConvertAsync(card, rules, CancellationToken.None)).Single();
+        if (result.ShouldPublish != expected || (!expected && result.SkipReason != "no_template_rule_matched"))
+            throw new InvalidOperationException($"Unexpected conditional template selection for {ip}, {network}, {dns}.");
+        if (!expected) continue;
+        using var payload = JsonDocument.Parse(result.Value!);
+        if (payload.RootElement.GetProperty("params").GetProperty("templates")[0].GetProperty("templateid").GetString() != "10564")
+            throw new InvalidOperationException("Expected ICMP Ping in host.create for a matching network and DNS name.");
     }
 }
 
@@ -769,7 +950,7 @@ static async Task ConverterKeepsDeleteCleanupWithoutTemplateRule()
     {
         ["id"] = "server-1",
         ["className"] = "Server"
-    }) with { EventType = "delete" };
+    }) with { EventType = "delete", ZabbixHostId = "101" };
 
     var results = await converter.ConvertAsync(source, rules, CancellationToken.None);
     if (results.Count != 1 || !results[0].ShouldPublish)
@@ -1034,4 +1215,14 @@ sealed class FakeCmdbuild : HttpMessageHandler
     {
         return JsonSerializer.Serialize(new { success = true, data = item });
     }
+}
+
+sealed class SelectionLog : ILogger<CmdbToZabbixConverter>
+{
+    public List<string> Messages { get; } = [];
+    public bool Contains(string value) => Messages.Any(message => message.Contains(value, StringComparison.Ordinal));
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+        Func<TState, Exception?, string> formatter) => Messages.Add(formatter(state, exception));
 }

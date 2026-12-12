@@ -1,14 +1,46 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 
 import {
   ignoredProfileScopedRules,
+  conditionFields,
+  validateCondition,
   isProfileScopedRule,
   matchesConditionExpression,
   profileBoundCondition,
   requiredHostProfileName,
   validateRulesConditions
 } from '../public/lib/condition-expression.js';
+
+test('shared converter and UI cases for IPv4 sets, substitutions and unknown conditions', () => {
+  const cases = JSON.parse(readFileSync(new URL('../../../tests/condition-cases.json', import.meta.url)));
+  for (const { expression, fields, expected, runtime = expected, invalidType, rules, error } of cases) {
+    if (rules) {
+      const issues = validateRulesConditions(rules);
+      if (error === null) assert.deepEqual(issues, []);
+      else assert.ok(issues.some(issue => issue.includes(error)), JSON.stringify({ rules, issues }));
+      continue;
+    }
+    const errors = validateCondition({ expression });
+    assert.equal(errors.length === 0, expected !== null, JSON.stringify({ expression, errors }));
+    if (invalidType) assert.ok(errors.some(issue => issue.includes(`.${invalidType} must be a string`)));
+    if (runtime !== null) {
+      assert.equal(matchesConditionExpression({ expression }, key => fields[key]), runtime, JSON.stringify(expression));
+    }
+  }
+  assert.deepEqual(conditionFields({ expression: { operator: 'ipv4In', field: 'ip', value: '${Network|Other}/${Mask}' } }),
+    ['ip', 'Network', 'Other', 'Mask']);
+});
+
+test('operator whitespace preserves profile scope and all RHS dependencies', () => {
+  const rule = { when: { expression: { operator: ' all ', items: [
+    { operator: ' Equals ', field: 'hostProfile', value: 'main' },
+    { operator: ' any ', items: [{ operator: ' ipv4In ', field: 'ip', value: '${Network|Backup}/${Mask}' }] }
+  ] } } };
+  assert.equal(requiredHostProfileName(rule), 'main');
+  assert.deepEqual(conditionFields(rule.when), ['hostProfile', 'ip', 'Network', 'Backup', 'Mask']);
+});
 
 test('only mandatory profile determines scope and disabled profile is diagnosed', () => {
   const rule = { when: { expression: { operator: 'all', items: [

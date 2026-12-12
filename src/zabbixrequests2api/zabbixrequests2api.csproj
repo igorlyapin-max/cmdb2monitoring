@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="zabbixwriter-tests" />
     <PackageReference Include="Confluent.Kafka" Version="2.14.0" />
   </ItemGroup>
 

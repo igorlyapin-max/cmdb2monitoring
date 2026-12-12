@@ -768,23 +768,6 @@ h2 {
   color: var(--danger);
 }
 
-.mapping-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr);
-  gap: 14px;
-  align-items: start;
-}
-
-.mapping-grid-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr);
-  gap: 14px;
-  margin: 0 0 10px;
-}
-
-.mapping-grid-toolbar #mappingClearSelection {
-  justify-self: start;
-}
 
 .mapping-mode-controls {
   display: flex;
@@ -808,62 +791,13 @@ h2 {
   width: 220px;
 }
 
-.mapping-workflow {
-  display: grid;
-  gap: 14px;
-  margin-bottom: 14px;
+
+#general .actions + .actions, .mapping-validation-summary {
+  margin-top: 16px;
 }
 
-.mapping-pipeline {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
-  gap: 10px;
-  align-items: stretch;
-}
-
-.mapping-pipeline-step {
-  display: grid;
-  gap: 4px;
-  min-height: 74px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: #f8fafc;
-  padding: 12px;
-}
-
-.mapping-pipeline-title {
-  color: var(--text);
-  font-weight: 700;
-}
-
-.mapping-pipeline-meta {
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.35;
-}
-
-.mapping-pipeline-arrow {
-  align-self: center;
-  color: var(--accent-strong);
-  font-weight: 700;
-}
-
-.mapping-validation-panel {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 12px;
-  align-items: start;
-  border-top: 1px solid var(--line);
-  padding-top: 12px;
-}
-
-.mapping-validation-panel h2 {
-  margin: 0;
-  font-size: 16px;
-}
-
-.mapping-validation-summary {
-  grid-column: 1 / -1;
+#controlSource {
+  width: min(100%, 260px);
 }
 
 .mapping-validation-counters {
@@ -906,19 +840,6 @@ h2 {
   font-size: 12px;
 }
 
-.mapping-diagnostics-details {
-  margin-top: 14px;
-}
-
-.mapping-diagnostics-details > summary {
-  cursor: pointer;
-  color: var(--accent-strong);
-  font-weight: 700;
-}
-
-.mapping-diagnostics-details[open] > summary {
-  margin-bottom: 10px;
-}
 
 .catalog-diagnostics-details {
   margin-top: 14px;
@@ -938,11 +859,47 @@ h2 {
   margin-bottom: 14px;
 }
 
-.mapping-editor-toolbar {
+#mapping .view-header {
+  flex-wrap: wrap;
+}
+
+#mapping .view-description:empty {
+  display: none;
+}
+
+#mappingDraftWarning {
+  font-size: 12px;
+}
+
+#mapping .mapping-editor-status:empty {
+  display: none;
+}
+
+#mappingLoadStatus:not(:empty),
+#mappingActionStatus:not(:empty) {
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+
+.mapping-editor-toolbar,
+.mapping-editor-grid {
   display: grid;
-  grid-template-columns: minmax(180px, 260px);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: end;
+}
+
+.mapping-editor-toolbar {
   margin-bottom: 12px;
+}
+
+.mapping-editor :is(label, select, input, .wide-field) {
+  min-width: 0;
+}
+
+.mapping-editor select {
+  appearance: auto;
+  text-overflow: ellipsis;
 }
 
 .mapping-editor-panel {
@@ -984,10 +941,84 @@ h2 {
     "class kind name address"
     "recognized mode interface create"
     "naming naming naming naming"
+    "strategies strategies strategies strategies"
     "actions actions actions actions"
     "status status status status";
   gap: 12px;
   align-items: end;
+}
+
+.profile-strategies {
+  grid-area: strategies;
+  min-width: 0;
+}
+
+.profile-strategies summary {
+  cursor: pointer;
+  color: var(--accent-strong);
+  font-weight: 700;
+}
+
+.strategy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr));
+  gap: 12px 18px;
+  margin: 12px 0 18px;
+}
+
+.strategy-grid label {
+  min-width: 0;
+}
+
+.strategy-grid select {
+  appearance: auto;
+  text-overflow: ellipsis;
+}
+
+.strategy-grid select:disabled {
+  background: #eef2f3;
+  color: var(--muted);
+}
+
+.strategy-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+#general .strategy-heading {
+  margin-top: 20px;
+}
+
+.strategy-heading h2 {
+  margin: 0;
+}
+
+.priority-and-strategy {
+  display: grid;
+  grid-template-columns: minmax(74px, 1fr) minmax(0, 3fr);
+  align-items: end;
+  gap: 12px;
+}
+
+.priority-and-strategy .strategy-heading {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#ruleStrategy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-height: 36px;
+  font-size: 13px;
+}
+
+#ruleStrategy small, #profileStrategyCount {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 12px;
 }
 
 .mapping-host-naming {
@@ -1001,6 +1032,97 @@ h2 {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 8px;
   align-items: end;
+}
+
+.host-name-editor {
+  position: relative;
+  min-width: 0;
+}
+
+.host-name-options {
+  position: absolute;
+  z-index: 10;
+  inset: calc(100% + 3px) 0 auto;
+  max-height: min(240px, 35vh);
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px #17202620;
+}
+
+.host-name-options.above {
+  inset: auto 0 calc(100% + 3px);
+}
+
+.mapping-profile-grid:has(.host-name-editor [aria-expanded="true"]) #mappingProfileStatus.is-invalid {
+  visibility: hidden;
+}
+
+.host-name-options [role="option"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.host-name-options [aria-selected="true"],
+.host-name-options [role="option"]:hover {
+  color: var(--accent-strong);
+  background: #e2f2f0;
+}
+
+.host-name-options span,
+.rules-guide small {
+  display: block;
+  color: var(--muted);
+}
+
+.rules-guide {
+  width: min(640px, 94%);
+  max-height: 90vh;
+  padding: 0 20px 16px;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.rules-guide::backdrop {
+  background: #17202666;
+}
+
+.rules-guide h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.rules-guide ol {
+  padding-left: 20px;
+}
+
+.rules-guide pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px;
+  background: var(--bg);
+}
+
+.rules-guide code {
+  overflow-wrap: anywhere;
+}
+
+.rules-guide form {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 0;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
 }
 
 .mapping-profile-grid .wide-field {
@@ -1063,7 +1185,8 @@ h2 {
 
 .mapping-profile-row {
   display: grid;
-  grid-template-columns: minmax(160px, 1.2fr) minmax(120px, 0.8fr) minmax(180px, 1.2fr) minmax(120px, 0.7fr) auto;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.9fr) minmax(0, 1.2fr) minmax(0, 0.9fr) auto;
+  overflow-wrap: anywhere;
   gap: 10px;
   align-items: center;
   border: 1px solid var(--line);
@@ -1092,16 +1215,20 @@ h2 {
   justify-content: flex-end;
 }
 
-.mapping-editor-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  align-items: end;
-}
-
 .mapping-editor-grid .wide-field {
   margin-top: 0;
-  grid-column: span 2;
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
+.mapping-editor-grid .mapping-form-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.mapping-editor-grid .mapping-condition-builder,
+.mapping-editor-grid .mapping-string-builder {
+  display: grid;
 }
 
 .mapping-condition-builder {
@@ -1143,16 +1270,6 @@ h2 {
   min-width: 0;
 }
 
-.mapping-condition-profile-constraint {
-  margin: 0;
-  padding: 7px 8px;
-  border-left: 3px solid #0f766e;
-  background: #ecfdf5;
-  color: #065f46;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
 
 .mapping-condition-object {
   display: grid;
@@ -1189,13 +1306,14 @@ h2 {
 }
 
 .mapping-condition-leaf-row select:first-child,
-.mapping-condition-leaf-row input {
+.mapping-condition-leaf-row .host-name-editor {
   min-width: 150px;
   flex: 1 1 180px;
 }
 
 .mapping-condition-leaf-row select:not(:first-child) {
-  min-width: 120px;
+  min-width: min(240px, 100%);
+  flex: 1 1 260px;
 }
 
 #mappingModifyRuleField,
@@ -1259,6 +1377,19 @@ h2 {
   align-items: flex-start;
 }
 
+#eventRoutes {
+  max-width: 760px;
+}
+
+#eventRoutes .actions {
+  margin-top: 16px;
+}
+
+#eventRoutes :is(th, td):last-child {
+  text-align: center;
+}
+
+#eventRoutesList input[type="checkbox"],
 .mapping-checkbox-row input[type="checkbox"] {
   width: auto;
   min-height: auto;
@@ -1360,10 +1491,6 @@ h2 {
   font-style: italic;
 }
 
-.mapping-edit-mode .mapping-grid,
-.mapping-edit-mode .mapping-grid-toolbar {
-  display: none;
-}
 
 .mapping-reference-warning {
   grid-column: 1 / -1;
@@ -1374,6 +1501,17 @@ h2 {
   padding: 10px 12px;
   font-size: 13px;
   line-height: 1.45;
+}
+
+#mappingRuleTree {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+  padding-top: 12px;
+}
+
+#mappingRuleTreeTitle {
+  font-size: 16px;
+  margin: 0 auto 8px 0;
 }
 
 .mapping-delete-actions {
@@ -1398,14 +1536,19 @@ h2 {
   line-height: 1.4;
 }
 
+.mapping-delete-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 12px;
+}
+
 .mapping-delete-summary {
   display: grid;
+  flex: 1 1 280px;
+  min-width: 0;
   gap: 6px;
-  margin-bottom: 10px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: #f8fafc;
-  padding: 10px;
 }
 
 .mapping-delete-summary p {
@@ -1533,6 +1676,20 @@ h2 {
   border-radius: 6px;
   background: #fbfdfd;
   padding: 8px 9px;
+}
+
+.mapping-delete-list.is-readonly .mapping-delete-group-header {
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+}
+
+.mapping-delete-list.is-readonly .mapping-delete-item {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.mapping-delete-item[aria-current="true"] {
+  border-color: var(--accent-strong);
+  background: #e6f4f2;
+  box-shadow: inset 3px 0 var(--accent-strong);
 }
 
 .mapping-delete-item input[type="checkbox"] {
@@ -2088,19 +2245,17 @@ th {
   .webhooks-layout,
   .catalog-grid,
   .queue-monitor-grid,
-  .mapping-grid-toolbar,
-  .mapping-grid,
   .metrics-grid,
   .form-grid,
   .settings-grid {
     grid-template-columns: 1fr;
   }
 
+  .mapping-editor-toolbar,
   .mapping-editor-grid,
   .mapping-profile-grid,
   .mapping-profile-row,
-  .mapping-string-builder-grid,
-  .mapping-validation-panel {
+  .mapping-string-builder-grid {
     grid-template-columns: 1fr;
   }
 
@@ -2108,16 +2263,18 @@ th {
     grid-template-columns: 1fr;
   }
 
-  .mapping-pipeline {
-    grid-template-columns: 1fr;
+  .mapping-delete-view-field {
+    width: 100%;
   }
 
-  .mapping-pipeline-arrow {
-    justify-self: center;
-    transform: rotate(90deg);
+  .mapping-editor .mapping-condition-group-header select {
+    min-width: 0;
   }
 
-  .mapping-editor-grid .wide-field,
+  .mapping-editor .mapping-delete-footer button {
+    margin-left: auto;
+  }
+
   .mapping-profile-grid .wide-field {
     grid-column: auto;
   }
@@ -2144,7 +2301,7 @@ th {
 
   .mapping-condition-leaf-row select:first-child,
   .mapping-condition-leaf-row select:not(:first-child),
-  .mapping-condition-leaf-row input {
+  .mapping-condition-leaf-row .host-name-editor {
     flex: 1 1 100%;
     min-width: 0;
   }

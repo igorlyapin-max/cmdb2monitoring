@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+## 00.00.00.19 - 2026-12-12
+
+### Fixed
+
+- Check the exact rules candidate on the converter before writing the shared file. Preserve unsaved edits across reloads and restore naming fields on undo.
+- Skip disabled and empty rule results; report empty targets and equal interface priorities. Validate condition operands and class-specific substitutions consistently.
+- Export the same webhook dependencies as automatic provisioning, including naming and fallback fields.
+- Match Zabbix hosts by confirmed ID or a unique deployment-scoped identity tag. Replay creation without duplicating the host. **Deployment:** set a stable `CMDBUILD_SOURCE_ID` and drain old requests before upgrading the services together.
+
+### Added
+
+- Added global and per-profile rule selection strategies, effective mode hints and non-blocking priority tie diagnostics. Existing rules keep their default selection behavior.
+- Rule conditions support literal attribute substitutions and IPv4 set equality, containment and intersection for addresses, ranges, lists and subnets.
+- Rule Control can check the saved file or a draft. General administration now contains the shared host renaming policy.
+
+### Changed
+
+- Reorganized the conversion rule form and replaced the hidden diagram with one profile-scoped rule tree. Add and edit use read-only previews; only delete allows selection.
+- Zabbix host name fields now suggest class attributes inline, including fallback values, with examples in the profile help dialog.
+- Moved event routes to Administration, simplified the controls and clarified pending changes, disabled publication and converter confirmation.
+
 ## 00.00.00.18 - 2026-12-11
 
 ### Added

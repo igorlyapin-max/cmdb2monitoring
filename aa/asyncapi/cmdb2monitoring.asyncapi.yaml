@@ -276,6 +276,13 @@ components:
             hostProfile:
               type: string
               description: Имя hostProfiles[] элемента, который сформировал request.
+            identity:
+              type: string
+              pattern: '^v1:[0-9a-f]{64}$'
+              description: SHA-256 идентификатора источника, класса, ID карточки и профиля. Обязателен для создания и восстановления по тегу cmdb2monitoring.identity.
+            configuredHostNaming:
+              type: boolean
+              description: Для профиля с конструктором имени запрещено создание при отсутствии цели update.
             fallbackForMethod:
               type: string
               enum: [host.update, host.delete]

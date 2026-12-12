@@ -1,7 +1,6 @@
 import {
   canonicalSourceField,
   classHasHostProfile,
-  cmdbPathIncludesDomain,
   disambiguateSourceFieldKey,
   dynamicTargetForField,
   dynamicZabbixTargetAllowed,
@@ -30,7 +29,9 @@ import {
 import {
   buildCmdbuildWebhookOperations as buildCmdbuildWebhookOperationsFromRequirements,
   buildDesiredCmdbuildWebhooks as buildDesiredCmdbuildWebhooksFromRequirements,
-  buildWebhookRequirements
+  buildWebhookRequirements,
+  sourceFieldsForRule,
+  webhookEventsForRules
 } from './lib/webhook-logic.js';
 import {
   conditionExactValues,
@@ -40,10 +41,13 @@ import {
   isProfileScopedRule,
   profileBoundCondition,
   requiredHostProfileName,
-  ruleMayApplyToClass,
+  validateRulesConditions,
   validateCondition
 } from './lib/condition-expression.js';
+import { resolveStrategy, strategyErrors, strategyTies, strategyTypes, strategyWarnings } from './lib/selection-strategies.js';
+import { ipv4Operators, isIPv4Operator } from './lib/ipv4-set.js';
 import { defaultHostNamePattern, hostNameFields } from './lib/host-naming.js';
+import { bindAttributeEditor, mapAttributeTokens } from './lib/host-name-editor.js';
 
 const state = {
   currentRules: null,
@@ -52,6 +56,8 @@ const state = {
   mappingEditAction: 'add',
   mappingDeleteView: 'cmdbuild',
   mappingReloadPending: false,
+  rulesActionPending: false,
+  activeEventRoutes: null,
   mappingDraftRules: null,
   mappingHistory: [],
   mappingHistoryIndex: -1,
@@ -127,9 +133,9 @@ const helpShowDelayMs = 900;
 const largeMappingSectionLimit = 500;
 const roleViews = {
   viewer: ['dashboard', 'events', 'eventRoutes', 'about', 'help'],
-  editor: ['dashboard', 'events', 'systemAudit', 'profiles', 'eventRoutes', 'mapping', 'webhooks', 'cmdbuild', 'about', 'help'],
-  admin: ['dashboard', 'events', 'systemAudit', 'profiles', 'eventRoutes', 'mapping', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help'],
-  administrator: ['dashboard', 'events', 'systemAudit', 'profiles', 'eventRoutes', 'mapping', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help']
+  editor: ['dashboard', 'events', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'about', 'help'],
+  admin: ['dashboard', 'events', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help'],
+  administrator: ['dashboard', 'events', 'systemAudit', 'profiles', 'mapping', 'ruleControl', 'general', 'eventRoutes', 'webhooks', 'cmdbuild', 'authSettings', 'runtimeSettings', 'gitSettings', 'about', 'help']
 };
 const managedWebhookPrefix = 'cmdbwebhooks2kafka-';
 const sessionIndicatorDefinitions = [
@@ -366,7 +372,7 @@ const translations = {
     'credentials.username': 'Логин',
     'credentials.password': 'Пароль',
     'credentials.save': 'Запомнить на сессию',
-    'mapping.referenceWarning': 'Внимание: при пользовании итеративными запросами атрибутов через reference/domain типы, в случае отсутствия модификации самой карточки объекта, модификация атрибутов reference или связанных domain-карточек не приведет к изменениям на мониторинге.',
+    'mapping.referenceWarning': 'Изменения связанной карточки не запускают мониторинг автоматически. Для повторного чтения атрибутов reference/domain измените исходную карточку КЕ.',
     'mapping.loadingData': 'загрузка данных',
     'mapping.loadingLightZabbix': 'Загрузка легкого Zabbix catalog',
     'mapping.loadingLightZabbixMeta': 'CMDBuild и Conversion Rules уже доступны; полный Zabbix catalog не загружается в управление правилами конвертации',
@@ -530,17 +536,55 @@ const translations = {
     'nav.events': 'События',
     'nav.systemAudit': 'Аудит',
     'nav.profiles': 'Профили',
-    'nav.eventRoutes': 'События',
+    'nav.eventRoutes': 'Маршруты событий',
+    'nav.general': 'Общее',
+    'general.hosts': 'Управление узлами Zabbix',
+    'general.scope': 'Общая настройка всех профилей мониторинга. При создании узел всегда получает имена из профиля. Сохранение настройки не запускает массовое переименование.',
+    'general.rename': 'Включено: при следующем подходящем событии обновления конвертер передаёт техническое и видимое имя, рассчитанные по профилю. Например, при шаблоне ${Code} изменение кода КЕ с pc-01 на pc-02 может переименовать связанный узел.',
+    'general.keep': 'Выключено: существующие имена сохраняются, остальные параметры узла обновляются по правилам.',
+    'general.risk': 'Перед включением проверьте отчёты и интеграции, которые ищут узлы по имени. Связь по hostid и адрес IP/DNS интерфейса не зависят от переименования.',
+    'control.saved': 'Сохранённые правила',
+    'control.draft': 'Текущий черновик',
+    'control.version': '{source} · Версия: {version}',
+    'conditions.scope': 'Профиль задаёт класс КЕ. Условие проверяется для каждой карточки этого класса при обработке события. «Всегда» не добавляет ограничений к профилю.',
+    'conditions.values': 'Атрибуты и значения',
+    'conditions.text': 'Слева выберите поле. Справа введите текст или начните с ${ для выбора атрибута той же КЕ. Например, DNSName = ${Code}.company.ru. В ${Name|Code} берётся первое непустое значение. «Равно» и «не равно» сравнивают текст без учёта регистра. «Пусто» и «заполнено» проверяют только левое поле.',
+    'conditions.regex': 'Регулярное выражение ищет совпадение, отрицательный вариант требует его отсутствия. Для всей строки используйте ^ и $, для игнорирования регистра добавьте (?i) в начало. Атрибут вставляется как текст: при Code = srv.01 пример совпадёт с srv.01-DEV1, но не с srvX01-DEV1.',
+    'conditions.ip': 'Наборы адресов IPv4',
+    'conditions.formats': 'Обе стороны: IP, диапазон 10.0.0.1-10.0.0.9, подсеть 10.0.0.0/24 или список через пробел либо запятую. Допустимы ${Start}-${End} и ${Network}/${Mask}. Маски /255.255.255.0 и /0.0.0.63 означают /24 и /26 соответственно. Крайние маски пишите как /0 и /32.',
+    'conditions.sets': '«Равно» сравнивает все адреса независимо от порядка и повторов. «Входит в» требует, чтобы все адреса слева были справа. «Содержит» проверяет обратное. «Пересекается» требует хотя бы один общий адрес. «Не» отрицает выбранную проверку.',
+    'conditions.difference': 'Пример: 10.0.0.1,172.16.0.1 пересекается с 10.0.0.0/8, но не входит целиком. Чтобы исключить даже частичное совпадение, выберите «не пересекается».',
+    'conditions.invalid': 'Если значение подстановки отсутствует или адрес некорректен, результат сравнения неизвестен. Отрицание не делает его истинным.',
+    'conditions.groups': 'Группы условий: ICMP Ping',
+    'conditions.logic': 'И требует выполнения всех условий, ИЛИ — хотя бы одного. НЕ меняет результат одного условия или группы на обратный.',
+    'conditions.example': '(Criticality != Критический И\n IPAddress входит в 10.0.0.0/8 И\n IPAddress не входит в 10.10.0.0/16)\nИЛИ\n(IPAddress входит в ${MonitoringNetwork} И\n MonitoringEnabled = 1)',
+    'conditions.result': 'Для ICMP Ping достаточно любой из двух групп. Если не сработало ни одно правило назначения шаблона, объект не ставится на мониторинг.',
+    'mapping.conditionOperator.ipv4Equals': 'IPv4: равно',
+    'mapping.conditionOperator.ipv4NotEquals': 'IPv4: не равно',
+    'mapping.conditionOperator.ipv4In': 'IPv4: входит в',
+    'mapping.conditionOperator.ipv4NotIn': 'IPv4: не входит в',
+    'mapping.conditionOperator.ipv4Contains': 'IPv4: содержит',
+    'mapping.conditionOperator.ipv4NotContains': 'IPv4: не содержит',
+    'mapping.conditionOperator.ipv4Intersects': 'IPv4: пересекается',
+    'mapping.conditionOperator.ipv4NotIntersects': 'IPv4: не пересекается',
+    'eventRoutes.create': 'Создание',
+    'eventRoutes.update': 'Изменение',
+    'eventRoutes.delete': 'Удаление',
+    'eventRoutes.reload': 'Перезагрузить',
+    'eventRoutes.reloadConfirm': 'Перезагрузить правила? Все несохранённые изменения общего черновика будут потеряны.',
+    'eventRoutes.readOnly': 'Публикация правил запрещена настройками сервера. Изменения доступны только в черновике.',
+    'eventRoutes.unconfirmed': 'Применение сохранённых маршрутов не подтверждено: {reason}.',
+    'eventRoutes.savedNotApplied': 'Правила сохранены, но применение не подтверждено. {details}',
     'eventRoutes.enabled': 'Включено',
     'eventRoutes.deleteConfirm': 'Удаление включается глобально. Событие удаления карточки может удалить соответствующий host в Zabbix. Включить delete?',
     'eventRoutes.updateRequired': 'Активному профилю с createOnUpdateWhenMissing необходим маршрут update.',
     'eventRoutes.routeRequired': 'Активным профилям нужен хотя бы один маршрут create или update.',
     'eventRoutes.missing': 'Маршрут отсутствует или задан неоднократно. Исправьте JSON правил.',
-    'eventRoutes.draftChanged': 'Маршрут изменён в draft; изменения не применены.',
+    'eventRoutes.draftChanged': 'В общем черновике правил есть несохранённые изменения.',
     'eventRoutes.webhooksConfirm': 'Маршруты применены. Перейти к анализу webhooks CMDBuild? Изменения в CMDBuild не будут применены автоматически.',
-    'eventRoutes.draftConfirm': 'Будут опубликованы все изменения общего draft. Изменённые разделы: {sections}. Продолжить?',
-    'eventRoutes.loadFailed': 'Не удалось загрузить draft и каталог. Показаны только активные маршруты: {error}',
-    'eventRoutes.cancelled': 'Публикация отменена. Draft не применён.',
+    'eventRoutes.draftConfirm': 'Будут опубликованы все изменения общего черновика. Изменённые разделы: {sections}. Продолжить?',
+    'eventRoutes.loadFailed': 'Не удалось загрузить черновик и каталог. Показаны только активные маршруты: {error}',
+    'eventRoutes.cancelled': 'Публикация отменена. Изменения остались в черновике.',
     'nav.mapping': 'Управление правилами конвертации',
     'nav.webhooks': 'Настройка webhooks',
     'nav.cmdbuildAdmin': 'Операции CMDBuild',
@@ -706,9 +750,17 @@ const translations = {
     'mapping.hostNamingHost': 'Техническое имя',
     'mapping.hostNamingSame': 'Одинаковые имена',
     'mapping.hostNamingVisible': 'Видимое имя',
-    'mapping.hostNamingAttribute': 'Атрибут класса',
-    'mapping.hostNamingFallback': 'Резервный атрибут',
-    'mapping.hostNamingInsert': 'Вставить атрибут',
+    'mapping.namingHelpTitle': 'Как формируется имя узла Zabbix',
+    'mapping.namingTechnical': 'Техническое имя (host) должно быть уникальным в Zabbix. Оно не заменяет идентификатор узла (hostid) и не задаёт адрес подключения IP/DNS.',
+    'mapping.namingVisible': 'Видимое имя (name) отображается в интерфейсе Zabbix. При включённом параметре «Одинаковые имена» оно повторяет техническое имя.',
+    'mapping.namingOrder': 'Порядок подстановки',
+    'mapping.namingSource': 'Введите ${ и выберите атрибут класса. При обработке события конвертер подставит его значение из КЕ. По умолчанию используется ${Code}.',
+    'mapping.namingFallback': 'Для резервного значения введите | перед закрывающей скобкой. Внутри каждой подстановки берётся первое непустое значение слева направо. Если все пусты, имя не сформируется.',
+    'mapping.namingResult': 'Обычный текст и подстановки объединяются. Каждое имя должно содержать от 1 до 128 символов. Для технического допустимы латинские буквы, цифры, пробел, точка, дефис и подчёркивание.',
+    'mapping.namingExamples': 'Примеры',
+    'mapping.namingPattern': 'Выражение',
+    'mapping.namingOutput': 'Результат',
+    'mapping.namingEmpty': 'если brlCIName пуст',
     'mapping.renameHosts': 'Переименовывать существующие узлы',
     'mapping.hostNamingInvalid': 'Проверьте выражение имени и доступность его атрибутов.',
     'mapping.cmdbClass': 'Класс CMDBuild',
@@ -726,6 +778,34 @@ const translations = {
     'mapping.insertField': 'Вставить field',
     'mapping.insertRegex': 'Вставить regex',
     'mapping.priority': 'Приоритет',
+    'strategy.title': 'Стратегии обработки правил',
+    'strategy.label': 'Стратегия обработки',
+    'strategy.firstMatch': 'Первое совпадение',
+    'strategy.allMatches': 'Все совпадения',
+    'strategy.inherit': 'Наследовать: {mode}',
+    'strategy.count': 'Переопределено: {count}',
+    'strategy.global': 'Общая настройка',
+    'strategy.profile': 'Настройка профиля',
+    'strategy.fixed': 'Только один результат',
+    'strategy.pending': 'Выберите тип правила',
+    'strategy.invalid': 'Недопустимое значение',
+    'strategy.templates': 'Шаблоны Zabbix',
+    'strategy.hostGroups': 'Группы узлов',
+    'strategy.tags': 'Теги',
+    'strategy.hostMacros': 'Макросы узла',
+    'strategy.inventoryFields': 'Инвентаризация',
+    'strategy.maintenances': 'Обслуживание',
+    'strategy.valueMaps': 'Карты значений',
+    'strategy.proxies': 'Прокси',
+    'strategy.proxyGroups': 'Группа прокси',
+    'strategy.interfaceProfiles': 'Профиль интерфейса',
+    'strategy.hostStatuses': 'Статус узла',
+    'strategy.tlsPskModes': 'Режим TLS PSK',
+    'strategy.scope': 'В «Администрирование → Общее» задаётся стратегия для каждого типа правил. Профиль может переопределить её. Для настроек с единственным результатом, например статуса узла, доступно только первое совпадение.',
+    'strategy.order': 'Меньшее число проверяется раньше: 10, затем 20. При равных приоритетах действует порядок правил в файле. Остановка касается только текущего типа и профиля.',
+    'strategy.example': 'Пример: совпали правила с приоритетом 10 (шаблоны A и B) и 20 (шаблон C). «Первое совпадение» выберет A и B, «Все совпадения» выберет A, B и C. Если нет совпадений по шаблонам, узел не создаётся и не обновляется.',
+    'strategy.merge': 'После выбора шаблонов применяются правила конфликтов. При объединении значений одного макроса, поля инвентаризации или однозначного тега используется последнее значение.',
+    'strategy.tie': 'Профиль «{profile}», {type}, приоритет {priority}: {names}. При одновременном совпадении сработает первое подходящее правило в порядке файла.',
     'mapping.regex': 'Regex',
     'mapping.conditions': 'Условия срабатывания',
     'mapping.conditionReset': 'Сбросить условие',
@@ -781,18 +861,22 @@ const translations = {
     'mapping.resetFields': 'Сбросить поля',
     'mapping.addRule': 'Добавить правило конвертации',
     'mapping.saveRuleChanges': 'Сохранить изменения правила',
+    'mapping.draftWarning': 'Черновик не применен',
+    'mapping.profileRules': 'Правила профиля',
+    'mapping.toggleRuleGroup': 'Развернуть или свернуть группу «{group}»',
+    'mapping.selectRuleForDelete': 'Выбрать правило «{name}» для удаления из черновика.',
     'mapping.grouping': 'Группировка',
     'mapping.deleteTreeCmdbuild': 'Дерево CMDBuild',
     'mapping.deleteTreeZabbix': 'Дерево Zabbix',
     'mapping.deleteTreeRules': 'Дерево правил',
     'mapping.deleteSelectedRules': 'Удалить выбранные правила',
-    'mapping.deleteIntro': 'Удаление меняет только draft JSON: классы, source fields и объекты CMDBuild/Zabbix не удаляются.',
+    'mapping.deleteIntro': 'Удаление меняет только черновик. Классы, поля и объекты CMDBuild и Zabbix не удаляются.',
     'mapping.deleteSelectionNone': 'Правила для удаления не выбраны.',
     'mapping.deleteSelectionSummary': 'Выбрано правил: {count}.',
     'mapping.deleteSelectionMore': 'Еще правил: {count}.',
     'mapping.delete.noRulesInDraft': 'В draft JSON нет правил, которые можно удалить через этот режим.',
     'mapping.delete.chooseProfile': 'Выберите профиль мониторинга, чтобы увидеть правила.',
-    'mapping.delete.noProfileRules': 'Для выбранного профиля нет правил для удаления.',
+    'mapping.delete.noProfileRules': 'Для выбранного профиля нет правил.',
     'mapping.confirm.deleteRulesTitle': 'Удалить выбранные правила из draft JSON ({count})?',
     'mapping.confirm.deleteRulesKeepSources': 'Классы и class attribute fields останутся в rules, чтобы не удалить источник, который может использоваться другими правилами.',
     'mapping.confirm.deleteRulesUndo': 'Действие можно отменить через Undo.',
@@ -809,10 +893,10 @@ const translations = {
     'mapping.confirm.saveAnyway': 'Сохранить файлы несмотря на ошибки?',
     'mapping.publish': 'Сохранить и применить',
     'mapping.retryReload': 'Повторить применение',
-    'mapping.status.modifyStart': 'Выберите правило для модификации или начните с класса, атрибута или структуры конвертации.',
+    'mapping.status.modifyStart': 'Выберите профиль мониторинга и правило для изменения.',
     'mapping.status.beforeSave': 'Перед сохранением проверьте логический контроль правил конвертации: для создания/обновления host должен приходить ipAddress или dnsName.',
-    'mapping.status.actionDelete': 'Выберите правила в дереве удаления: по CMDBuild class/attribute, Zabbix payload/object group или коллекциям правил. Классы и class attribute fields не удаляются автоматически.',
-    'mapping.status.actionModify': 'Начните с правила, класса, атрибута или структуры конвертации. Связанные списки будут сужаться автоматически.',
+    'mapping.status.actionDelete': 'Выберите правила для удаления.',
+    'mapping.status.actionModify': 'Список правил ограничен выбранным профилем.',
     'mapping.status.actionAdd': 'Добавьте новое правило конвертации. После добавления будет сразу выполнена проверка IP/DNS для host binding.',
     'mapping.status.defaultAction': 'Добавьте или измените правило конвертации.',
     'mapping.status.profileLoadRulesFirst': 'Сначала загрузите правила конвертации.',
@@ -836,14 +920,13 @@ const translations = {
     'mapping.status.profileNotCreated': 'Профиль не создан: проверьте класс, leaf и имя.',
     'mapping.status.profileRequired': 'Выберите профиль мониторинга в форме правила. Правило без профиля не создается.',
     'mapping.status.profileClassInvalid': 'Выбранный hostProfile должен однозначно определять класс CMDBuild.',
-    'mapping.status.profileScopeContext': 'Контекст profile: {profile} / класс CMDBuild: {className}.',
     'mapping.status.profileScopeConditionField': 'Поле условия "{field}" не относится к классу выбранного hostProfile.',
     'mapping.status.profileScopeConditionRequired': 'Правило должно быть связано с выбранным hostProfile.',
     'mapping.status.autoSelected': 'Правило выбрано автоматически: {name}.',
     'mapping.status.resetModify': 'Поля модификации сброшены. Начните с правила, класса, атрибута или структуры конвертации.',
     'mapping.status.resetAdd': 'Поля формы очищены. Выберите leaf field и Zabbix target.',
     'mapping.status.noModifyRule': 'Выберите правило для модификации.',
-    'mapping.status.noModifyRuleContext': 'Сначала выберите правило для изменения. Поле Regex ниже относится к condition выбранного rule.',
+    'mapping.status.noModifyRuleContext': 'Выберите правило для изменения.',
     'mapping.status.modifyRuleContext': 'Редактируется: {collection} -> {rule}. {meta}',
     'mapping.status.ruleResetNeeded': 'Форма совпадает с выбранным правилом: измените поле или нажмите "Сбросить поля".',
     'mapping.status.noRuleChanges': 'Изменений для сохранения нет: правило совпадает с текущим draft JSON.',
@@ -897,7 +980,7 @@ const translations = {
     'mapping.status.unknownFieldForInterfaceTarget': 'Не удалось подтвердить, что "{field}" является адресом типа {target}. Для Zabbix interface выберите IP/DNS leaf field с явным именем, типом или validationRegex.',
     'mapping.status.fieldStale': 'Field "{field}" загружен из rule, но не подтвержден текущим catalog/filter.',
     'mapping.status.fieldStaleShort': 'Field "{field}" не подтвержден текущим catalog/filter.',
-    'mapping.status.chooseStructure': 'Выберите conversion structure.',
+    'mapping.status.chooseStructure': 'Выберите структуру конвертации.',
     'mapping.status.chooseTarget': 'Выберите Zabbix object / payload.',
     'mapping.status.targetMissing': 'Target загружен из rule, но не найден в Zabbix catalog/options.',
     'mapping.status.targetMissingSummary': 'Zabbix target не найден в catalog/options: это неконсистентная вторая сторона цепочки.',
@@ -947,7 +1030,6 @@ const translations = {
     'mapping.option.chooseLeafMeta': 'Сохранение доступно после выбора конечного leaf/source field.',
     'mapping.option.chooseStructureMeta': 'Сохранение доступно после выбора conversion structure.',
     'mapping.option.chooseTargetMeta': 'Сохранение доступно после выбора совместимого Zabbix target.',
-    'mapping.conditionProfileNotSelected': 'hostProfile = не выбран',
     'mapping.option.modifyStartsWithoutRuleMeta': 'Модификация начинается без выбранного rule.',
     'mapping.option.loadingZabbix': 'Загрузка Zabbix catalog...',
     'mapping.option.loadError': 'Ошибка загрузки: {message}',
@@ -971,9 +1053,6 @@ const translations = {
     'mapping.target.interface': 'Fallback-правило интерфейса',
     'mapping.rules.interfaceAddress': 'Правила выбора адреса интерфейса',
     'mapping.rules.interface': 'Fallback-правила интерфейса',
-    'mapping.pipelineCmdbuild': 'Классы, атрибуты, lookup/reference/domain',
-    'mapping.pipelineRules': 'Профили, regexp, условия, преобразования',
-    'mapping.pipelineZabbix': 'Payload host.create/update/delete',
     'mapping.validationTitle': 'Контроль правил',
     'mapping.validationNotRun': 'Проверка еще не запускалась.',
     'mapping.validationRun': 'Проверить правила',
@@ -981,7 +1060,6 @@ const translations = {
     'mapping.validationOk': 'Критичных расхождений нет. Предупреждений: {warning}.',
     'mapping.validationErrors': 'Ошибок: {error}. Предупреждений: {warning}.',
     'mapping.validationMore': 'Еще замечаний: {count}.',
-    'mapping.diagnosticsDetails': 'Детальная схема связей',
     'zabbix.interfaceProfiles.title': 'Профили Zabbix interfaces[]',
     'zabbix.interfaceProfiles.ruleTitle': 'Правило выбора профиля интерфейса',
     'zabbix.interfaceProfiles.rulesTitle': 'Правила выбора профиля интерфейса',
@@ -1015,25 +1093,25 @@ const translations = {
     'help.dashboard.2': 'События читают последние сообщения из настроенных Kafka topics через backend-адаптер.',
     'help.dashboard.3': 'Количество в событиях означает последние N сообщений; по умолчанию выводятся 5 последних.',
     'help.mapping.title': 'Управление правилами конвертации',
-    'help.mapping.1': 'Страница показывает цепочку CMDBuild -> Conversion Rules -> Zabbix.',
-    'help.mapping.2': 'Режим просмотра показывает выбранную цепочку и скрывает лишние атрибуты классов, другие rule-подблоки и несвязанные элементы списков Zabbix.',
-    'help.mapping.3': 'Снять выделение доступно в режиме просмотра и возвращает обычный обзор без подсветки цепочки.',
-    'help.mapping.4': 'Режим редактирования скрывает нижний просмотр и меняет draft JSON текущей сессии: можно начать с любого узла формы, а зависимые поля фильтруются и подсвечиваются.',
-    'help.mapping.5': 'Действие Модификация правила начинается без автоматически выбранного rule: можно начать с rule, class, field или conversion structure. Связанные списки фильтруются, единственный найденный rule выбирается автоматически, а Сбросить поля возвращает форму к пустым фильтрам. Target, отсутствующий в Zabbix catalog, считается неконсистентным и блокирует сохранение.',
-    'help.mapping.6': 'Действие Удаление правил и классов показывает rules текущего draft JSON деревом по CMDBuild, Zabbix или коллекциям правил. Можно отметить весь класс, атрибут CMDBuild, Zabbix payload field, Zabbix object group или отдельное rule; source classes/class attribute fields очищаются через логический контроль правил конвертации.',
+    'help.mapping.1': 'Выберите действие и профиль мониторинга. Рядом с именем профиля указан класс CMDBuild.',
+    'help.mapping.2': 'Дерево «Правила профиля» показывает правила выбранного профиля из текущего черновика.',
+    'help.mapping.3': 'Группировка меняет представление дерева: по классам и полям CMDBuild, объектам Zabbix или типам правил.',
+    'help.mapping.4': 'При добавлении и изменении дерево доступно только для просмотра. Форма над ним изменяет черновик текущей сессии.',
+    'help.mapping.5': 'Выберите правило для изменения. Его ветка раскроется, а само правило будет выделено. Кнопка «Сбросить поля» снимает выбор. Если объекта нет в каталоге Zabbix, сохранение недоступно.',
+    'help.mapping.6': 'В режиме «Удаление правил» отметьте правила или целые группы. Под деревом проверьте список и подтвердите удаление. Классы и объекты CMDBuild и Zabbix не удаляются.',
     'help.mapping.7': 'Undo и Redo работают с историей изменений текущей сессии, а Save file as сохраняет draft в отдельный JSON-файл с новым rulesVersion без отправки на backend.',
     'help.mapping.8': 'Save file as дополнительно проверяет, что каждый настроенный класс имеет IP или DNS class attribute field, связанный с Zabbix interface rules или hostProfiles[].interfaces.',
-    'help.mapping.9': 'Повторное нажатие на выбранный элемент снимает выделение.',
+    'help.mapping.9': 'Предупреждение «Черновик не применен» означает, что конвертер продолжает использовать опубликованные правила.',
     'help.mapping.10': 'Правила выбора адреса интерфейса выбирают, чем заполнить Zabbix interfaces[]: IP target пишет в interfaces[].ip/useip=1, DNS target пишет в interfaces[].dns/useip=0. Редактор блокирует явное использование IP-атрибута как DNS и DNS/FQDN-атрибута как IP.',
     'help.mapping.11': 'Host profiles описывают два режима: несколько interfaces[] внутри одного Zabbix host или несколько Zabbix hosts из одного CMDB object.',
     'help.mapping.12': 'Внутри host profile профиль Zabbix interfaces[] выбирает тип мониторинга agent/SNMP/IPMI/JMX и параметры interfaces[], а valueField указывает, какой CMDB атрибут станет IP или DNS.',
     'help.mapping.13': 'Source keys webhook могут отличаться от имен CMDBuild attributes; связь задается через cmdbAttribute или cmdbPath и не добавляет скрытые alias в обработку payload.',
-    'help.mapping.14': 'Для lookup выделяется только конкретная связка класса, lookup и значения, например Notebook.zabbixTag.tag1.',
+    'help.mapping.14': 'После смены профиля дерево обновляется и отметки удаления сбрасываются.',
     'help.mapping.15': 'Regex в правилах показывает, по каким class attribute fields выбираются группы, шаблоны, tags и расширенные Zabbix-объекты.',
     'help.mapping.16': 'Domain path вида Класс.{domain:СвязанныйКласс}.Атрибут читает связанные карточки через CMDBuild relations; поля, которые могут вернуть несколько значений, недоступны для скалярных Zabbix structures.',
     'help.mapping.17': 'monitoringSuppressionRules используется, когда атрибуты экземпляра означают осознанный отказ от постановки на мониторинг; create/update пропускаются, delete не блокируется.',
     'help.mapping.18': 'Правило template проверяется по Метаданные Zabbix: конфликт item key, LLD rule key или inventory link подсвечивается красным и блокирует сохранение до исправления templateConflictRules или выбора совместимого template set.',
-    'help.mapping.19': 'Правило всегда связано с выбранным profile. Связь hostProfile показывается как системное условие и добавляется при сохранении; пользователь редактирует только условия объекта.',
+    'help.mapping.19': 'При сохранении правило автоматически получает условие hostProfile. Вручную редактируются только условия объекта.',
     'help.mapping.20': 'Профили мониторинга создаются, изменяются и удаляются в Правила мониторинга -> Профили. После создания выберите профиль в форме правила и назначайте templates/groups/tags отдельными правилами с условиями объекта по полям класса профиля.',
     'help.webhooks.title': 'Настройка webhooks',
     'help.webhooks.1': 'Страница доступна ролям Редактирование правил и Администрирование.',
@@ -1081,7 +1159,6 @@ const translations = {
     'tooltip.mappingMode': 'Технический переключатель режима управления правилами.',
     'tooltip.mappingRunValidation': 'Запускает логический контроль текущих правил против кэшей CMDBuild и Zabbix и показывает компактную сводку.',
     'tooltip.mappingEditAction': 'Переключает действие редактора: добавление, модификация или удаление rules из draft JSON.',
-    'tooltip.mappingClearSelection': 'Снимает выделение цепочки и возвращает обычный обзор.',
     'tooltip.mappingUndo': 'Отменяет последнее изменение draft-правил текущей сессии.',
     'tooltip.mappingRedo': 'Возвращает отмененное изменение draft-правил.',
     'tooltip.mappingSaveAs': 'Сохраняет текущий draft JSON правил с новым rulesVersion без отправки на backend. Вторым файлом формируются только webhook Body/DELETE-инструкции по добавленным и удаленным правилам текущей сессии.',
@@ -1112,7 +1189,7 @@ const translations = {
     'tooltip.mappingDeleteSelectAll': 'Отмечает все rules в режиме удаления.',
     'tooltip.mappingDeleteClear': 'Снимает отметки со всех rules в режиме удаления.',
     'tooltip.mappingDeleteSelected': 'Удаляет отмеченные rules из draft JSON после подтверждения. Классы и class attribute fields остаются на месте.',
-    'tooltip.mappingDeleteView': 'Выбирает дерево удаления: по CMDBuild class/attribute, по Zabbix payload/object group или по коллекциям rules.',
+    'tooltip.mappingDeleteView': 'Группировка правил профиля по CMDBuild, Zabbix или типу правила.',
     'tooltip.webhooksUndo': 'Отменяет последнее изменение выбора операций webhooks в текущей сессии.',
     'tooltip.webhooksRedo': 'Возвращает отмененное изменение выбора операций webhooks.',
     'tooltip.webhooksAnalyze': 'Строит план CMDBuild webhooks по текущим conversion rules и загруженному каталогу CMDBuild.',
@@ -1218,7 +1295,7 @@ const translations = {
     'credentials.username': 'Login',
     'credentials.password': 'Password',
     'credentials.save': 'Remember for session',
-    'mapping.referenceWarning': 'Warning: when iterative attribute requests use reference/domain types, changes in referenced attributes or related domain cards will not update monitoring unless the source object card itself is modified.',
+    'mapping.referenceWarning': 'Changes to a related card do not trigger monitoring. Update the source card to read reference or domain attributes again.',
     'mapping.loadingData': 'loading data',
     'mapping.loadingLightZabbix': 'Loading lightweight Zabbix catalog',
     'mapping.loadingLightZabbixMeta': 'CMDBuild and Conversion Rules are already available; the full Zabbix catalog is not loaded in Conversion Rules Management',
@@ -1382,13 +1459,51 @@ const translations = {
     'nav.events': 'Events',
     'nav.systemAudit': 'Audit',
     'nav.profiles': 'Profiles',
-    'nav.eventRoutes': 'Events',
+    'nav.eventRoutes': 'Event routes',
+    'nav.general': 'General',
+    'general.hosts': 'Zabbix host management',
+    'general.scope': 'This setting applies to every monitoring profile. New hosts always use the profile names. Saving does not trigger a bulk rename.',
+    'general.rename': 'On: the next matching update sends the technical and visible names computed by the profile. With ${Code}, changing a CI code from pc-01 to pc-02 can rename the linked host.',
+    'general.keep': 'Off: existing names are preserved. Other host properties are updated according to the rules.',
+    'general.risk': 'Before enabling, check reports and integrations that use host names. Renaming does not change the hostid binding or interface IP/DNS address.',
+    'control.saved': 'Saved rules',
+    'control.draft': 'Current draft',
+    'control.version': '{source} · Version: {version}',
+    'conditions.scope': 'The profile determines the CI class. Each event is evaluated against the current card. Always adds no further restriction.',
+    'conditions.values': 'Fields and values',
+    'conditions.text': 'Select a field on the left. Type text or ${ on the right to insert an attribute of the same CI. Example: DNSName = ${Code}.company.ru. ${Name|Code} takes the first non-empty value. Equals and not equals ignore case. Empty and filled check only the left field.',
+    'conditions.regex': 'Regex searches for a match; its negative requires no match. Use ^ and $ for a full string and start with (?i) to ignore case. Attribute values are literal: with Code = srv.01 this matches srv.01-DEV1 but not srvX01-DEV1.',
+    'conditions.ip': 'IPv4 address sets',
+    'conditions.formats': 'Either side can be an IP, a range 10.0.0.1-10.0.0.9, a subnet 10.0.0.0/24 or a space/comma-separated list. Use ${Start}-${End} or ${Network}/${Mask}. Masks /255.255.255.0 and /0.0.0.63 mean /24 and /26. Use /0 and /32 for the extremes.',
+    'conditions.sets': 'Equals compares entire sets, ignoring order and duplicates. In requires every address on the left to be on the right. Contains reverses this test. Intersects requires at least one shared address. Not negates the selected test.',
+    'conditions.difference': 'Example: 10.0.0.1,172.16.0.1 intersects 10.0.0.0/8 but is not fully inside it. To exclude even a partial match, use does not intersect.',
+    'conditions.invalid': 'Missing substitutions and invalid addresses yield an unknown result. Negation does not make it true.',
+    'conditions.groups': 'Condition groups: ICMP Ping',
+    'conditions.logic': 'AND requires every condition, OR needs at least one. NOT negates a single condition or group.',
+    'conditions.example': '(Criticality != Critical AND\n IPAddress in 10.0.0.0/8 AND\n IPAddress not in 10.10.0.0/16)\nOR\n(IPAddress in ${MonitoringNetwork} AND\n MonitoringEnabled = 1)',
+    'conditions.result': 'Either group is enough for ICMP Ping. Without any matching template rule the object is not put under monitoring.',
+    'mapping.conditionOperator.ipv4Equals': 'IPv4: equals',
+    'mapping.conditionOperator.ipv4NotEquals': 'IPv4: not equal',
+    'mapping.conditionOperator.ipv4In': 'IPv4: in',
+    'mapping.conditionOperator.ipv4NotIn': 'IPv4: not in',
+    'mapping.conditionOperator.ipv4Contains': 'IPv4: contains',
+    'mapping.conditionOperator.ipv4NotContains': 'IPv4: does not contain',
+    'mapping.conditionOperator.ipv4Intersects': 'IPv4: intersects',
+    'mapping.conditionOperator.ipv4NotIntersects': 'IPv4: does not intersect',
+    'eventRoutes.create': 'Creation',
+    'eventRoutes.update': 'Update',
+    'eventRoutes.delete': 'Deletion',
+    'eventRoutes.reload': 'Reload',
+    'eventRoutes.reloadConfirm': 'Reload rules? All unsaved changes in the shared draft will be lost.',
+    'eventRoutes.readOnly': 'Server settings prevent rule publication. Changes are available only in the draft.',
+    'eventRoutes.unconfirmed': 'Application of the saved routes has not been confirmed: {reason}.',
+    'eventRoutes.savedNotApplied': 'Rules were saved, but application was not confirmed. {details}',
     'eventRoutes.enabled': 'Enabled',
     'eventRoutes.deleteConfirm': 'Delete is enabled globally. A card deletion event may delete the corresponding Zabbix host. Enable delete?',
     'eventRoutes.updateRequired': 'An active profile with createOnUpdateWhenMissing requires the update route.',
     'eventRoutes.routeRequired': 'Active profiles require at least one create or update route.',
     'eventRoutes.missing': 'The route is missing or duplicated. Correct the rules JSON.',
-    'eventRoutes.draftChanged': 'Route changed in the draft; changes are not applied.',
+    'eventRoutes.draftChanged': 'The shared rules draft contains unsaved changes.',
     'eventRoutes.webhooksConfirm': 'Routes were applied. Open the CMDBuild webhook analysis? Changes will not be applied automatically.',
     'eventRoutes.draftConfirm': 'All changes in the shared draft will be published. Changed sections: {sections}. Continue?',
     'eventRoutes.loadFailed': 'Could not load the draft and catalog. Only active routes are shown: {error}',
@@ -1557,9 +1672,17 @@ const translations = {
     'mapping.hostNamingHost': 'Technical name',
     'mapping.hostNamingSame': 'Use the same names',
     'mapping.hostNamingVisible': 'Visible name',
-    'mapping.hostNamingAttribute': 'Class attribute',
-    'mapping.hostNamingFallback': 'Fallback attribute',
-    'mapping.hostNamingInsert': 'Insert attribute',
+    'mapping.namingHelpTitle': 'How Zabbix host names are built',
+    'mapping.namingTechnical': 'The technical name (host) must be unique in Zabbix. It does not replace the host ID (hostid) or set the IP/DNS connection address.',
+    'mapping.namingVisible': 'The visible name (name) appears in the Zabbix interface. “Use the same names” copies the computed technical name.',
+    'mapping.namingOrder': 'Substitution order',
+    'mapping.namingSource': 'Type ${ and select a class attribute. When processing an event, the converter inserts its value from the configuration item. The default is ${Code}.',
+    'mapping.namingFallback': 'Type | before the closing brace for a fallback. Each placeholder takes the first non-empty value from left to right. If none is available, the entire name is invalid.',
+    'mapping.namingResult': 'Text and substitutions are combined. Each name must contain 1 to 128 characters. The technical name allows English letters, digits, spaces, periods, hyphens and underscores.',
+    'mapping.namingExamples': 'Examples',
+    'mapping.namingPattern': 'Pattern',
+    'mapping.namingOutput': 'Result',
+    'mapping.namingEmpty': 'if brlCIName is empty',
     'mapping.renameHosts': 'Rename existing hosts',
     'mapping.hostNamingInvalid': 'Check the name expression and whether its attributes are available.',
     'mapping.cmdbClass': 'CMDBuild class',
@@ -1577,6 +1700,34 @@ const translations = {
     'mapping.insertField': 'Insert field',
     'mapping.insertRegex': 'Insert regex',
     'mapping.priority': 'Priority',
+    'strategy.title': 'Rule selection strategies',
+    'strategy.label': 'Selection strategy',
+    'strategy.firstMatch': 'First match',
+    'strategy.allMatches': 'All matches',
+    'strategy.inherit': 'Inherit: {mode}',
+    'strategy.count': 'Overrides: {count}',
+    'strategy.global': 'Global setting',
+    'strategy.profile': 'Profile override',
+    'strategy.fixed': 'Single result only',
+    'strategy.pending': 'Select a rule type',
+    'strategy.invalid': 'Invalid value',
+    'strategy.templates': 'Zabbix templates',
+    'strategy.hostGroups': 'Host groups',
+    'strategy.tags': 'Tags',
+    'strategy.hostMacros': 'Host macros',
+    'strategy.inventoryFields': 'Inventory',
+    'strategy.maintenances': 'Maintenance',
+    'strategy.valueMaps': 'Value maps',
+    'strategy.proxies': 'Proxy',
+    'strategy.proxyGroups': 'Proxy group',
+    'strategy.interfaceProfiles': 'Interface profile',
+    'strategy.hostStatuses': 'Host status',
+    'strategy.tlsPskModes': 'TLS PSK mode',
+    'strategy.scope': 'Administration → General sets the strategy per rule type. A profile can override it. Single-result types such as host status only allow the first match.',
+    'strategy.order': 'Lower numbers run first: 10 before 20. Ties use file order. Selection stops only for this type and profile.',
+    'strategy.example': 'Example: rules 10 (templates A and B) and 20 (template C) both match. First match selects A and B. All matches selects A, B and C. With no matching templates the host is not created or updated.',
+    'strategy.merge': 'Template conflict rules apply after selection. For duplicate macros, inventory fields and single-value tags, the last value wins.',
+    'strategy.tie': 'Profile “{profile}”, {type}, priority {priority}: {names}. If several match, the first matching rule in file order wins.',
     'mapping.regex': 'Regex',
     'mapping.conditions': 'Match conditions',
     'mapping.conditionReset': 'Reset condition',
@@ -1632,18 +1783,22 @@ const translations = {
     'mapping.resetFields': 'Reset fields',
     'mapping.addRule': 'Add conversion rule',
     'mapping.saveRuleChanges': 'Save rule changes',
+    'mapping.draftWarning': 'Draft not applied',
+    'mapping.profileRules': 'Profile rules',
+    'mapping.toggleRuleGroup': 'Expand or collapse {group}',
+    'mapping.selectRuleForDelete': 'Select {name} for deletion from the draft.',
     'mapping.grouping': 'Grouping',
     'mapping.deleteTreeCmdbuild': 'CMDBuild tree',
     'mapping.deleteTreeZabbix': 'Zabbix tree',
     'mapping.deleteTreeRules': 'Rules tree',
     'mapping.deleteSelectedRules': 'Delete selected rules',
-    'mapping.deleteIntro': 'Deletion changes only the draft JSON: classes, source fields, and CMDBuild/Zabbix objects are not deleted.',
+    'mapping.deleteIntro': 'Only the draft changes. Classes, fields and objects in CMDBuild and Zabbix are not deleted.',
     'mapping.deleteSelectionNone': 'No rules selected for deletion.',
     'mapping.deleteSelectionSummary': 'Selected rules: {count}.',
     'mapping.deleteSelectionMore': 'More rules: {count}.',
     'mapping.delete.noRulesInDraft': 'The draft JSON has no rules that can be deleted in this mode.',
     'mapping.delete.chooseProfile': 'Select a monitoring profile to see its rules.',
-    'mapping.delete.noProfileRules': 'There are no rules to delete for the selected profile.',
+    'mapping.delete.noProfileRules': 'No rules for this profile.',
     'mapping.confirm.deleteRulesTitle': 'Delete selected rules from draft JSON ({count})?',
     'mapping.confirm.deleteRulesKeepSources': 'Classes and class attribute fields will remain in rules so a source used by other rules is not removed.',
     'mapping.confirm.deleteRulesUndo': 'This action can be undone through Undo.',
@@ -1660,10 +1815,10 @@ const translations = {
     'mapping.confirm.saveAnyway': 'Save files despite the errors?',
     'mapping.publish': 'Save and apply',
     'mapping.retryReload': 'Retry apply',
-    'mapping.status.modifyStart': 'Choose a rule to modify or start from a class, field, or conversion structure.',
+    'mapping.status.modifyStart': 'Select a monitoring profile and a rule to edit.',
     'mapping.status.beforeSave': 'Before saving, run logical control of conversion rules: create/update host must receive ipAddress or dnsName.',
-    'mapping.status.actionDelete': 'Choose rules in the delete tree: by CMDBuild class/attribute, Zabbix payload/object group, or rule collections. Classes and class attribute fields are not removed automatically.',
-    'mapping.status.actionModify': 'Start from a rule, class, attribute, or conversion structure. Linked lists will narrow automatically.',
+    'mapping.status.actionDelete': 'Select rules to delete.',
+    'mapping.status.actionModify': 'Only rules for the selected profile are listed.',
     'mapping.status.actionAdd': 'Add a new conversion rule. IP/DNS host binding validation runs immediately after adding.',
     'mapping.status.defaultAction': 'Add or modify a conversion rule.',
     'mapping.status.profileLoadRulesFirst': 'Load conversion rules first.',
@@ -1687,14 +1842,13 @@ const translations = {
     'mapping.status.profileNotCreated': 'Profile was not created: check class, leaf, and name.',
     'mapping.status.profileRequired': 'Select a monitoring profile in the rule form. A rule cannot be created without a profile.',
     'mapping.status.profileClassInvalid': 'The selected hostProfile must determine exactly one CMDBuild class.',
-    'mapping.status.profileScopeContext': 'Profile context: {profile} / CMDBuild class: {className}.',
     'mapping.status.profileScopeConditionField': 'Condition field "{field}" does not belong to the selected hostProfile class.',
     'mapping.status.profileScopeConditionRequired': 'The rule must be linked to the selected hostProfile.',
     'mapping.status.autoSelected': 'Rule selected automatically: {name}.',
     'mapping.status.resetModify': 'Modification fields were reset. Start from a rule, class, attribute, or conversion structure.',
     'mapping.status.resetAdd': 'Form fields were cleared. Choose a leaf field and Zabbix target.',
     'mapping.status.noModifyRule': 'Choose a rule to modify.',
-    'mapping.status.noModifyRuleContext': 'Choose a rule to modify first. The Regex field below belongs to the selected rule condition.',
+    'mapping.status.noModifyRuleContext': 'Choose a rule to edit.',
     'mapping.status.modifyRuleContext': 'Editing: {collection} -> {rule}. {meta}',
     'mapping.status.ruleResetNeeded': 'The form matches the selected rule: change a field or press "Reset fields".',
     'mapping.status.noRuleChanges': 'There are no changes to save: the rule matches the current draft JSON.',
@@ -1798,7 +1952,6 @@ const translations = {
     'mapping.option.chooseLeafMeta': 'Saving is available after choosing the final leaf/source field.',
     'mapping.option.chooseStructureMeta': 'Saving is available after choosing a conversion structure.',
     'mapping.option.chooseTargetMeta': 'Saving is available after choosing a compatible Zabbix target.',
-    'mapping.conditionProfileNotSelected': 'hostProfile = not selected',
     'mapping.option.modifyStartsWithoutRuleMeta': 'Modification starts without a selected rule.',
     'mapping.option.loadingZabbix': 'Loading Zabbix catalog...',
     'mapping.option.loadError': 'Load error: {message}',
@@ -1822,9 +1975,6 @@ const translations = {
     'mapping.target.interface': 'Legacy interface fallback rule',
     'mapping.rules.interfaceAddress': 'Interface address selection rules',
     'mapping.rules.interface': 'Legacy interface fallback rules',
-    'mapping.pipelineCmdbuild': 'Classes, attributes, lookup/reference/domain',
-    'mapping.pipelineRules': 'Profiles, regexps, conditions, transformations',
-    'mapping.pipelineZabbix': 'host.create/update/delete payload',
     'mapping.validationTitle': 'Rule Control',
     'mapping.validationNotRun': 'Validation has not run yet.',
     'mapping.validationRun': 'Validate rules',
@@ -1832,7 +1982,6 @@ const translations = {
     'mapping.validationOk': 'No critical mismatches. Warnings: {warning}.',
     'mapping.validationErrors': 'Errors: {error}. Warnings: {warning}.',
     'mapping.validationMore': 'More issues: {count}.',
-    'mapping.diagnosticsDetails': 'Detailed relationship diagram',
     'zabbix.interfaceProfiles.title': 'Zabbix interfaces[] profiles',
     'zabbix.interfaceProfiles.ruleTitle': 'Interface profile selection rule',
     'zabbix.interfaceProfiles.rulesTitle': 'Interface profile selection rules',
@@ -1866,25 +2015,25 @@ const translations = {
     'help.dashboard.2': 'Events reads the latest messages from configured Kafka topics through the backend adapter.',
     'help.dashboard.3': 'The Events count means the last N messages; by default, the last 5 messages are shown.',
     'help.mapping.title': 'Conversion Rules Management',
-    'help.mapping.1': 'The page shows the CMDBuild -> Conversion Rules -> Zabbix chain.',
-    'help.mapping.2': 'View mode shows the selected chain and hides unrelated class attributes, rule sub-blocks, and Zabbix list items.',
-    'help.mapping.3': 'Clear selection is available in view mode and returns the page to the normal overview.',
-    'help.mapping.4': 'Edit mode hides the lower preview and changes the current session draft JSON: you can start from any form node, while dependent fields are filtered and highlighted.',
-    'help.mapping.5': 'Modify rule starts without an automatically selected rule: you can start from a rule, class, field, or conversion structure. Linked lists are filtered, a single matching rule is selected automatically, and Reset fields returns the form to empty filters. A target missing from the Zabbix catalog is inconsistent and blocks saving.',
-    'help.mapping.6': 'The Delete rule & classes action shows current draft rules as a CMDBuild, Zabbix, or rules tree. You can check a whole class, CMDBuild attribute, Zabbix payload field, Zabbix object group, or a single rule; source classes/class attribute fields are cleaned through Conversion Rules Logical Control.',
+    'help.mapping.1': 'Select an action and a monitoring profile. The CMDBuild class appears next to the profile name.',
+    'help.mapping.2': 'The Profile rules tree shows the selected profile’s rules from the current draft.',
+    'help.mapping.3': 'Group the tree by CMDBuild classes and fields, Zabbix objects or rule types.',
+    'help.mapping.4': 'When adding or editing a rule, the tree is read-only. The form above it updates the session draft.',
+    'help.mapping.5': 'Choose a rule to edit. Its branch opens and the rule is highlighted. Reset fields clears the selection. A target missing from the Zabbix catalog blocks saving.',
+    'help.mapping.6': 'In Delete rules, select individual rules or whole groups. Review the list below the tree and confirm deletion. This does not delete classes or objects in CMDBuild or Zabbix.',
     'help.mapping.7': 'Undo and Redo work with the current session history, and Save file as saves the draft to a separate JSON file with a new rulesVersion without sending it to the backend.',
     'help.mapping.8': 'Save file as also checks that every configured class has an IP or DNS class attribute field linked to Zabbix interface rules or hostProfiles[].interfaces.',
-    'help.mapping.9': 'Clicking the selected item again clears the selection.',
+    'help.mapping.9': 'Draft not applied means the converter still uses the published rules.',
     'help.mapping.10': 'Interface address selection rules choose how to fill Zabbix interfaces[]: the IP target writes interfaces[].ip/useip=1, and the DNS target writes interfaces[].dns/useip=0. The editor blocks explicit IP attributes as DNS and DNS/FQDN attributes as IP.',
     'help.mapping.11': 'Host profiles describe two modes: multiple interfaces[] inside one Zabbix host, or several Zabbix hosts from one CMDB object.',
     'help.mapping.12': 'Inside a host profile, the Zabbix interfaces[] profile selects agent/SNMP/IPMI/JMX monitoring type and interfaces[] parameters, while valueField points to the CMDB attribute used as IP or DNS.',
     'help.mapping.13': 'Webhook source keys may differ from CMDBuild attribute names; the link is declared through cmdbAttribute or cmdbPath and does not add hidden aliases to payload processing.',
-    'help.mapping.14': 'For lookup values, only the exact class + lookup + value link is highlighted, for example Notebook.zabbixTag.tag1.',
+    'help.mapping.14': 'Changing the profile refreshes the tree and clears the deletion selection.',
     'help.mapping.15': 'Regex rules show which class attribute fields select groups, templates, tags, and extended Zabbix objects.',
     'help.mapping.16': 'A domain path such as Class.{domain:RelatedClass}.Attribute reads related cards through CMDBuild relations; fields that may return multiple values are unavailable for scalar Zabbix structures.',
     'help.mapping.17': 'monitoringSuppressionRules is used when instance attributes intentionally block monitoring; create/update are skipped, while delete is not blocked.',
     'help.mapping.18': 'Template rules are checked against Zabbix Metadata: an item key, LLD rule key, or inventory link conflict is marked red and blocks saving until templateConflictRules are fixed or a compatible template set is selected.',
-    'help.mapping.19': 'Every rule is linked to the selected profile. The hostProfile link is displayed as a system condition and is added on save; the operator edits only object conditions.',
+    'help.mapping.19': 'Saving a rule adds the hostProfile condition automatically. Only object conditions are editable.',
     'help.mapping.20': 'Monitoring profiles are created, changed, and deleted in Monitoring rules -> Profiles. After creating a profile, select it in the rule form and assign templates, groups, and tags through separate rules with object conditions on fields of the profile class.',
     'help.webhooks.title': 'Webhook Setup',
     'help.webhooks.1': 'The page is available to the Editor and Administrator roles.',
@@ -1932,7 +2081,6 @@ const translations = {
     'tooltip.mappingMode': 'Technical conversion rule mode switch.',
     'tooltip.mappingRunValidation': 'Runs logical control for current rules against CMDBuild and Zabbix caches and shows a compact summary.',
     'tooltip.mappingEditAction': 'Switches the editor action: add, modify, or delete rules from draft JSON.',
-    'tooltip.mappingClearSelection': 'Clears the highlighted chain and returns the normal overview.',
     'tooltip.mappingUndo': 'Undoes the latest draft-rules change in the current session.',
     'tooltip.mappingRedo': 'Restores the reverted draft-rules change.',
     'tooltip.mappingSaveAs': 'Saves the current draft rules JSON with a new rulesVersion without sending it to the backend. A second file contains only webhook Body/DELETE instructions for rules added or removed in the current session.',
@@ -1963,7 +2111,7 @@ const translations = {
     'tooltip.mappingDeleteSelectAll': 'Checks all rules in delete mode.',
     'tooltip.mappingDeleteClear': 'Clears all rule checks in delete mode.',
     'tooltip.mappingDeleteSelected': 'Deletes checked rules from draft JSON after confirmation. Classes and class attribute fields remain in place.',
-    'tooltip.mappingDeleteView': 'Chooses the delete tree: by CMDBuild class/attribute, by Zabbix payload/object group, or by rule collections.',
+    'tooltip.mappingDeleteView': 'Group profile rules by CMDBuild, Zabbix or rule type.',
     'tooltip.webhooksUndo': 'Undoes the latest webhook operation selection change in the current session.',
     'tooltip.webhooksRedo': 'Restores the reverted webhook operation selection change.',
     'tooltip.webhooksAnalyze': 'Builds the CMDBuild webhook plan from current conversion rules and the loaded CMDBuild catalog.',
@@ -2006,7 +2154,6 @@ const viewDescriptions = {
     events: 'Показывает используемые Kafka-топики и последние сообщения выбранного топика.',
     systemAudit: 'Готовит CMDBuild model для аудита постановки на мониторинг и запускает быстрый read-only аудит расхождений CMDBuild/Zabbix.',
     profiles: 'Создает, изменяет и удаляет monitoring profiles. Профиль задает CMDBuild-класс и адресный leaf для отдельного жизненного цикла Zabbix host.',
-    mapping: 'Показывает цепочку CMDBuild -> conversion rules -> Zabbix. Host profiles показывают fan-out и набор interfaces; Template rules выбирают templates, Tag rules формируют tags. Template conflicts могут удалить template из результата при конфликте item key или inventory field.',
     webhooks: 'Пользоваться этим пунктом не обязательно: можно самостоятельно настроить webhooks в CMDBuild или использовать webhook-файлы, которые сохраняются при сохранении файла конвертации. Здесь можно загрузить текущие CMDBuild webhooks, построить план create/update/delete по rules и явно загрузить выбранные операции в CMDBuild. Отсутствующие payload-поля, необходимые rules, показываются до применения плана. Undo/Redo не откатывают уже выполненную загрузку конфигурации в CMDBuild.',
     cmdbuild: 'Административные операции CMDBuild: массовое изменение lookup-атрибута карточек и просмотр загруженного cache при диагностике.',
     authSettings: 'Управляет режимом авторизации: локальная, MS AD или IdP. В IdP режиме MS AD используется для сопоставления групп с ролями.',
@@ -2020,7 +2167,6 @@ const viewDescriptions = {
     events: 'Shows configured Kafka topics and the latest messages from the selected topic.',
     systemAudit: 'Prepares the CMDBuild model for monitoring audit and runs read-only quick discrepancy checks between CMDBuild and Zabbix.',
     profiles: 'Creates, edits, and deletes monitoring profiles. A profile defines the CMDBuild class and address leaf for a separate Zabbix host lifecycle.',
-    mapping: 'Shows the CMDBuild -> conversion rules -> Zabbix chain. Host profiles show fan-out and interfaces; Template rules select templates; Tag rules create tags.',
     webhooks: 'Using this page is optional: webhooks can be configured manually in CMDBuild, or operators can use the webhook files saved with the conversion rules file. This page loads current CMDBuild webhooks, builds a create/update/delete plan from rules, and explicitly loads selected operations into CMDBuild. Missing payload fields required by rules are shown before applying the plan. Undo/Redo does not roll back configuration already loaded into CMDBuild.',
     cmdbuild: 'CMDBuild administration operations: bulk lookup changes for cards and loaded cache inspection for diagnostics.',
     authSettings: 'Manages authorization mode: local, MS AD, or IdP. In IdP mode, MS AD is used for group-to-role mapping.',
@@ -2070,10 +2216,18 @@ function bindNavigation() {
 
       showView(button.dataset.view);
       if (['profiles', 'mapping'].includes(button.dataset.view) && !state.mappingLoaded) {
-        await loadMapping();
+        await requestMappingLoad(button.dataset.view);
       }
       if (button.dataset.view === 'eventRoutes') {
-        await loadEventRoutes();
+        await runRulesAction('#eventRoutesReload', loadEventRoutes, '#eventRoutesStatus');
+      }
+      if (button.dataset.view === 'general') {
+        await runRulesAction('#generalReload', loadGeneralRules, '#generalStatus');
+      }
+      if (button.dataset.view === 'ruleControl') {
+        $('#controlSource').value = 'saved';
+        $('#controlSource option[value="draft"]').disabled = !state.mappingLoaded || !state.mappingDraftRules;
+        resetRuleControl();
       }
       if (button.dataset.view === 'webhooks' && !state.webhooksLoaded) {
         await loadCmdbuildWebhooks();
@@ -2429,6 +2583,7 @@ function updateLocalizedDynamicUi() {
   }
   if (state.mappingLoaded && state.mappingMode === 'edit') {
     refreshMappingEditorLocalizedControls();
+    renderMappingRuleTree();
     setMappingEditorStatusForDraft(mappingEditorActionStatus());
   }
   if (state.webhooksLoaded) {
@@ -2625,9 +2780,8 @@ function bindForms() {
   bindAction('#refreshDashboard', loadDashboard);
   bindAction('#refreshEvents', loadEvents);
   $('#eventsTopic').addEventListener('change', loadEvents);
-  bindAction('#loadMapping', () => loadMapping({ throwOnError: true }));
-  bindAction('#loadProfiles', () => loadMapping({ throwOnError: true }), { statusSelector: '#profilesActionStatus' });
-  $('#mappingClearSelection').addEventListener('click', () => clearMappingHighlight($('#mapping')));
+  $('#loadMapping').addEventListener('click', () => requestMappingLoad('mapping'));
+  $('#loadProfiles').addEventListener('click', () => requestMappingLoad('profiles'));
   $('#mappingMode').addEventListener('change', updateMappingMode);
   $('#mappingEditAction').addEventListener('change', updateMappingEditorAction);
   $('#mappingModifyRule')?.addEventListener('change', () => {
@@ -2643,13 +2797,11 @@ function bindForms() {
   });
   $('#mappingUndo').addEventListener('click', undoMappingEdit);
   $('#mappingRedo').addEventListener('click', redoMappingEdit);
-  $('#eventRoutesUndo').addEventListener('click', () => { if (canUseRules()) undoMappingEdit(); });
-  $('#eventRoutesRedo').addEventListener('click', () => { if (canUseRules()) redoMappingEdit(); });
-  bindAction('#eventRoutesPublish', publishEventRoutes, { statusSelector: '#eventRoutesStatus', success: false });
-  bindAction('#eventRoutesReload', () => loadEventRoutes({ reload: true }), { statusSelector: '#eventRoutesStatus', success: false });
+  $('#eventRoutesPublish').addEventListener('click', () => runRulesAction('#eventRoutesPublish', () => publishSharedRules('#eventRoutesStatus'), '#eventRoutesStatus'));
+  $('#eventRoutesReload').addEventListener('click', () => runRulesAction('#eventRoutesReload', () => loadEventRoutes({ reload: true }), '#eventRoutesStatus', true));
   bindAction('#mappingSaveAs', saveMappingDraftAsFile, { statusSelector: '#mappingActionStatus' });
-  bindAction('#mappingPublish', publishMappingDraft, { statusSelector: '#mappingActionStatus', success: false });
-  bindAction('#mappingRetryReload', retryMappingRulesReload, { statusSelector: '#mappingActionStatus', success: false });
+  $('#mappingPublish').addEventListener('click', () => runRulesAction('#mappingPublish', publishMappingDraft, '#mappingActionStatus'));
+  $('#mappingRetryReload').addEventListener('click', () => runRulesAction('#mappingRetryReload', retryMappingRulesReload, '#mappingActionStatus'));
   $('#mappingEditTargetType').addEventListener('change', handleMappingEditorStructureChange);
   $('#mappingRuleProfile')?.addEventListener('change', handleMappingRuleProfileChange);
   $('#mappingEditClass').addEventListener('change', handleMappingEditorClassChange);
@@ -2680,27 +2832,31 @@ function bindForms() {
   $('#mappingProfileInterfaceProfile')?.addEventListener('change', updateMappingProfilesPanel);
   $('#mappingProfileCreateOnUpdate')?.addEventListener('change', updateMappingProfilesPanel);
   for (const id of ['mappingHostNamingEnabled', 'mappingHostNamingSame', 'mappingHostNamingHost', 'mappingHostNamingVisible']) {
-    $(`#${id}`).addEventListener('input', updateMappingProfilesPanel);
+    $(`#${id}`).addEventListener('input', updateMappingProfileControls);
   }
-  $('#mappingHostNamingInsert').addEventListener('click', () => {
-    const field = $('#mappingHostNamingAttribute').value;
-    if (!field) return;
-    const fallback = $('#mappingHostNamingFallback').value;
-    const input = !$('#mappingHostNamingSame').checked && state.hostNamingTarget === 'mappingHostNamingVisible'
-      ? $('#mappingHostNamingVisible') : $('#mappingHostNamingHost');
-    input.setRangeText('${' + field + (fallback && fallback !== field ? '|' + fallback : '') + '}', input.selectionStart, input.selectionEnd, 'end');
-    input.focus();
-    updateMappingProfilesPanel();
-  });
+  for (const button of $$('.session-help-button[aria-controls]')) {
+    button.addEventListener('click', () => {
+      hideHelp();
+      const guide = document.getElementById(button.getAttribute('aria-controls'));
+      guide.showModal();
+      guide.scrollTop = 0;
+    });
+  }
   for (const id of ['mappingHostNamingHost', 'mappingHostNamingVisible']) {
-    $(`#${id}`).addEventListener('focus', () => { state.hostNamingTarget = id; });
+    bindAttributeEditor($(`#${id}`), () => mappingHostNamingAttributes(selectedMappingProfileClassName()));
   }
+  $('#generalReload').addEventListener('click', () => runRulesAction('#generalReload', () => loadGeneralRules(true), '#generalStatus', true));
+  $('#generalPublish').addEventListener('click', () => runRulesAction('#generalPublish', () => publishSharedRules('#generalStatus'), '#generalStatus'));
+  $('#generalStrategies').addEventListener('change', changeGeneralStrategy);
+  $('#profileStrategies').addEventListener('change', updateProfileStrategyCount);
   $('#mappingRenameHosts').addEventListener('change', event => {
-    if (!state.mappingDraftRules) return;
+    if (!canUseRules() || !state.mappingLoaded || !state.mappingDraftRules) return;
     const rules = cloneJson(state.mappingDraftRules);
-    rules.renameExistingHosts = event.target.checked;
+    if (event.target.checked && !Object.hasOwn(state.currentRules.content, 'renameExistingHosts')) delete rules.renameExistingHosts;
+    else rules.renameExistingHosts = event.target.checked;
     pushMappingHistory(rules);
     rerenderMappingDraft();
+    showGeneralStatus();
   });
   $('#mappingProfileCreate')?.addEventListener('click', createMappingHostProfile);
   $('#mappingProfileSave')?.addEventListener('click', saveMappingHostProfile);
@@ -2711,7 +2867,7 @@ function bindForms() {
   $('#mappingAddRule').addEventListener('click', applyMappingEditorRule);
   $('#mappingDeleteView')?.addEventListener('change', () => {
     state.mappingDeleteView = $('#mappingDeleteView').value;
-    renderMappingDeleteRules();
+    renderMappingRuleTree();
   });
   $('#mappingDeleteSelectAll').addEventListener('click', () => setMappingDeleteSelection(true));
   $('#mappingDeleteClear').addEventListener('click', () => setMappingDeleteSelection(false));
@@ -2723,6 +2879,7 @@ function bindForms() {
       setMappingDeleteGroupSelection(event.target);
     }
   });
+  $('#controlSource').addEventListener('change', resetRuleControl);
   bindAction('#mappingRunValidation', runMappingValidation, { statusSelector: '#mappingValidationStatus', success: false });
   $('#webhooksUndo')?.addEventListener('click', undoWebhooksEdit);
   $('#webhooksRedo')?.addEventListener('click', redoWebhooksEdit);
@@ -3394,10 +3551,14 @@ function formatEventValue(value) {
 }
 
 async function loadRules(options = {}) {
+  const draft = state.mappingDraftRules;
   const rulesDocument = await api('/api/rules/current');
+  // A background read must never advance the revision of an open draft.
+  if (draft !== state.mappingDraftRules || (state.mappingLoaded && (!options.syncLoadedRuleEditors || mappingDraftDiffersFromActiveRules()))) {
+    return rulesDocument;
+  }
   state.currentRules = rulesDocument;
-  renderRulesSourceStatus('#mappingRulesSourceStatus', rulesDocument);
-  renderRulesSourceStatus('#profilesRulesSourceStatus', rulesDocument);
+  renderRulesSourceStatuses(rulesDocument);
   setSessionIndicator(
     'gitRules',
     'read',
@@ -3431,7 +3592,7 @@ async function loadSessionCaches() {
 
 function renderRulesSourceStatuses(rulesDocument = state.currentRules) {
   const source = state.mappingLoaded ? rulesDocument : null;
-  renderRulesSourceStatus('#mappingRulesSourceStatus', source);
+  $('#mappingDraftWarning').classList.toggle('hidden', !mappingDraftDiffersFromActiveRules());
   renderRulesSourceStatus('#profilesRulesSourceStatus', source);
 }
 
@@ -3521,11 +3682,6 @@ function replaceHistoryEntry(history, index, value) {
 function syncLoadedRuleEditorsFromRulesDocument(rulesDocument) {
   if (state.mappingLoaded && isMappingDraftClean()) {
     initializeMappingDraft(rulesDocument.content ?? {});
-    renderMapping(
-      state.mappingDraftRules,
-      state.mappingZabbixCatalog,
-      state.mappingCmdbuildCatalog
-    );
     updateMappingEditor();
   }
 
@@ -4318,8 +4474,17 @@ function renderAuditEmptyRow(tbody, text) {
   tbody.append(row);
 }
 
+function requestMappingLoad(view) {
+  const button = view === 'profiles' ? '#loadProfiles' : '#loadMapping';
+  return runRulesAction(button, async () => {
+    await loadMapping({ throwOnError: true });
+    setActionStatus($(`#${view}ActionStatus`), '');
+  }, `#${view}ActionStatus`, true);
+}
+
 async function loadMapping(options = {}) {
-  renderMappingLoading();
+  const draft = state.mappingDraftRules;
+  setActionStatus($('#mappingLoadStatus'), t('common.loading'), 'running');
   let rulesDocument;
   let cmdbuildCatalog;
   try {
@@ -4331,16 +4496,16 @@ async function loadMapping(options = {}) {
     rulesDocument = result[1];
     cmdbuildCatalog = result[2];
   } catch (error) {
-    renderMappingLoadError(error);
-    state.mappingLoaded = false;
+    setActionStatus($('#mappingLoadStatus'), `${t('mapping.loadErrorTitle')}: ${error.message}`, 'error');
     if (options.throwOnError) {
       throw error;
     }
     return false;
   }
 
+  setActionStatus($('#mappingLoadStatus'), '');
+  if (draft !== state.mappingDraftRules) return false;
   state.currentRules = rulesDocument;
-  renderRulesSourceStatuses(rulesDocument);
   setSessionIndicator(
     'gitRules',
     'read',
@@ -4349,117 +4514,34 @@ async function loadMapping(options = {}) {
   );
   state.mappingCmdbuildCatalog = cmdbuildCatalog;
   state.mappingZabbixCatalog = null;
+  state.mappingZabbixMetadata = null;
   initializeMappingDraft(rulesDocument.content);
-  renderMapping(state.mappingDraftRules, null, cmdbuildCatalog);
   state.mappingLoaded = true;
+  renderRulesSourceStatuses(rulesDocument);
   updateMappingEditor();
-  window.setTimeout(() => loadMappingZabbix(), 200);
+  window.setTimeout(() => loadMappingZabbix(rulesDocument), 200);
   return { rulesDocument, cmdbuildCatalog };
 }
 
-async function loadMappingZabbix() {
-  const zabbixContainer = $('#mappingZabbix');
+async function loadMappingZabbix(document) {
+  if (state.currentRules !== document) return;
   try {
     const [zabbixCatalog, zabbixMetadata] = await Promise.all([
       api('/api/zabbix/catalog/mapping'),
       api('/api/zabbix/metadata')
     ]);
+    if (state.currentRules !== document) return;
     zabbixCatalog.templateCompatibility ??= { conflicts: zabbixMetadata.conflicts ?? [] };
     state.mappingZabbixCatalog = zabbixCatalog;
     state.mappingZabbixMetadata = zabbixMetadata;
-    const rules = currentMappingRules();
-    window.setTimeout(() => {
-      renderMappingColumn(zabbixContainer, 'Zabbix', () => renderMappingZabbix(zabbixContainer, rules, zabbixCatalog));
-      updateMappingEditor();
-      refreshMappingSelection($('#mapping'));
-    }, 0);
+    // Only refresh catalog-dependent choices, not a rule already being edited.
+    populateMappingEditorStructures();
+    populateMappingEditorTargets();
+    populateMappingProfileInterfaceProfiles();
+    updateMappingEditorFormState();
   } catch (error) {
-    renderMappingColumn(zabbixContainer, 'Zabbix', () => {
-      throw error;
-    });
-  }
-}
-
-function renderMappingLoading() {
-  const loadingNode = label => mappingNode({
-    label,
-    meta: t('mapping.loadingData'),
-    level: 1,
-    kind: 'rule'
-  });
-  for (const [container, title] of [
-    [$('#mappingCmdbuild'), 'CMDBuild'],
-    [$('#mappingRules'), 'Conversion Rules'],
-    [$('#mappingZabbix'), 'Zabbix']
-  ]) {
-    clear(container);
-    appendMappingSection(container, title, [loadingNode(t('common.loading'))]);
-  }
-}
-
-function renderMappingLoadError(error) {
-  const message = error.message ?? String(error);
-  for (const [container, title] of [
-    [$('#mappingCmdbuild'), 'CMDBuild load error'],
-    [$('#mappingRules'), 'Conversion Rules load error'],
-    [$('#mappingZabbix'), 'Zabbix load skipped']
-  ]) {
-    clear(container);
-    appendMappingSection(container, title, [
-      mappingNode({
-        label: t('mapping.loadErrorTitle'),
-        meta: message,
-        level: 1,
-        kind: 'rule',
-        status: 'error',
-        help: t('mapping.loadErrorHelp')
-      })
-    ], { status: 'error' });
-  }
-}
-
-function renderMapping(rules, zabbixCatalog, cmdbuildCatalog) {
-  const cmdbuildContainer = $('#mappingCmdbuild');
-  const rulesContainer = $('#mappingRules');
-  const zabbixContainer = $('#mappingZabbix');
-
-  renderMappingColumn(cmdbuildContainer, 'CMDBuild', () => renderMappingCmdbuild(cmdbuildContainer, rules, cmdbuildCatalog));
-  renderMappingColumn(rulesContainer, 'Conversion Rules', () => renderMappingRules(rulesContainer, rules, cmdbuildCatalog));
-  updateMappingEditorControls();
-  clear(zabbixContainer);
-  appendMappingSection(zabbixContainer, 'Zabbix', [
-    mappingNode({
-      label: t('mapping.loadingLightZabbix'),
-      meta: t('mapping.loadingLightZabbixMeta'),
-      level: 1,
-      kind: 'zabbix'
-    })
-  ]);
-  if (zabbixCatalog) {
-    window.setTimeout(() => {
-      renderMappingColumn(zabbixContainer, 'Zabbix', () => renderMappingZabbix(zabbixContainer, rules, zabbixCatalog));
-      refreshMappingSelection($('#mapping'));
-    }, 0);
-  }
-  updateMappingSectionVisibility($('#mapping'));
-}
-
-function renderMappingColumn(container, name, render) {
-  try {
-    render();
-  } catch (error) {
-    console.error(`Conversion rules render failed for ${name}`, error);
-    clear(container);
-    appendMappingSection(container, `${name} render error`, [
-      mappingNode({
-        label: 'Ошибка отрисовки',
-        meta: error.message ?? String(error),
-        level: 1,
-        kind: 'rule',
-        status: 'error',
-        help: `Колонка "${name}" не отрисовалась из-за клиентской ошибки. Остальные колонки управления правилами конвертации продолжают работать.`
-      })
-    ], { status: 'error' });
+    if (state.currentRules !== document) return;
+    setActionStatus($('#mappingLoadStatus'), `Zabbix: ${error.message}`, 'error');
   }
 }
 
@@ -4510,9 +4592,7 @@ function undoMappingEdit() {
     return;
   }
 
-  state.mappingHistoryIndex -= 1;
-  state.mappingDraftRules = cloneJson(state.mappingHistory[state.mappingHistoryIndex]);
-  rerenderMappingDraft(t('mapping.status.undoDone'));
+  restoreMappingHistory(-1, t('mapping.status.undoDone'));
 }
 
 function redoMappingEdit() {
@@ -4520,22 +4600,187 @@ function redoMappingEdit() {
     return;
   }
 
-  state.mappingHistoryIndex += 1;
+  restoreMappingHistory(1, t('mapping.status.redoDone'));
+}
+
+function restoreMappingHistory(delta, message) {
+  const previous = selectedMappingHostProfile();
+  state.mappingHistoryIndex += delta;
   state.mappingDraftRules = cloneJson(state.mappingHistory[state.mappingHistoryIndex]);
-  rerenderMappingDraft(t('mapping.status.redoDone'));
+  const profile = selectedMappingHostProfile();
+  if (state.mappingProfileSelectedName && !jsonEqual(previous, profile)) {
+    if (profile) loadMappingHostProfileIntoForm(profile.name);
+    else resetMappingProfileForm({ silent: true });
+  }
+  rerenderMappingDraft(message);
 }
 
 function rerenderMappingDraft(message = '') {
-  renderMapping(state.mappingDraftRules, state.mappingZabbixCatalog, state.mappingCmdbuildCatalog);
   renderRulesSourceStatuses();
   updateMappingEditor(message);
 }
 
-function renderEventRoutes(readOnlyRoutes = null) {
+// Both screens publish the same draft. Recompute availability after runUiAction
+// restores the button, since saving or reloading can make the draft clean.
+async function runRulesAction(selector, action, statusSelector, reload = false) {
+  if (state.rulesActionPending) return;
+  if (reload && mappingDraftDiffersFromActiveRules() && !window.confirm(t('eventRoutes.reloadConfirm'))) return;
+  state.rulesActionPending = true;
+  try {
+    updateRulesActions();
+    await runUiAction($(selector), action, { statusSelector, success: false });
+  } finally {
+    state.rulesActionPending = false;
+    updateRulesActions();
+    if (statusSelector !== '#generalStatus') showGeneralStatus();
+    if (statusSelector !== '#eventRoutesStatus') showEventRoutesStatus();
+  }
+}
+
+function updateRulesActions() {
+  const editable = canUseRules();
+  const hasDraft = editable && state.mappingLoaded && Boolean(state.mappingDraftRules);
+  const publishEnabled = state.currentRules?.publishEnabled === true;
+  const busy = state.rulesActionPending;
+  $('#loadMapping').disabled = busy;
+  $('#loadProfiles').disabled = busy;
+  $('#mappingUndo').disabled = busy || !hasDraft || state.mappingHistoryIndex <= 0;
+  $('#mappingRedo').disabled = busy || !hasDraft || state.mappingHistoryIndex >= state.mappingHistory.length - 1;
+  $('#mappingProfilesPanel').inert = busy;
+  $('#mappingEditor').inert = busy;
+  $('#controlSource option[value="draft"]').disabled = !hasDraft;
+  $('#mappingPublish').disabled = busy || !hasDraft || !publishEnabled;
+  $('#mappingRetryReload').disabled = busy || !state.mappingReloadPending || !publishEnabled;
+  $('#eventRoutesPublish').hidden = !editable;
+  const cannotPublish = busy || !hasDraft || !publishEnabled || !mappingDraftDiffersFromActiveRules();
+  for (const view of ['general', 'eventRoutes']) {
+    $(`#${view}Publish`).disabled = cannotPublish;
+    $(`#${view}WriteNotice`).hidden = !hasDraft || publishEnabled;
+    $(`#${view}Reload`).disabled = busy;
+  }
+  $('#mappingRenameHosts').checked = state.mappingDraftRules?.renameExistingHosts !== false;
+  $('#mappingRenameHosts').disabled = busy || !hasDraft;
+  renderGeneralStrategies(busy || !hasDraft);
+  renderEventRoutes();
+}
+
+function strategyLabel(mode) {
+  return t('strategy.' + (['firstMatch', 'allMatches'].includes(mode) ? mode : 'invalid'));
+}
+
+function strategyControl(container, type, value, inherited) {
+  let select = container.querySelector(`[data-strategy="${type.key}"]`);
+  if (!select) {
+    const label = document.createElement('label');
+    select = document.createElement('select');
+    select.dataset.strategy = type.key;
+    label.append(el('span', '', ''), select);
+    container.append(label);
+  }
+  select.previousElementSibling.textContent = t('strategy.' + type.key);
+  const choices = type.single ? ['firstMatch'] : ['allMatches', 'firstMatch'];
+  if (inherited && !type.single) choices.unshift('');
+  if (!choices.includes(value)) choices.push(value);
+  select.replaceChildren(...choices.map(mode => new Option(
+    mode === '' ? tf('strategy.inherit', { mode: inherited }) : strategyLabel(mode), mode
+  )));
+  select.value = value;
+  return select;
+}
+
+function renderGeneralStrategies(disabled) {
+  const rules = currentMappingRules();
+  for (const type of strategyTypes) {
+    const mode = resolveStrategy(rules, null, type.key);
+    strategyControl($('#generalStrategies'), type, mode).disabled = disabled || type.single;
+  }
+}
+
+function changeGeneralStrategy(event) {
+  const select = event.target;
+  if (select.disabled || !canUseRules() || !state.mappingDraftRules) return;
+  const key = select.dataset.strategy;
+  const rules = cloneJson(state.mappingDraftRules);
+  rules.selectionStrategies ??= {};
+  const original = state.currentRules?.content?.selectionStrategies;
+  if (select.value === 'allMatches' && !Object.hasOwn(original ?? {}, key)) {
+    delete rules.selectionStrategies[key];
+    if (!Object.keys(rules.selectionStrategies).length && !original) delete rules.selectionStrategies;
+  } else {
+    rules.selectionStrategies[key] = select.value;
+  }
+  pushMappingHistory(rules);
+  rerenderMappingDraft();
+  showGeneralStatus();
+}
+
+function renderProfileStrategies(reset = false) {
+  const profile = selectedMappingHostProfile();
+  const rules = currentMappingRules();
+  const container = $('#profileStrategies');
+  const snapshot = JSON.stringify([profile?.name, profile?.selectionStrategies]);
+  // Keep unsaved overrides when another profile form control refreshes the options.
+  const keep = !reset && container.dataset.snapshot === snapshot;
+  const previous = keep ? readProfileStrategies() : profile?.selectionStrategies;
+  const renderKey = JSON.stringify([snapshot, rules.selectionStrategies, state.language, Boolean(state.mappingDraftRules)]);
+  if (keep && container.dataset.renderKey === renderKey) return;
+  container.dataset.snapshot = snapshot;
+  container.dataset.renderKey = renderKey;
+  for (const type of strategyTypes) {
+    if (type.single) continue;
+    const inherited = strategyLabel(resolveStrategy(rules, null, type.key));
+    const select = strategyControl(container, type, previous?.[type.key] ?? '', inherited);
+    select.disabled = !state.mappingDraftRules;
+  }
+  updateProfileStrategyCount();
+}
+
+function readProfileStrategies() {
+  return Object.fromEntries($$('#profileStrategies select').filter(select => select.value)
+    .map(select => [select.dataset.strategy, select.value]));
+}
+
+function updateProfileStrategyCount() {
+  $('#profileStrategyCount').textContent = tf('strategy.count', { count: Object.keys(readProfileStrategies()).length });
+}
+
+function saveProfileStrategies(profile) {
+  const overrides = readProfileStrategies();
+  for (const type of strategyTypes) {
+    if (!type.single && profile.selectionStrategies) delete profile.selectionStrategies[type.key];
+  }
+  const values = { ...profile.selectionStrategies, ...overrides };
+  if (Object.keys(values).length) profile.selectionStrategies = values;
+  else delete profile.selectionStrategies;
+}
+
+function updateRuleStrategy() {
+  const output = $('#ruleStrategy');
+  const type = strategyTypes.find(type => type.key === $('#mappingEditTargetType').value);
+  const profile = selectedMappingRuleProfile();
+  if (!type || !profile) {
+    output.textContent = type ? t('mapping.option.chooseRuleProfile') : t('strategy.pending');
+    return;
+  }
+  const origin = type.single ? 'fixed' : profile.selectionStrategies?.[type.key] ? 'profile' : 'global';
+  const mode = resolveStrategy(currentMappingRules(), profile, type.key);
+  output.replaceChildren(el('strong', '', strategyLabel(mode)), el('small', '', t('strategy.' + origin)));
+}
+
+function showGeneralStatus() {
+  setActionStatus($('#generalStatus'), mappingDraftDiffersFromActiveRules() ? t('eventRoutes.draftChanged') : '');
+}
+
+async function loadGeneralRules(reload = false) {
+  if (reload || !state.mappingLoaded) await loadMapping({ throwOnError: true });
+  showGeneralStatus();
+}
+
+function renderEventRoutes() {
   const container = $('#eventRoutesList');
   if (!container) return;
-  const rules = state.mappingDraftRules;
-  const routes = readOnlyRoutes ?? ['create', 'update', 'delete'].map(eventType => {
+  const rules = canUseRules() && state.mappingLoaded ? state.mappingDraftRules : null;
+  const routes = !rules ? state.activeEventRoutes?.routes ?? [] : ['create', 'update', 'delete'].map(eventType => {
     const matches = (rules?.eventRoutingRules ?? []).filter(route => String(route.eventType ?? '').toLowerCase() === eventType);
     return { eventType, present: matches.length === 1, enabled: matches.length === 1 && matches[0].publish !== false, method: matches[0]?.method ?? '' };
   });
@@ -4544,12 +4789,12 @@ function renderEventRoutes(readOnlyRoutes = null) {
     const eventCell = document.createElement('td');
     const methodCell = document.createElement('td');
     const controlCell = document.createElement('td');
-    eventCell.textContent = route.eventType;
+    eventCell.textContent = t(`eventRoutes.${route.eventType}`);
     methodCell.textContent = route.method || '-';
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.checked = route.enabled;
-    checkbox.disabled = !canUseRules() || !rules || !route.present || Boolean(readOnlyRoutes);
+    checkbox.disabled = state.rulesActionPending || !rules || !route.present;
     checkbox.setAttribute('aria-label', `${route.eventType} -> ${route.method || '-'}`);
     checkbox.addEventListener('change', () => changeEventRoute(route.eventType, checkbox.checked));
     controlCell.append(checkbox);
@@ -4557,40 +4802,25 @@ function renderEventRoutes(readOnlyRoutes = null) {
     row.append(eventCell, methodCell, controlCell);
     return row;
   }));
-  const editable = canUseRules();
-  for (const id of ['eventRoutesUndo', 'eventRoutesRedo', 'eventRoutesPublish']) $(`#${id}`).hidden = !editable;
-  $('#eventRoutesUndo').disabled = !editable || !rules || state.mappingHistoryIndex <= 0;
-  $('#eventRoutesRedo').disabled = !editable || !rules || state.mappingHistoryIndex >= state.mappingHistory.length - 1;
-  $('#eventRoutesPublish').disabled = !editable || !rules || !state.currentRules?.publishEnabled;
+}
+
+function showEventRoutesStatus() {
+  const application = state.activeEventRoutes?.application;
+  const messages = [];
+  if (canUseRules() && mappingDraftDiffersFromActiveRules()) messages.push(t('eventRoutes.draftChanged'));
+  if (application && !application.applied) {
+    messages.push(tf('eventRoutes.unconfirmed', { reason: application.reason || 'rules_status_unavailable' }));
+  }
+  setActionStatus($('#eventRoutesStatus'), messages.join(' '), application && !application.applied ? 'warning' : 'info');
 }
 
 async function loadEventRoutes({ reload = false } = {}) {
-  try {
-    if (canUseRules() && state.mappingLoaded && !reload) {
-      const active = await api('/api/rules/event-routes');
-      renderEventRoutes();
-      setActionStatus($('#eventRoutesStatus'), active.application?.applied ? '' : `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, active.application?.applied ? 'info' : 'warning');
-      return;
-    }
-    if (canUseRules() && reload && state.mappingLoaded && JSON.stringify(state.mappingDraftRules) !== JSON.stringify(state.currentRules?.content)
-      && !window.confirm('Есть несохранённые изменения общего draft. Загрузить правила и потерять эти изменения?')) return;
-    const active = await api('/api/rules/event-routes');
-    if (!canUseRules()) {
-      renderEventRoutes(active.routes);
-      setActionStatus($('#eventRoutesStatus'), active.application?.applied ? '' : `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, active.application?.applied ? 'info' : 'warning');
-      return;
-    }
-    const loaded = await loadMapping();
-    if (!loaded) {
-      renderEventRoutes(active.routes);
-      setActionStatus($('#eventRoutesStatus'), tf('eventRoutes.loadFailed', { error: $('#mappingCmdbuild')?.textContent ?? '' }), 'error');
-      return;
-    }
-    renderEventRoutes();
-    setActionStatus($('#eventRoutesStatus'), active.application?.applied ? '' : `Применение сохранённых маршрутов не подтверждено: ${active.application?.reason || 'rules_status_unavailable'}`, active.application?.applied ? 'info' : 'warning');
-  } catch (error) {
-    setActionStatus($('#eventRoutesStatus'), error.message, 'error');
+  state.activeEventRoutes = await api('/api/rules/event-routes');
+  if (canUseRules() && (reload || !state.mappingLoaded) && !await loadMapping()) {
+    setActionStatus($('#eventRoutesStatus'), tf('eventRoutes.loadFailed', { error: $('#mappingLoadStatus')?.textContent ?? '' }), 'error');
+    return;
   }
+  showEventRoutesStatus();
 }
 
 function changeEventRoute(eventType, enabled) {
@@ -4599,7 +4829,10 @@ function changeEventRoute(eventType, enabled) {
   const matches = (rules.eventRoutingRules ?? []).filter(route => String(route.eventType ?? '').toLowerCase() === eventType);
   if (matches.length !== 1) { renderEventRoutes(); return; }
   if (eventType === 'delete' && enabled && !window.confirm(t('eventRoutes.deleteConfirm'))) { renderEventRoutes(); return; }
-  matches[0].publish = enabled;
+  // An omitted publish flag means enabled. Toggling back must not add a JSON change.
+  const original = state.currentRules?.content?.eventRoutingRules?.find(route => String(route.eventType).toLowerCase() === eventType);
+  if (enabled && original && !Object.hasOwn(original, 'publish')) delete matches[0].publish;
+  else matches[0].publish = enabled;
   const activeProfiles = (rules.hostProfiles ?? []).filter(profile => profile.enabled !== false);
   const routeEnabled = name => (rules.eventRoutingRules ?? []).some(route => String(route.eventType ?? '').toLowerCase() === name && route.publish !== false);
   let error = '';
@@ -4612,25 +4845,33 @@ function changeEventRoute(eventType, enabled) {
   }
   pushMappingHistory(rules);
   rerenderMappingDraft();
-  setActionStatus($('#eventRoutesStatus'), t('eventRoutes.draftChanged'), 'info');
+  showEventRoutesStatus();
 }
 
-async function publishEventRoutes() {
+async function publishSharedRules(statusSelector) {
+  const status = $(statusSelector);
   const before = JSON.stringify(state.currentRules?.content?.eventRoutingRules ?? []);
   const current = state.currentRules?.content ?? {};
   const draft = state.mappingDraftRules ?? {};
   const sections = [...new Set([...Object.keys(current), ...Object.keys(draft)])].filter(key => !jsonEqual(current[key], draft[key]));
   if (sections.length && !window.confirm(tf('eventRoutes.draftConfirm', { sections: sections.join(', ') }))) {
-    setActionStatus($('#eventRoutesStatus'), t('eventRoutes.cancelled'), 'warning');
+    setActionStatus(status, t('eventRoutes.cancelled'), 'warning');
     return null;
   }
   const result = await publishMappingDraft();
   if (result?.cancelled) {
-    setActionStatus($('#eventRoutesStatus'), t('eventRoutes.cancelled'), 'warning');
+    setActionStatus(status, t('eventRoutes.cancelled'), 'warning');
     return null;
   }
-  setActionStatus($('#eventRoutesStatus'), $('#mappingActionStatus').textContent, result?.applied ? 'success' : 'warning');
-  renderEventRoutes();
+  const message = $('#mappingActionStatus').textContent;
+  if (!result) {
+    if (state.currentRules?.publishEnabled) setActionStatus(status, message, 'error');
+    else setActionStatus(status, t('eventRoutes.draftChanged'));
+    return null;
+  }
+  state.activeEventRoutes = { application: { applied: result.applied, reason: result.converterStatus?.reason } };
+  setActionStatus(status, result.applied ? message : tf('eventRoutes.savedNotApplied', { details: message }),
+    result.applied ? 'success' : 'warning');
   if (result?.applied && before !== JSON.stringify(state.currentRules?.content?.eventRoutingRules ?? [])
       && window.confirm(t('eventRoutes.webhooksConfirm'))) {
     showView('webhooks');
@@ -4656,12 +4897,12 @@ async function loadCmdbuildWebhooks() {
 
 async function analyzeCmdbuildWebhooks() {
   await loadRuntimeCapabilities();
-  state.currentRules = await api('/api/rules/current');
+  const saved = await api('/api/rules/current');
   setSessionIndicator(
     'gitRules',
     'read',
-    state.currentRules.source === 'active' ? 'sessionTraffic.readActive' : state.currentRules.source === 'git' ? 'sessionTraffic.readGit' : 'sessionTraffic.readDisk',
-    rulesVersionLabel(state.currentRules)
+    saved.source === 'active' ? 'sessionTraffic.readActive' : saved.source === 'git' ? 'sessionTraffic.readGit' : 'sessionTraffic.readDisk',
+    rulesVersionLabel(saved)
   );
   if (!state.webhooksLoaded) {
     const result = await api('/api/cmdbuild/webhooks');
@@ -4672,11 +4913,11 @@ async function analyzeCmdbuildWebhooks() {
   state.webhooksCmdbuildCatalog = await api('/api/cmdbuild/catalog');
 
   state.webhooksRequirements = buildWebhookRequirements(
-    state.currentRules.content ?? {},
+    saved.content ?? {},
     state.webhooksCmdbuildCatalog ?? {}
   );
   const operations = buildCmdbuildWebhookOperations(
-    state.currentRules.content ?? {},
+    saved.content ?? {},
     state.webhooksCmdbuildCatalog ?? {},
     state.webhooksCurrent
   );
@@ -5494,289 +5735,6 @@ function clearCmdbuildWebhookPlan() {
   }
 }
 
-function webhookPlaceholderPrefixMatchesClass(prefix, className) {
-  return String(prefix ?? '').trim() !== ''
-    && (normalizeToken(prefix) === 'card' || normalizeToken(prefix) === normalizeToken(className));
-}
-
-function cmdbuildPlaceholderPrefixForClass(className) {
-  return 'card';
-}
-
-function webhookBodyForClassEventCmdb(rules, cmdbuildCatalog, className, event, prefix, baseBody = {}) {
-  const catalogClass = findCatalogClass(cmdbuildCatalog ?? {}, className);
-  const attributes = catalogAttributesForClass(cmdbuildCatalog ?? {}, catalogClass ?? className);
-  const usedFields = webhookSourceFieldsForClass(rules, className);
-  const body = {
-    ...plainObjectOrEmpty(baseBody),
-    source: 'cmdbuild',
-    eventType: event.eventType,
-    cmdbuildEvent: event.cmdbuildEvent,
-    className
-  };
-
-  for (const [fieldKey, field] of Object.entries(rules.source?.fields ?? {})) {
-    const bodyKey = webhookBodyKeyForField(fieldKey, field);
-    if (!bodyKey) {
-      continue;
-    }
-    if (field.cmdbPath) {
-      removeWebhookBodyAliasFields(body, bodyKey, fieldKey, field);
-    } else if (webhookBodyHasField(body, fieldKey, field)) {
-      continue;
-    }
-    if (!webhookSourceFieldIsUsed(usedFields, fieldKey) && !field.required) {
-      continue;
-    }
-    if (field.cmdbPath && !cmdbPathRootAppliesToClass(field.cmdbPath, className, cmdbuildCatalog, rules)) {
-      continue;
-    }
-
-    const value = webhookBodyValueForFieldCmdb(className, event, attributes, fieldKey, field, prefix);
-    if (value !== undefined) {
-      body[bodyKey] = value;
-    }
-  }
-
-  return body;
-}
-
-function removeWebhookBodyAliasFields(body, bodyKey, fieldKey, field) {
-  const candidates = uniqueTokens([
-    fieldKey,
-    canonicalSourceField(fieldKey),
-    ...sourceFieldSources(field),
-    ...sourceFieldCatalogSources(field)
-  ].filter(Boolean));
-  for (const key of Object.keys(plainObjectOrEmpty(body))) {
-    if (equalsIgnoreCase(key, bodyKey)) {
-      continue;
-    }
-    if (candidates.some(candidate => equalsIgnoreCase(key, candidate) || normalizeToken(key) === normalizeToken(candidate))) {
-      delete body[key];
-    }
-  }
-}
-
-function webhookSourceFieldsForClass(rules, className) {
-  const fields = new Set(['entityId', 'code', 'className', 'eventType'].map(normalizeToken));
-  for (const [fieldKey, field] of Object.entries(rules.source?.fields ?? {})) {
-    if (field.required) {
-      fields.add(normalizeToken(fieldKey));
-      fields.add(normalizeToken(canonicalSourceField(fieldKey)));
-    }
-  }
-
-  addWebhookSourceFields(fields, sourceFieldsFromSerializedValue(rules.t4Templates ?? {}));
-  addWebhookSourceFields(fields, sourceFieldsFromSerializedValue(rules.normalization ?? {}));
-  for (const collection of mappingRuleCollections()) {
-    for (const rule of asArray(rules[collection.key])) {
-      addWebhookSourceFields(fields, sourceFieldsForClassScopedRule(rule, className));
-    }
-  }
-
-  return fields;
-}
-
-function addWebhookSourceFields(target, fields) {
-  for (const field of fields) {
-    target.add(normalizeToken(field));
-    target.add(normalizeToken(canonicalSourceField(field)));
-  }
-}
-
-function webhookSourceFieldIsUsed(fields, fieldKey) {
-  return fields.has(normalizeToken(fieldKey)) || fields.has(normalizeToken(canonicalSourceField(fieldKey)));
-}
-
-function webhookBodyHasField(body, fieldKey, field) {
-  const candidates = uniqueTokens([
-    webhookBodyKeyForField(fieldKey, field),
-    fieldKey,
-    canonicalSourceField(fieldKey),
-    ...sourceFieldSources(field),
-    ...sourceFieldCatalogSources(field)
-  ].filter(Boolean));
-  const existingKeys = Object.keys(plainObjectOrEmpty(body));
-  return candidates.some(candidate => existingKeys.some(key =>
-    equalsIgnoreCase(key, candidate) || normalizeToken(key) === normalizeToken(candidate)));
-}
-
-function webhookRuleAppliesToClass(rule, className) {
-  return ruleMayApplyToClass(rule, className, { normalize: normalizeToken });
-}
-
-function cmdbPathRootAppliesToClass(cmdbPath, className, cmdbuildCatalog, rules) {
-  const segments = String(cmdbPath ?? '').split('.').map(segment => segment.trim()).filter(Boolean);
-  if (segments.length < 2) {
-    return true;
-  }
-
-  const root = segments[0];
-  if (!root || root.toLowerCase().startsWith('{domain:')) {
-    return true;
-  }
-
-  const knownClass = findCatalogClass(cmdbuildCatalog ?? {}, root)
-    || asArray(rules.source?.entityClasses).some(item => normalizeClassName(item) === normalizeClassName(root));
-  return !knownClass || normalizeClassName(root) === normalizeClassName(className);
-}
-
-function sourceFieldsFromSerializedValue(value) {
-  return sourceFieldsForRule({ serializedValue: value });
-}
-
-function sourceFieldsForClassScopedRule(value, className) {
-  const result = [];
-  collectSourceFieldsForClassScopedNode(value, className, true, result);
-  return uniqueTokens(result.map(canonicalSourceField));
-}
-
-function collectSourceFieldsForClassScopedNode(value, className, parentApplies, result) {
-  if (Array.isArray(value)) {
-    value.forEach(item => collectSourceFieldsForClassScopedNode(item, className, parentApplies, result));
-    return result;
-  }
-  if (typeof value === 'string') {
-    result.push(...sourceFieldsFromTemplateText(value));
-    return result;
-  }
-  if (!value || typeof value !== 'object') {
-    return result;
-  }
-
-  const applies = parentApplies && webhookRuleAppliesToClass(value, className);
-  if (!applies) {
-    return result;
-  }
-
-  result.push(...sourceFieldsForRuleOwnScope(value));
-  for (const [key, item] of Object.entries(value)) {
-    if (key === 'when') {
-      continue;
-    }
-    collectSourceFieldsForClassScopedNode(item, className, applies, result);
-  }
-  return result;
-}
-
-function sourceFieldsForRuleOwnScope(rule = {}) {
-  const fields = [
-    ...conditionFields(rule.when),
-    rule.field,
-    rule.valueField,
-    rule.sourceField,
-    rule.fieldName
-  ].filter(Boolean);
-
-  for (const [key, value] of Object.entries(rule)) {
-    if (key === 'when') {
-      continue;
-    }
-    if (typeof value === 'string') {
-      fields.push(...sourceFieldsFromTemplateText(value));
-    } else if (Array.isArray(value)) {
-      for (const item of value) {
-        if (typeof item === 'string') {
-          fields.push(...sourceFieldsFromTemplateText(item));
-        }
-      }
-    }
-  }
-
-  return uniqueTokens(fields.map(canonicalSourceField));
-}
-
-function sourceFieldsFromTemplateText(text) {
-  const fields = [];
-  const serialized = String(text ?? '');
-  for (const match of serialized.matchAll(/Model\.Source\(["']([^"']+)["']\)/g)) {
-    fields.push(match[1]);
-  }
-  for (const match of serialized.matchAll(/Model\.Field\(["']([^"']+)["']\)/g)) {
-    fields.push(match[1]);
-  }
-  for (const match of serialized.matchAll(/Model\.([A-Za-z0-9_]+)/g)) {
-    if (!['Source', 'Field'].includes(match[1])) {
-      fields.push(match[1]);
-    }
-  }
-  return uniqueTokens(fields);
-}
-
-function sourceFieldNamesFromObject(value, result = []) {
-  if (Array.isArray(value)) {
-    value.forEach(item => sourceFieldNamesFromObject(item, result));
-    return result;
-  }
-  if (!value || typeof value !== 'object') {
-    return result;
-  }
-
-  for (const [key, item] of Object.entries(value)) {
-    if (['field', 'valueField', 'sourceField', 'fieldName'].includes(key) && typeof item === 'string') {
-      result.push(item);
-    } else {
-      sourceFieldNamesFromObject(item, result);
-    }
-  }
-  return uniqueTokens(result);
-}
-
-function webhookBodyValueForFieldCmdb(className, event, attributes, fieldKey, field, prefix) {
-  const canonical = canonicalSourceField(fieldKey);
-  if (canonical === 'eventType') {
-    return event.eventType;
-  }
-  if (canonical === 'className') {
-    return className;
-  }
-  if (field.cmdbPath) {
-    return webhookBodyValueForCmdbPath(className, attributes, field.cmdbPath, prefix);
-  }
-
-  const attribute = findCatalogAttributeForField(attributes, field, fieldKey);
-  if (attribute) {
-    return cmdbuildPlaceholder(prefix, attribute.name);
-  }
-  if (canonical === 'entityId') {
-    return cmdbuildPlaceholder(prefix, 'Id');
-  }
-  if (canonical === 'code') {
-    return cmdbuildPlaceholder(prefix, 'Code');
-  }
-
-  return undefined;
-}
-
-function webhookBodyValueForCmdbPath(className, attributes, cmdbPath, prefix) {
-  const segments = String(cmdbPath ?? '').split('.').map(segment => segment.trim()).filter(Boolean);
-  if (segments.length === 0) {
-    return undefined;
-  }
-
-  let currentSegments = segments;
-  if (normalizeClassName(currentSegments[0]) === normalizeClassName(className)) {
-    currentSegments = currentSegments.slice(1);
-  }
-
-  const firstSegment = currentSegments[0] ?? '';
-  if (!firstSegment || firstSegment.toLowerCase().startsWith('{domain:')) {
-    return cmdbuildPlaceholder(prefix, 'Id');
-  }
-
-  const attribute = findCatalogAttribute(attributes, firstSegment, firstSegment);
-  return cmdbuildPlaceholder(prefix, attribute?.name ?? firstSegment);
-}
-
-function cmdbuildPlaceholder(prefix, attributeName) {
-  return `{${prefix}:${attributeName}}`;
-}
-
-function cmdbuildWebhookCode(className, eventType) {
-  return `${managedWebhookPrefix}${normalizeRuleName(className)}-${normalizeRuleName(eventType)}`;
-}
-
 function normalizeWebhookItem(item = {}) {
   return {
     _id: item._id ?? item.id ?? item.code ?? '',
@@ -5874,24 +5832,17 @@ function zabbixEventTypeFromCmdbEvent(eventName) {
 
 function updateMappingEditorControls() {
   const hasDraft = Boolean(state.mappingDraftRules);
-  $('#mappingRenameHosts').checked = state.mappingDraftRules?.renameExistingHosts !== false;
-  $('#mappingRenameHosts').disabled = !hasDraft;
   const editMode = state.mappingMode === 'edit';
   const action = $('#mappingEditAction')?.value ?? state.mappingEditAction ?? 'add';
   state.mappingEditAction = action;
-  $('#mappingUndo').disabled = !hasDraft || state.mappingHistoryIndex <= 0;
-  $('#mappingRedo').disabled = !hasDraft || state.mappingHistoryIndex >= state.mappingHistory.length - 1;
-  renderEventRoutes();
+  updateRulesActions();
   $('#mappingSaveAs').disabled = !hasDraft;
-  $('#mappingPublish').disabled = !hasDraft || !state.currentRules?.publishEnabled;
-  $('#mappingRetryReload').disabled = !state.mappingReloadPending || !state.currentRules?.publishEnabled;
   $('#mappingRetryReload').classList.toggle('hidden', !state.mappingReloadPending);
-  updateMappingClearSelectionButton();
   $('#mapping')?.classList.toggle('mapping-edit-mode', editMode);
   $('#mappingEditor')?.classList.toggle('hidden', !editMode);
   $('#mappingAddPanel')?.classList.toggle('hidden', !editMode || !['add', 'modify'].includes(action));
   $('#mappingModifyRuleField')?.classList.toggle('hidden', !editMode || action !== 'modify');
-  $('#mappingDeletePanel')?.classList.toggle('hidden', !editMode || action !== 'delete');
+  $$('#mappingRuleTree .mapping-delete-only').forEach(node => node.classList.toggle('hidden', action !== 'delete'));
   $('#mappingResetForm')?.classList.toggle('hidden', !editMode || !['add', 'modify'].includes(action));
   if ($('#mappingAddRule')) {
     $('#mappingAddRule').textContent = action === 'modify'
@@ -5926,7 +5877,7 @@ function updateMappingEditor(message = '') {
     } else {
       clearMappingEditorRuleForm();
       populateMappingModifyFilterControls({ autoSelect: false });
-      renderMappingDeleteRules();
+      renderMappingRuleTree();
       updateMappingEditorSuggestedName();
       setMappingEditorStatusForDraft(message || t('mapping.status.modifyStart'));
       updateMappingEditorFormState();
@@ -5936,7 +5887,7 @@ function updateMappingEditor(message = '') {
   populateMappingEditorFields();
   populateMappingEditorTargets();
   updateMappingStringTemplateControls();
-  renderMappingDeleteRules();
+  renderMappingRuleTree();
   updateMappingEditorSuggestedName();
   setMappingEditorStatusForDraft(message || t('mapping.status.beforeSave'));
   updateMappingEditorFormState();
@@ -5950,7 +5901,6 @@ function refreshMappingEditorLocalizedControls() {
 
   if (state.mappingEditAction === 'delete') {
     updateMappingProfilesPanel();
-    renderMappingDeleteRules();
     return;
   }
 
@@ -5987,15 +5937,15 @@ function updateMappingEditorAction() {
   state.mappingEditAction = $('#mappingEditAction')?.value ?? 'add';
   updateMappingEditorControls();
   populateMappingRuleProfiles();
-  if (state.mappingEditAction === 'delete') {
-    renderMappingDeleteRules();
-  } else if (state.mappingEditAction === 'modify') {
+  if (state.mappingEditAction === 'modify') {
     $('#mappingModifyRule').value = '';
     clearMappingEditorRuleForm();
     populateMappingModifyFilterControls({ autoSelect: false });
-  } else {
-    updateMappingEditorSuggestedName();
+  } else if (state.mappingEditAction === 'add') {
+    clearMappingEditorRuleForm();
+    applyMappingProfileScopeContext();
   }
+  renderMappingRuleTree();
   updateMappingProfilesPanel();
   setMappingEditorStatusForDraft(mappingEditorActionStatus());
   updateMappingEditorFormState();
@@ -6160,7 +6110,7 @@ function renderMappingConditionNode(node, path, isRoot = false) {
 
   const line = document.createElement('div');
   line.className = 'mapping-condition-leaf-row';
-  const operatorSelect = conditionSelect(['all', 'any', 'not', 'always', 'equals', 'notEquals', 'regex', 'notRegex', 'exists', 'empty'], node.operator, path, 'operator');
+  const operatorSelect = conditionSelect(['all', 'any', 'not', 'always', 'equals', 'notEquals', 'regex', 'notRegex', 'exists', 'empty', ...ipv4Operators], node.operator, path, 'operator');
   line.append(operatorSelect);
   if (operator !== 'always') {
     const field = document.createElement('select');
@@ -6182,12 +6132,23 @@ function renderMappingConditionNode(node, path, isRoot = false) {
     value.type = 'text';
     value.dataset.conditionPath = path;
     value.dataset.conditionProperty = operator.includes('regex') ? 'pattern' : 'value';
-    value.value = operator.includes('regex') ? node.pattern ?? '' : node.value ?? '';
-    value.placeholder = operator.includes('regex') ? 'regex' : t('mapping.conditionValue');
+    value.value = mapAttributeTokens(String(node[value.dataset.conditionProperty] ?? ''), mappingAttributeName);
+    value.placeholder = isIPv4Operator(operator) ? 'IPv4 / CIDR' : operator.includes('regex') ? 'regex' : t('mapping.conditionValue');
     value.setAttribute('aria-label', operator.includes('regex')
       ? t('mapping.conditionPattern')
       : t('mapping.conditionValue'));
-    line.append(value);
+    const editor = el('div', 'host-name-editor', '');
+    const list = el('div', 'host-name-options hidden', '');
+    list.id = 'condition-options-' + path.replaceAll('/', '-');
+    list.setAttribute('role', 'listbox');
+    value.autocomplete = 'off';
+    value.setAttribute('role', 'combobox');
+    value.setAttribute('aria-autocomplete', 'list');
+    value.setAttribute('aria-expanded', 'false');
+    value.setAttribute('aria-controls', list.id);
+    editor.append(value, list);
+    bindAttributeEditor(value, mappingConditionAttributes, list);
+    line.append(editor);
   }
   line.append(conditionButton(t('mapping.conditionDelete'), 'remove', path));
   wrapper.append(line);
@@ -6211,13 +6172,17 @@ function conditionSelect(values, selected, path, property) {
     exists: t('mapping.conditionOperator.exists'),
     empty: t('mapping.conditionOperator.empty')
   };
+  const networks = document.createElement('optgroup');
+  networks.label = 'IPv4';
   for (const value of values) {
     const option = document.createElement('option');
     option.value = value;
-    option.textContent = labels[value] ?? value;
+    option.textContent = labels[value] ?? t('mapping.conditionOperator.' + value);
     option.selected = value.toLowerCase() === String(selected ?? '').toLowerCase();
-    select.append(option);
+    if (isIPv4Operator(value)) networks.append(option);
+    else select.append(option);
   }
+  if (networks.childElementCount) select.append(networks);
   return select;
 }
 
@@ -6232,10 +6197,37 @@ function conditionButton(label, action, path) {
   return button;
 }
 
+function mappingAttributeName(key) {
+  const field = currentMappingRules().source?.fields?.[key] ?? state.mappingEditorFieldOptions.get(key)?.fieldRule;
+  const path = field?.cmdbPath?.split('.');
+  return path?.length === 2 ? path[1] : key;
+}
+
+function mappingConditionAttributes() {
+  const scope = mappingProfileScopeContext();
+  if (!scope) return [];
+  const descriptions = new Map(mappingEditorClassAttributes(scope.className).map(item => [item.name, item.description]));
+  const attributes = [{ name: 'Code', description: descriptions.get('Code') }];
+  for (const [key, option] of state.mappingEditorFieldOptions) {
+    const name = mappingAttributeName(key);
+    if (!/^[a-z0-9_]+$/i.test(name) || ['code', 'eventType', 'entityId'].includes(canonicalSourceField(key))
+        || !isMappingConditionFieldAllowedForCurrentContext(key)) continue;
+    attributes.push({ name, key, description: descriptions.get(name) || option.label });
+  }
+  return attributes;
+}
+
+function mappingConditionInput(control) {
+  if (control.dataset.conditionProperty === 'field' || !control.value.includes('${')) return control.value;
+  const keys = new Map(mappingConditionAttributes().map(item => [item.name, item.key ?? item.name]));
+  return mapAttributeTokens(control.value, name => keys.get(name));
+}
+
 function mappingConditionFields(selected = '') {
   const values = new Map();
   for (const [field, option] of state.mappingEditorFieldOptions ?? []) {
-    values.set(field, option?.label ? `${field} - ${option.label}` : field);
+    const name = mappingAttributeName(field);
+    values.set(field, name !== field ? name : option?.label ? `${field} - ${option.label}` : field);
   }
   for (const virtualField of mappingEditorVirtualSourceFields.filter(item => canonicalSourceField(item.value) !== 'hostProfile')) {
     values.set(virtualField.value, t(virtualField.labelKey));
@@ -6274,7 +6266,7 @@ function isMappingConditionFieldAllowedForCurrentContext(field) {
   }
 
   const canonical = canonicalSourceField(field);
-  if (canonical === 'eventType') {
+  if (canonical === 'eventType' || field.toLowerCase() === 'code') {
     return true;
   }
   if (canonical === 'className' || canonical === 'hostProfile' || canonical === 'outputProfile') {
@@ -6373,7 +6365,7 @@ function handleMappingConditionBuilderChange(event) {
     }
     renderMappingConditionBuilder();
   } else {
-    node[property] = control.value;
+    node[property] = mappingConditionInput(control);
   }
   state.mappingEditorConditionAuto = false;
   handleMappingEditorLeafChange();
@@ -6389,7 +6381,7 @@ function handleMappingConditionBuilderInput(event) {
   if (!node) {
     return;
   }
-  node[property] = control.value;
+  node[property] = mappingConditionInput(control);
   state.mappingEditorConditionAuto = false;
   handleMappingEditorLeafChange();
 }
@@ -6458,13 +6450,16 @@ function resetMappingEditorForm() {
   setMappingEditorStatus(t('mapping.status.resetAdd'));
 }
 
-function renderMappingDeleteRules() {
+function renderMappingRuleTree() {
   const container = $('#mappingDeleteRules');
   if (!container) {
     return;
   }
 
   clear(container);
+  const selectable = state.mappingEditAction === 'delete';
+  container.classList.toggle('is-readonly', !selectable);
+  delete container.dataset.currentRule;
   const rules = currentMappingRules();
   const profileName = selectedMappingRuleProfile()?.name ?? '';
   const items = profileName ? mappingDeleteRuleItems(rules).filter(item => ruleMatchesHostProfile(item.rule, profileName)) : [];
@@ -6484,9 +6479,26 @@ function renderMappingDeleteRules() {
 
   const groups = mappingDeleteTreeGroups(items, rules, view);
   for (const group of groups) {
-    container.append(mappingDeleteGroupNode(group, rules));
+    container.append(mappingRuleGroupNode(group, rules, selectable));
   }
+  highlightMappingRule();
   updateMappingDeleteControls();
+}
+
+function highlightMappingRule() {
+  const tree = $('#mappingDeleteRules');
+  const key = state.mappingEditAction === 'modify' ? $('#mappingModifyRule').value : '';
+  if (tree.dataset.currentRule === key) return;
+  tree.dataset.currentRule = key;
+  tree.querySelectorAll('[aria-current]').forEach(node => node.removeAttribute('aria-current'));
+  if (!key) return;
+  for (const row of tree.querySelectorAll('[data-rule-key]')) {
+    if (row.dataset.ruleKey !== key) continue;
+    row.setAttribute('aria-current', 'true');
+    for (let group = row.closest('.mapping-delete-group'); group; group = group.parentElement.closest('.mapping-delete-group')) {
+      setMappingDeleteGroupExpanded(group, true);
+    }
+  }
 }
 
 function mappingDeleteTreeGroups(items, rules, view) {
@@ -6522,7 +6534,7 @@ function mappingDeleteCmdbuildGroups(items, rules) {
   for (const item of items) {
     const classes = mappingDeleteClassesForItem(item, rules);
     const fields = mappingDeleteSourceFieldsForItem(item.rule)
-      .filter(field => !['eventType', 'zabbixHostId'].includes(canonicalSourceField(field)));
+      .filter(field => !['eventType', 'zabbixHostId', 'hostProfile'].includes(canonicalSourceField(field)));
     const fieldKeys = fields.length > 0 ? fields : ['__no_cmdb_field'];
 
     for (const className of classes) {
@@ -6605,6 +6617,8 @@ function mappingDeleteConditionFields(condition = {}) {
 }
 
 function mappingDeleteSourceFieldLabel(rules, field) {
+  const name = mappingAttributeName(field);
+  if (name !== field) return name;
   const sourceField = rules.source?.fields?.[canonicalSourceField(field)];
   const sourceNames = sourceField ? sourceFieldSources(sourceField) : [];
   const sourceName = sourceNames.find(name => !equalsIgnoreCase(name, field));
@@ -6734,35 +6748,42 @@ function mappingDeleteZabbixTypeLabel(type, fallback) {
     || type;
 }
 
-function mappingDeleteGroupNode(group, rules, level = 0) {
+function mappingRuleGroupNode(group, rules, selectable, level = 0) {
   const groupNode = el('div', 'mapping-delete-group is-collapsed', '');
   groupNode.dataset.deleteRuleGroup = group.key;
   groupNode.dataset.deleteRuleLevel = String(level);
 
   const header = el('div', 'mapping-delete-group-header', '');
-  const checkbox = document.createElement('input');
-  checkbox.type = 'checkbox';
-  checkbox.className = 'mapping-delete-group-checkbox';
-  checkbox.dataset.operationKeys = JSON.stringify(mappingDeleteGroupOperationKeys(group));
+  const keys = mappingDeleteGroupOperationKeys(group);
+  if (selectable) {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'mapping-delete-group-checkbox';
+    checkbox.dataset.operationKeys = JSON.stringify(keys);
+    checkbox.setAttribute('aria-label', group.label);
+    header.append(checkbox);
+  }
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'mapping-delete-group-toggle secondary';
+  toggle.setAttribute('aria-label', group.label);
+  toggle.setAttribute('aria-expanded', 'false');
   toggle.textContent = '+';
   const title = el('h3', '', '');
   title.append(el('span', '', group.label));
   if (group.meta) {
     title.append(el('span', 'mapping-delete-group-meta', group.meta));
   }
-  const count = el('span', 'mapping-delete-group-count', String(mappingDeleteGroupOperationKeys(group).length));
-  header.append(checkbox, toggle, title, count);
+  const count = el('span', 'mapping-delete-group-count', String(keys.length));
+  header.append(toggle, title, count);
 
   const body = el('div', 'mapping-delete-group-body', '');
   body.replaceChildren(
-    ...asArray(group.children).map(child => mappingDeleteGroupNode(child, rules, level + 1)),
-    ...group.items.map(item => mappingDeleteRuleNode(item, rules))
+    ...asArray(group.children).map(child => mappingRuleGroupNode(child, rules, selectable, level + 1)),
+    ...group.items.map(item => mappingRuleTreeItem(item, rules, selectable))
   );
   groupNode.append(header, body);
-  setHelp(header, `Группа удаления "${group.label}". Чекбокс отмечает все правила внутри группы; + раскрывает дочерние узлы и отдельные rules.`);
+  setHelp(toggle, tf('mapping.toggleRuleGroup', { group: group.label }));
   toggle.addEventListener('click', event => {
     event.stopPropagation();
     setMappingDeleteGroupExpanded(groupNode, groupNode.classList.contains('is-collapsed'));
@@ -6810,14 +6831,13 @@ function setMappingDeleteGroupExpanded(groupNode, expanded) {
   groupNode.classList.toggle('is-collapsed', !expanded);
   const toggle = groupNode.querySelector('.mapping-delete-group-toggle');
   if (toggle) {
+    toggle.setAttribute('aria-expanded', String(expanded));
     toggle.textContent = expanded ? '-' : '+';
   }
 }
 
 function mappingDeleteEmptyNode(message) {
-  const node = el('div', 'mapping-delete-empty', message);
-  setHelp(node, 'Информационная строка режима удаления правил.');
-  return node;
+  return el('div', 'mapping-delete-empty', message);
 }
 
 function mappingDeleteRuleItems(rules) {
@@ -6832,22 +6852,27 @@ function mappingDeleteRuleItems(rules) {
     .filter(item => isProfileScopedRule(item.rule, rules)));
 }
 
-function mappingDeleteRuleNode(item, rules) {
-  const label = el('label', 'mapping-delete-item', '');
-  const checkbox = document.createElement('input');
-  checkbox.type = 'checkbox';
-  checkbox.className = 'mapping-delete-checkbox';
-  checkbox.dataset.operationKey = item.operationKey;
-  checkbox.dataset.ruleCollection = item.collection.key;
-  checkbox.dataset.ruleIndex = String(item.index);
+function mappingRuleTreeItem(item, rules, selectable) {
+  const label = el(selectable ? 'label' : 'div', 'mapping-delete-item', '');
+  if (selectable) {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'mapping-delete-checkbox';
+    checkbox.dataset.operationKey = item.operationKey;
+    checkbox.dataset.ruleCollection = item.collection.key;
+    checkbox.dataset.ruleIndex = String(item.index);
+    label.append(checkbox);
+    setHelp(label, tf('mapping.selectRuleForDelete', { name: ruleDisplayName(item.rule) }));
+  } else {
+    label.dataset.ruleKey = item.operationKey;
+  }
 
   const text = el('span', 'mapping-delete-text', '');
   text.append(
     el('span', 'mapping-delete-rule-name', ruleDisplayName(item.rule)),
     el('span', 'mapping-delete-rule-meta', mappingDeleteRuleMeta(item.rule, item.collection.type, rules))
   );
-  label.append(checkbox, text);
-  setHelp(label, `Отметьте правило "${ruleDisplayName(item.rule)}" для удаления из draft JSON. Удаление попадет в undo/redo и будет отражено как DELETE в webhook-файле текущей сессии.`);
+  label.append(text);
   return label;
 }
 
@@ -6863,9 +6888,9 @@ function mappingDeleteRuleMeta(rule, type, rules) {
   if (classNames.length > 0) {
     parts.push(`classes ${classNames.join(', ')}`);
   }
-  const fields = sourceFieldsForRule(rule).filter(field => canonicalSourceField(field) !== 'className');
+  const fields = sourceFieldsForRule(rule).filter(field => !['className', 'hostProfile'].includes(canonicalSourceField(field)));
   if (fields.length > 0) {
-    parts.push(`fields ${fields.join(', ')}`);
+    parts.push(`fields ${fields.map(mappingAttributeName).join(', ')}`);
   }
   const targets = selectionItemsForRule(rules, rule, type)
     .map(item => mappingDeleteTargetLabel(type, item))
@@ -6918,7 +6943,7 @@ function selectedMappingRuleDeletions() {
 }
 
 function updateMappingDeleteControls() {
-  const deletePanel = $('#mappingDeletePanel');
+  const deletePanel = $('#mappingRuleTree');
   const selectedCount = selectedMappingRuleDeletions().length;
   const hasRules = $$('.mapping-delete-checkbox').length > 0;
   const enabled = state.mappingMode === 'edit' && state.mappingEditAction === 'delete' && Boolean(state.mappingDraftRules);
@@ -7008,6 +7033,7 @@ function mappingDeleteGroupKeysFromCheckbox(checkbox) {
 }
 
 function deleteSelectedMappingRules() {
+  if (state.mappingEditAction !== 'delete') return;
   if (!state.mappingDraftRules) {
     setMappingEditorStatus(t('mapping.status.loadMappingFirst'));
     return;
@@ -7048,7 +7074,7 @@ function deleteSelectedMappingRules() {
 
   if (removed === 0) {
     setMappingEditorStatus(t('mapping.status.deletedRulesMissing'));
-    renderMappingDeleteRules();
+    renderMappingRuleTree();
     return;
   }
 
@@ -7264,22 +7290,23 @@ function populateMappingEditorFields(options = {}) {
   const sourceFields = rules.source?.fields ?? {};
   const selectedClass = $('#mappingEditClass').value;
   const targetType = $('#mappingEditTargetType')?.value ?? '';
-  const configuredOptions = Object.entries(sourceFields)
+  const configuredFields = Object.entries(sourceFields)
     .filter(([fieldKey, field]) => isMappingSourceFieldCompatibleWithClass(selectedClass, fieldKey, field, rules))
-    .filter(([fieldKey, field]) => isMappingFieldAllowedForTarget(fieldKey, field, targetType))
     .sort(([left], [right]) => compareText(left, right))
     .map(([fieldKey, field]) => ({
       value: fieldKey,
+      fieldRule: field,
       label: mappingEditorSourceFieldLabel(fieldKey, field),
       meta: mappingSourceFieldPathMeta(fieldKey, field)
     }));
+  const configuredOptions = configuredFields.filter(option => isMappingFieldAllowedForTarget(option.value, option.fieldRule, targetType));
   const allCatalogOptions = mappingEditorCatalogFieldOptions(selectedClass, sourceFields);
   const allVirtualOptions = mappingEditorVirtualFieldOptions();
   const catalogOptions = allCatalogOptions
     .filter(option => isMappingFieldAllowedForTarget(option.value, option.fieldRule, targetType));
   const virtualOptions = allVirtualOptions
     .filter(option => isMappingFieldAllowedForTarget(option.value, option.fieldRule, targetType));
-  state.mappingEditorFieldOptions = new Map([...configuredOptions, ...allCatalogOptions, ...allVirtualOptions]
+  state.mappingEditorFieldOptions = new Map([...configuredFields, ...allCatalogOptions, ...allVirtualOptions]
     .filter(option => option.fieldRule)
     .map(option => [option.value, option]));
   let fieldOptions = selectedClass
@@ -7353,15 +7380,16 @@ async function populateMappingEditorTargets(options = {}) {
   const type = $('#mappingEditTargetType').value;
   const extension = mappingEditorExtensionDefinition(type);
   if (shouldLoadMappingEditorExtensionCatalog(extension)) {
+    const catalog = state.mappingZabbixCatalog;
     setSelectOptions(select, [{ value: '', label: t('mapping.option.loadingZabbix') }], '');
     try {
       const response = await api(`/api/zabbix/catalog/${extension.lazyCatalogPath}`);
-      if ($('#mappingEditTargetType').value !== type) {
+      if (catalog !== state.mappingZabbixCatalog || $('#mappingEditTargetType').value !== type) {
         return;
       }
       state.mappingZabbixCatalog[extension.catalogKey] = response.items ?? [];
     } catch (error) {
-      if ($('#mappingEditTargetType').value !== type) {
+      if (catalog !== state.mappingZabbixCatalog || $('#mappingEditTargetType').value !== type) {
         return;
       }
       setSelectOptions(select, [{ value: '', label: tf('mapping.option.loadError', { message: error.message }) }], '');
@@ -8050,6 +8078,7 @@ function hostProfileNameExists(rules, profileName) {
 }
 
 function updateMappingProfilesPanel() {
+  renderProfileStrategies();
   populateMappingProfileClasses();
   populateMappingProfileFields();
   populateMappingProfileInterfaceProfiles();
@@ -8244,10 +8273,10 @@ function mappingProfileFormValues() {
 }
 
 function mappingHostNamingAttributes(className) {
-  const fields = currentMappingRules().source?.fields ?? {};
-  return ['Code', ...mappingEditorClassAttributes(className).map(item => item.name).filter(name =>
-    /^[a-z0-9_]+$/i.test(name) && !sameNormalized(name, 'Code')
-    && (!fields[name] || isMappingSourceFieldCompatibleWithClass(className, name, fields[name])))];
+  const attributes = mappingEditorClassAttributes(className);
+  const code = attributes.find(item => sameNormalized(item.name, 'Code'));
+  return [{ name: 'Code', description: code?.description }, ...attributes.filter(({ name }) =>
+    name && /^[a-z0-9_]+$/i.test(name) && !sameNormalized(name, 'Code'))];
 }
 
 function renderMappingHostNaming() {
@@ -8257,29 +8286,30 @@ function renderMappingHostNaming() {
   if (enabled.checked) $('#mappingProfileCreateOnUpdate').checked = false;
   $('#mappingHostNamingFields').classList.toggle('hidden', !enabled.checked);
   $('#mappingHostNamingVisibleField').classList.toggle('hidden', $('#mappingHostNamingSame').checked);
-  const fields = mappingHostNamingAttributes(selectedMappingProfileClassName());
-  for (const id of ['mappingHostNamingAttribute', 'mappingHostNamingFallback']) {
-    const select = $(`#${id}`);
-    setSelectOptions(select, [{ value: '', label: '-' }, ...fields.map(value => ({ value, label: value }))], select.value);
-  }
-  $('#mappingHostNamingAttributes').replaceChildren(...fields.map(field => {
-    const option = document.createElement('option');
-    option.value = '${' + field + '}';
-    return option;
-  }));
 }
 
 function loadMappingHostNaming(profile) {
   $('#mappingHostNamingEnabled').checked = !profile || Boolean(profile.hostNaming);
-  $('#mappingHostNamingHost').value = profile?.hostNaming?.host ?? defaultHostNamePattern;
+  $('#mappingHostNamingHost').value = mapAttributeTokens(profile?.hostNaming?.host ?? defaultHostNamePattern, mappingAttributeName);
   $('#mappingHostNamingSame').checked = profile?.hostNaming?.name == null;
-  $('#mappingHostNamingVisible').value = profile?.hostNaming?.name ?? defaultHostNamePattern;
+  $('#mappingHostNamingVisible').value = mapAttributeTokens(profile?.hostNaming?.name ?? defaultHostNamePattern, mappingAttributeName);
 }
 
-function ensureMappingHostNamingFields(rules, className, naming) {
+function ensureMappingHostNamingFields(fields, className, naming) {
   if (!naming) return;
-  for (const field of [...hostNameFields(naming.host), ...(naming.name == null ? [] : hostNameFields(naming.name))]) {
-    if (!sameNormalized(field, 'Code')) ensureMappingProfileSourceField(rules, className, field);
+  const attributes = mappingHostNamingAttributes(className);
+  function bind(name) {
+    if (sameNormalized(name, 'Code')) return 'Code';
+    const attribute = attributes.find(item => item.name === name);
+    const field = sourceFieldRuleForDirectAttribute(className, attribute, name);
+    const known = Object.entries(fields).find(([, existing]) => sourceFieldRulesShareCmdbPath(existing, field));
+    if (known) return known[0];
+    const key = disambiguateSourceFieldKey(name, field, fields);
+    fields[key] ??= field;
+    return key;
+  }
+  for (const key of ['host', 'name']) {
+    if (naming[key] != null) naming[key] = mapAttributeTokens(naming[key], bind);
   }
 }
 
@@ -8290,12 +8320,17 @@ function validateMappingProfileForm(options = {}) {
 
   const values = mappingProfileFormValues();
   if (values.hostNaming) {
-    const attributes = mappingHostNamingAttributes(values.className);
+    const attributes = mappingHostNamingAttributes(values.className).map(item => item.name);
     for (const pattern of [values.hostNaming.host, ...(values.hostNaming.name == null ? [] : [values.hostNaming.name])]) {
       const fields = hostNameFields(pattern);
       if (!fields || fields.some(field => !attributes.includes(field) && !sameNormalized(field, 'Code'))) {
         return { valid: false, message: t('mapping.hostNamingInvalid') };
       }
+    }
+    const preview = { ...values.hostNaming };
+    ensureMappingHostNamingFields({ ...state.mappingDraftRules.source?.fields }, values.className, preview);
+    if (Object.values(preview).some(pattern => !hostNameFields(pattern))) {
+      return { valid: false, message: t('mapping.hostNamingInvalid') };
     }
   }
   if (!values.className) {
@@ -8481,8 +8516,9 @@ function populateMappingRuleProfiles(options = {}) {
 
 function handleMappingRuleProfileChange() {
   state.mappingRuleProfileName = $('#mappingRuleProfile')?.value ?? '';
+  renderMappingRuleTree();
+  setMappingEditorStatusForDraft(mappingEditorActionStatus());
   if (state.mappingEditAction === 'delete') {
-    renderMappingDeleteRules();
     return;
   }
   if (state.mappingEditAction === 'modify') {
@@ -8491,7 +8527,6 @@ function handleMappingRuleProfileChange() {
     }
     clearMappingEditorRuleForm();
     populateMappingModifyFilterControls({ autoSelect: false });
-    setMappingEditorStatusForDraft(t('mapping.status.noModifyRule'));
     return;
   }
 
@@ -8530,6 +8565,7 @@ function handleMappingProfileClassChange() {
   loadMappingHostNaming(null);
   setMappingProfileClassName($('#mappingProfileClass')?.value ?? '');
   state.mappingProfileSelectedName = '';
+  renderProfileStrategies(true);
   $('#mappingProfileName').value = '';
   $('#mappingProfileMode').dataset.userTouched = '';
   populateMappingProfileFields({ selectedValue: '' });
@@ -8622,6 +8658,7 @@ function loadMappingHostProfileIntoForm(profileName) {
     $('#mappingProfileCreateOnUpdate').checked = profile.createOnUpdateWhenMissing !== false;
   }
   state.mappingProfileSelectedName = profile.name || '';
+  renderProfileStrategies(true);
   renderMappingProfilesList();
   updateMappingProfileControls();
   updateMappingEditorFormState();
@@ -8644,7 +8681,7 @@ function createMappingHostProfile() {
   ensureMappingEditorClass(rules, values.className);
   ensureMappingProfileSourceField(rules, values.className, values.field);
   const hostNaming = values.hostNaming ?? { host: defaultHostNamePattern };
-  ensureMappingHostNamingFields(rules, values.className, hostNaming);
+  ensureMappingHostNamingFields(rules.source.fields, values.className, hostNaming);
   const fieldRule = rules.source?.fields?.[values.field] ?? values.fieldRule;
   const result = ensureMinimalHostProfileForClass(
     rules,
@@ -8664,6 +8701,7 @@ function createMappingHostProfile() {
     return;
   }
 
+  saveProfileStrategies(result.profile);
   pushMappingHistory(rules);
   state.mappingProfileSelectedName = result.profileName;
   rerenderMappingDraft(tf('mapping.status.profileCreated', { profile: result.profileName, className: values.className }));
@@ -8692,8 +8730,9 @@ function saveMappingHostProfile() {
   }
   ensureMappingEditorClass(rules, values.className);
   ensureMappingProfileSourceField(rules, values.className, values.field);
-  ensureMappingHostNamingFields(rules, values.className, values.hostNaming);
+  ensureMappingHostNamingFields(rules.source.fields, values.className, values.hostNaming);
   rules.hostProfiles[index] = buildUpdatedHostProfile(rules.hostProfiles[index], values);
+  saveProfileStrategies(rules.hostProfiles[index]);
   const renamedRefs = oldName && oldName !== values.profileName
     ? renameHostProfileReferences(rules, oldName, values.profileName)
     : 0;
@@ -8761,6 +8800,7 @@ function deleteMappingHostProfile() {
 function resetMappingProfileForm(options = {}) {
   loadMappingHostNaming(null);
   state.mappingProfileSelectedName = '';
+  renderProfileStrategies(true);
   if (options.clearClass) {
     state.mappingProfileClassName = '';
     if ($('#mappingProfileClass')) {
@@ -8894,37 +8934,18 @@ function updateMappingProfileScopePresentation() {
   const classRow = $('#mappingEditClassRow');
   const fieldRow = $('#mappingEditFieldRow');
   const fieldLabel = $('#mappingEditFieldLabel');
-  const context = $('#mappingRuleProfileContext');
   const conditionEditor = $('#mappingConditionEditor');
-  const conditionProfileConstraint = $('#mappingConditionProfileConstraint');
   const target = readMappingEditorTarget({ applyStringTemplate: false });
   const dynamicValueField = isDynamicFromLeafTarget(target);
   classRow?.classList.add('hidden');
   fieldRow?.classList.toggle('hidden', !scope || !dynamicValueField);
   conditionEditor?.classList.toggle('is-disabled', !scope);
-  conditionEditor?.setAttribute('aria-disabled', String(!scope));
-  conditionEditor?.querySelectorAll('button, select, input').forEach(control => {
+  $('#mappingConditionBuilder').setAttribute('aria-disabled', String(!scope));
+  conditionEditor?.querySelectorAll('button:not(#conditionHelp), select, input').forEach(control => {
     control.disabled = !scope;
   });
   if (fieldLabel) {
     fieldLabel.textContent = t('mapping.dynamicValueField');
-  }
-  if (context) {
-    context.classList.toggle('is-valid', Boolean(scope));
-    context.classList.toggle('is-invalid', !scope && Boolean(state.mappingDraftRules));
-    context.textContent = scope
-      ? tf('mapping.status.profileScopeContext', {
-        profile: scope.profile.name || 'default',
-        className: scope.className
-      })
-      : selectedMappingRuleProfile()
-        ? t('mapping.status.profileClassInvalid')
-        : t('mapping.status.profileRequired');
-  }
-  if (conditionProfileConstraint) {
-    conditionProfileConstraint.textContent = scope
-      ? `hostProfile = ${scope.profile.name || 'default'}`
-      : t('mapping.conditionProfileNotSelected');
   }
 }
 
@@ -8957,6 +8978,7 @@ function applyMappingProfileScopeContext() {
 }
 
 function updateMappingModifyRuleContext() {
+  highlightMappingRule();
   const node = $('#mappingModifyRuleContext');
   if (!node) {
     return;
@@ -8984,6 +9006,7 @@ function updateMappingModifyRuleContext() {
 }
 
 function updateMappingEditorFormState() {
+  updateRuleStrategy();
   updateMappingModifyRuleContext();
   updateMappingProfileScopeControls();
   const formState = mappingEditorFormValidation();
@@ -9284,6 +9307,7 @@ function addMappingConversionRule() {
   const rule = buildMappingEditorRule({ type, className, field, priority, target, ruleName, profileName });
 
   ensureMappingEditorClass(rules, className);
+  ensureConditionSourceFields(rules, rule);
   if (isDynamicFromLeafTarget(target)) {
     ensureMappingEditorSourceField(rules, field);
   }
@@ -9872,6 +9896,7 @@ function modifyMappingConversionRule() {
   const ruleName = ($('#mappingEditRuleName').value.trim() || buildMappingRuleName(type, className, field, target)).trim();
   const rule = buildMappingEditorRule({ type, className, field, priority, target, ruleName, profileName });
   ensureMappingEditorClass(rules, className);
+  ensureConditionSourceFields(rules, rule);
   if (isDynamicFromLeafTarget(target)) {
     ensureMappingEditorSourceField(rules, field);
   }
@@ -9890,9 +9915,13 @@ function modifyMappingConversionRule() {
     return;
   }
 
-  oldRules.splice(selected.index, 1);
-  rules[newRulesKey] = Array.isArray(rules[newRulesKey]) ? rules[newRulesKey] : [];
-  rules[newRulesKey].push(rule);
+  if (selected.collection.key === newRulesKey) {
+    oldRules[selected.index] = rule;
+  } else {
+    oldRules.splice(selected.index, 1);
+    rules[newRulesKey] ??= [];
+    rules[newRulesKey].push(rule);
+  }
   pushMappingHistory(rules);
   rerenderMappingDraft(tf('mapping.status.modifiedRuleScopedProfile', { name: ruleName, profile: profileName }));
 }
@@ -9981,6 +10010,13 @@ function ensureMappingEditorClass(rules, className) {
     rules.source.entityClasses.push(canonicalName);
   }
   rules.source.entityClasses.sort(compareText);
+}
+
+function ensureConditionSourceFields(rules, rule) {
+  for (const field of conditionFields(rule.when)) {
+    if (['hostProfile', 'eventType', 'code'].includes(canonicalSourceField(field))) continue;
+    ensureMappingEditorSourceField(rules, field);
+  }
 }
 
 function ensureMappingEditorSourceField(rules, field) {
@@ -10624,7 +10660,9 @@ function applyMappingEditorExtensionTarget(rule, type, target, field) {
 function buildMappingEditorCondition(_type, _className, _field, _target, _profileName = '') {
   const profileName = String(_profileName ?? '').trim();
   const userCondition = mappingEditorUserCondition(mappingConditionExpression());
-  return profileBoundCondition(profileName, userCondition);
+  // The profile binding supplies the outer AND. Do not add another one on every edit.
+  const single = userCondition.operator === 'all' && userCondition.items?.length === 1;
+  return profileBoundCondition(profileName, single ? userCondition.items[0] : userCondition);
 }
 
 function mappingEditorUserCondition(expression) {
@@ -10783,6 +10821,11 @@ async function publishMappingDraft() {
       }
     });
   } catch (error) {
+    if (error.status === 403 && error.payload?.error === 'rules_publish_disabled') {
+      state.currentRules.publishEnabled = false;
+      setActionStatus($('#mappingActionStatus'), t('eventRoutes.readOnly'), 'warning');
+      return null;
+    }
     if (error.status === 422 && error.payload?.error === 'rules_validation_failed') {
       showRulesPublicationErrors(error.payload.validation ?? error.payload.details?.validation);
       return null;
@@ -10966,6 +11009,7 @@ function mappingSessionChanges(initialRules = {}, currentRules = {}) {
 }
 
 function diffRuleCollections(leftRules, rightRules, action) {
+  const profiles = new Map((rightRules.hostProfiles ?? []).map(profile => [profile.name?.toLowerCase(), profile]));
   return mappingRuleCollections().flatMap(collection => {
     const leftKeys = new Set((leftRules[collection.key] ?? []).map(ruleIdentity));
     return (rightRules[collection.key] ?? [])
@@ -10977,7 +11021,7 @@ function diffRuleCollections(leftRules, rightRules, action) {
         type: collection.type,
         name: ruleDisplayName(rule),
         rule,
-        classes: ruleClassConditions(rule)
+        classes: ruleClassConditions(profiles.get(requiredHostProfileName(rule).toLowerCase()) ?? rule)
       }));
   });
 }
@@ -11256,7 +11300,11 @@ function buildWebhookBodiesFile(rules, cmdbuildCatalog, validation, changes) {
   }
 
   const events = webhookEventsForRules(rules);
-  const emitted = new Set();
+  const emitted = {
+    keys: new Set(),
+    desired: new Map(buildDesiredCmdbuildWebhooks(rules, cmdbuildCatalog, [])
+      .map(hook => [webhookExportKey(hook.target, hook.eventType), hook]))
+  };
   appendAddedClassWebhookBodies(lines, rules, cmdbuildCatalog, changes, events, emitted);
   appendRemovedClassWebhookInstructions(lines, changes, events, emitted);
   appendSourceFieldWebhookChanges(lines, rules, cmdbuildCatalog, changes, events, emitted);
@@ -11342,6 +11390,10 @@ function appendRuleWebhookChanges(lines, rules, cmdbuildCatalog, changes, events
   }
 }
 
+function webhookExportKey(className, eventType) {
+  return `${normalizeClassName(className)}|${normalizeToken(eventType)}`;
+}
+
 function appendWebhookBodiesForClass(lines, rules, cmdbuildCatalog, className, events, actionLabel, emitted) {
   const classItem = webhookClassItem(className, cmdbuildCatalog);
   if (!classItem) {
@@ -11355,14 +11407,15 @@ function appendWebhookBodiesForClass(lines, rules, cmdbuildCatalog, className, e
   }
 
   for (const event of events) {
-    const emitKey = `add|${normalizeClassName(classItem.name)}|${normalizeToken(event.eventType)}`;
-    if (emitted.has(emitKey)) {
+    const emitKey = webhookExportKey(classItem.name, event.eventType);
+    const hook = emitted.desired.get(emitKey);
+    if (!hook || emitted.keys.has(emitKey)) {
       continue;
     }
-    emitted.add(emitKey);
+    emitted.keys.add(emitKey);
 
-    const body = webhookBodyForClassEvent(rules, cmdbuildCatalog, classItem.name, event);
-    const pathComments = webhookBodyPathComments(rules, cmdbuildCatalog, classItem.name);
+    const pathComments = hook.requirements.filter(item => item.cmdbPath)
+      .map(item => `# ${item.domainResolver ? 'Domain path' : 'Path'} metadata: ${item.payloadKey} -> ${item.cmdbPath}`);
     lines.push(
       `## ${actionLabel} / ${classItem.name} / ${event.eventType}`,
       '# Action: ADD or UPDATE CMDBuild webhook Body',
@@ -11370,7 +11423,7 @@ function appendWebhookBodiesForClass(lines, rules, cmdbuildCatalog, className, e
       `# URL: ${configuredCmdbuildWebhookTargetUrl()}`,
       '# Headers: Authorization: Bearer XXXXX',
       ...pathComments,
-      JSON.stringify(body, null, 2),
+      JSON.stringify(hook.body, null, 2),
       ''
     );
   }
@@ -11379,11 +11432,11 @@ function appendWebhookBodiesForClass(lines, rules, cmdbuildCatalog, className, e
 function appendWebhookDeleteInstructions(lines, className, events, actionLabel, emitted) {
   const normalizedEvents = events.length > 0 ? events : webhookEventsForRules({});
   const visibleEvents = normalizedEvents.filter(event => {
-    const emitKey = `delete|${normalizeClassName(className)}|${normalizeToken(event.eventType)}`;
-    if (emitted.has(emitKey)) {
+    const emitKey = webhookExportKey(className, event.eventType);
+    if (emitted.keys.has(emitKey) || emitted.desired.has(emitKey)) {
       return false;
     }
-    emitted.add(emitKey);
+    emitted.keys.add(emitKey);
     return true;
   });
 
@@ -11415,7 +11468,7 @@ function classesForSourceField(rules, cmdbuildCatalog, fieldKey) {
   return (rules.source?.entityClasses ?? [])
     .map(className => webhookClassItem(className, cmdbuildCatalog))
     .filter(item => item?.name)
-    .filter(item => findCatalogAttributeForField(catalogAttributesForClass(cmdbuildCatalog ?? {}, item), field, fieldKey))
+    .filter(item => sourceFieldCompatibleWithClassCatalog(rules, cmdbuildCatalog, item.name, fieldKey, field))
     .map(item => item.name);
 }
 
@@ -11443,150 +11496,13 @@ function allWebhookClasses(rules, cmdbuildCatalog) {
     .map(item => item.name));
 }
 
-function sourceFieldsForRule(rule = {}) {
-  const fields = [
-    ...conditionFields(rule.when),
-    rule.valueField
-  ].filter(Boolean);
-
-  const serialized = JSON.stringify(rule);
-  for (const match of serialized.matchAll(/Model\.Source\(["']([^"']+)["']\)/g)) {
-    fields.push(match[1]);
-  }
-  for (const match of serialized.matchAll(/Model\.([A-Za-z0-9_]+)/g)) {
-    if (match[1] !== 'Source') {
-      fields.push(match[1]);
-    }
-  }
-
-  return uniqueTokens(fields.map(canonicalSourceField));
-}
-
 function webhookEventsForRuleChange(change, events) {
   const eventType = String(change.rule?.eventType ?? '').trim();
   if (!eventType) {
     return events;
   }
 
-  return [{
-    eventType,
-    cmdbuildEvent: cmdbuildWebhookEventName(eventType)
-  }];
-}
-
-function webhookEventsForRules(rules) {
-  const routes = (rules.eventRoutingRules ?? [])
-    .filter(route => route.publish !== false)
-    .map(route => String(route.eventType ?? '').trim())
-    .filter(Boolean);
-  const supported = rules.source?.supportedEvents ?? [];
-  return uniqueTokens(routes.length > 0 ? routes : supported.length > 0 ? supported : ['create', 'update', 'delete'])
-    .map(eventType => ({
-      eventType,
-      cmdbuildEvent: cmdbuildWebhookEventName(eventType)
-    }));
-}
-
-function cmdbuildWebhookEventName(eventType) {
-  return {
-    create: 'card_create_after',
-    update: 'card_update_after',
-    delete: 'card_delete_after'
-  }[String(eventType).toLowerCase()] ?? `card_${eventType}_after`;
-}
-
-function webhookBodyForClassEvent(rules, cmdbuildCatalog, className, event) {
-  const catalogClass = findCatalogClass(cmdbuildCatalog ?? {}, className);
-  const attributes = catalogAttributesForClass(cmdbuildCatalog ?? {}, catalogClass ?? className);
-  const usedFields = webhookSourceFieldsForClass(rules, className);
-  const body = {
-    source: 'cmdbuild',
-    eventType: event.eventType,
-    cmdbuildEvent: event.cmdbuildEvent,
-    className
-  };
-
-  for (const [fieldKey, field] of Object.entries(rules.source?.fields ?? {})) {
-    const bodyKey = webhookBodyKeyForField(fieldKey, field);
-    if (!bodyKey || webhookBodyHasField(body, fieldKey, field)) {
-      continue;
-    }
-    if (!webhookSourceFieldIsUsed(usedFields, fieldKey) && !field.required) {
-      continue;
-    }
-    if (field.cmdbPath && !cmdbPathRootAppliesToClass(field.cmdbPath, className, cmdbuildCatalog, rules)) {
-      continue;
-    }
-
-    const value = webhookBodyValueForField(className, event, attributes, fieldKey, field);
-    if (value !== undefined) {
-      body[bodyKey] = value;
-    }
-  }
-
-  return body;
-}
-
-function webhookBodyPathComments(rules, cmdbuildCatalog, className) {
-  const catalogClass = findCatalogClass(cmdbuildCatalog ?? {}, className);
-  const attributes = catalogAttributesForClass(cmdbuildCatalog ?? {}, catalogClass ?? className);
-  const usedFields = webhookSourceFieldsForClass(rules, className);
-  const comments = [];
-  for (const [fieldKey, field] of Object.entries(rules.source?.fields ?? {})) {
-    const isDomainPath = cmdbPathIncludesDomain(field.cmdbPath);
-    if (!field.cmdbPath
-      || (!webhookSourceFieldIsUsed(usedFields, fieldKey) && !field.required)
-      || !cmdbPathRootAppliesToClass(field.cmdbPath, className, cmdbuildCatalog, rules)
-      || (!isDomainPath && !findCatalogAttributeForField(attributes, field, fieldKey))) {
-      continue;
-    }
-
-    const bodyKey = webhookBodyKeyForField(fieldKey, field);
-    if (!bodyKey) {
-      continue;
-    }
-
-    const mode = field.resolve?.mode && field.resolve.mode !== 'none'
-      ? `, resolve=${field.resolve.mode}${field.resolve.leafType ? `/${field.resolve.leafType}` : ''}`
-      : '';
-    if (isDomainPath) {
-      comments.push(`# Domain path metadata: ${fieldKey} uses "${bodyKey}" -> ${field.cmdbPath}${mode}. Payload stays flat; CMDBuild sends the current card id, converter reads related cards through /relations.`);
-    } else {
-      comments.push(`# Path metadata: ${bodyKey} -> ${field.cmdbPath}${mode}. Payload stays flat; CMDBuild sends the numeric id/value in "${bodyKey}".`);
-    }
-  }
-  return comments.length > 0 ? comments : ['# Path metadata: no CMDB path fields for this class.'];
-}
-
-function webhookBodyKeyForField(fieldKey, field) {
-  if (canonicalSourceField(fieldKey) === 'eventType') {
-    return 'eventType';
-  }
-  if (canonicalSourceField(fieldKey) === 'className') {
-    return 'className';
-  }
-
-  return sourceFieldSources(field)[0] || fieldKey;
-}
-
-function webhookBodyValueForField(className, event, attributes, fieldKey, field) {
-  const canonical = canonicalSourceField(fieldKey);
-  if (canonical === 'eventType') {
-    return event.eventType;
-  }
-  if (canonical === 'className') {
-    return className;
-  }
-
-  const attribute = findCatalogAttributeForField(attributes, field, fieldKey);
-  if (attribute) {
-    return `{{${attribute.name}}}`;
-  }
-  if (canonical === 'entityId') {
-    return '{{Id}}';
-  }
-
-  return undefined;
+  return events.filter(event => equalsIgnoreCase(event.eventType, eventType));
 }
 
 function setMappingEditorStatus(message, status = 'normal') {
@@ -11615,7 +11531,7 @@ function mappingDraftValidationStatus(message) {
     };
   }
 
-  const selectedClass = $('#mappingEditClass')?.value ?? '';
+  const selectedClass = mappingProfileEditorContext()?.className ?? '';
   const selectedToken = normalizeClassName(selectedClass);
   const selectedIssues = selectedToken
     ? validation.issues.filter(issue => mappingIssueMentionsClass(issue, selectedToken))
@@ -11672,36 +11588,42 @@ function compareText(left, right) {
   return String(left).localeCompare(String(right), undefined, { sensitivity: 'base' });
 }
 
-async function loadRulesMappingValidationContext() {
-  const [rulesDocument, zabbixCatalog, zabbixMetadata, cmdbuildCatalog] = await Promise.all([
-    api('/api/rules/current'),
-    api('/api/zabbix/catalog'),
-    api('/api/zabbix/metadata'),
-    api('/api/cmdbuild/catalog')
-  ]);
-  zabbixCatalog.templateCompatibility ??= { conflicts: zabbixMetadata.conflicts ?? [] };
-
-  state.currentRules = rulesDocument;
-  state.currentRules.content = cloneJson(rulesDocument.content ?? {});
-  setSessionIndicator(
-    'gitRules',
-    'read',
-    rulesDocument.source === 'active' ? 'sessionTraffic.readActive' : rulesDocument.source === 'git' ? 'sessionTraffic.readGit' : 'sessionTraffic.readDisk',
-    rulesVersionLabel(rulesDocument)
-  );
-  return { rulesDocument, zabbixCatalog, cmdbuildCatalog };
+function resetRuleControl() {
+  clear($('#mappingValidationSummary'));
+  $('#controlVersion').textContent = '';
+  setActionStatus($('#mappingValidationStatus'), t('mapping.validationNotRun'));
 }
 
 async function runMappingValidation() {
+  const selector = $('#controlSource');
+  const source = selector.value;
+  const draft = source === 'draft';
+  const snapshot = draft ? cloneJson(state.mappingDraftRules) : null;
+  resetRuleControl();
+  selector.disabled = true;
   setActionStatus($('#mappingValidationStatus'), t('mapping.validationRunning'), 'running');
-  const result = await loadRulesMappingValidationContext();
-  const validation = buildRulesMappingValidation(
-    result.rulesDocument.content ?? {},
-    result.zabbixCatalog,
-    result.cmdbuildCatalog
-  );
-  renderMappingValidationSummary(validation);
-  return result;
+  try {
+    // Checking the active document must not advance the revision of an open draft.
+    const [document, zabbix, metadata, cmdb] = await Promise.all([
+      draft ? { content: snapshot } : api('/api/rules/current'),
+      api('/api/zabbix/catalog'),
+      api('/api/zabbix/metadata'),
+      api('/api/cmdbuild/catalog')
+    ]);
+    if (source !== selector.value) return;
+    zabbix.templateCompatibility ??= { conflicts: metadata.conflicts ?? [] };
+    const rules = document.content ?? {};
+    const validation = buildRulesMappingValidation(rules, zabbix, cmdb);
+    for (const message of [...strategyErrors(rules), ...validateRulesConditions(rules)]) {
+      validation.issues.push({ severity: 'error', message });
+    }
+    $('#controlVersion').textContent = tf('control.version', {
+      source: t('control.' + source), version: rulesVersionLabel(document)
+    });
+    renderMappingValidationSummary(validation);
+  } finally {
+    selector.disabled = false;
+  }
 }
 
 function renderMappingValidationSummary(validation = { issues: [] }) {
@@ -11739,9 +11661,14 @@ function renderMappingValidationSummary(validation = { issues: [] }) {
   container.append(list);
 
   if (issues.length > 12) {
-    container.append(el('p', 'mapping-validation-more', tf('mapping.validationMore', {
+    const more = document.createElement('details');
+    more.append(el('summary', 'mapping-validation-more', tf('mapping.validationMore', {
       count: issues.length - 12
     })));
+    const rest = el('ul', 'mapping-validation-issues', '');
+    for (const issue of issues.slice(12)) rest.append(validationIssueNode(issue));
+    more.append(rest);
+    container.append(more);
   }
 }
 
@@ -11857,6 +11784,19 @@ function buildRulesMappingValidation(rules, zabbixCatalog, cmdbuildCatalog) {
     help: issue.help,
     fix: issue.fix
   });
+
+  for (const message of strategyWarnings(rules)) {
+    addIssue({ severity: 'warning', source: 'rules', message });
+  }
+  for (const tie of strategyTies(rules)) {
+    addIssue({
+      severity: 'warning',
+      source: 'rules',
+      message: tf('strategy.tie', {
+        profile: tie.profile, type: t('strategy.' + tie.key), priority: tie.priority, names: tie.names.join(', ')
+      })
+    });
+  }
 
   for (const group of referencedHostGroups(rules)) {
     if (!zabbixCatalogItemExists(zabbixCatalog.hostGroups ?? [], 'groupid', group.groupid, group.name)) {
@@ -12047,6 +11987,30 @@ function buildRulesMappingValidation(rules, zabbixCatalog, cmdbuildCatalog) {
   const unknownSourceFieldTokens = new Map();
   const unknownSourceFieldRefs = new Map();
   for (const item of mappingDeleteRuleItems(rules)) {
+    const profileName = requiredHostProfileName(item.rule);
+    const profile = (rules.hostProfiles ?? []).find(candidate => sameNormalized(candidate.name, profileName));
+    const className = profile && ruleClassConditions(profile)[0];
+    if (className && findCatalogClass(cmdbuildCatalog, className)) {
+      const attributes = catalogAttributesForClass(cmdbuildCatalog, className);
+      for (const field of conditionFields(item.rule.when)) {
+        if (['code', 'hostProfile', 'eventType', 'entityId'].includes(canonicalSourceField(field))) continue;
+        const configured = rules.source?.fields?.[field];
+        if (!configured) continue;
+        const root = configured.cmdbPath?.split('.')[1];
+        if (root?.startsWith('{domain:')) continue;
+        const attribute = root
+          ? attributes.find(attr => equalsIgnoreCase(attr.name, root))
+          : findCatalogAttributeForField(attributes, configured, field);
+        if (!isReadableMappingAttribute(attribute)) {
+          addIssue({
+            source: 'cmdbuild',
+            message: `Недоступен атрибут условия: ${className}.${root || field}`,
+            context: ruleDisplayName(item.rule),
+            tokens: sourceFieldTokens(field)
+          });
+        }
+      }
+    }
     for (const field of mappingDeleteSourceFieldsForItem(item.rule)) {
       const fieldKey = canonicalSourceField(field);
       if (isKnownMappingSourceField(rules, fieldKey)) {
@@ -12395,174 +12359,6 @@ function findCatalogAttributeForField(attributes, field, fieldKey) {
   return findCatalogAttribute(attributes, fieldKey, fieldKey);
 }
 
-function renderMappingZabbix(container, rules, catalog) {
-  clear(container);
-  appendMappingSection(container, 'JSON-RPC fields', (rules.zabbix?.expectedMonitoringFields ?? []).map(field => mappingNode({
-    label: field,
-    meta: 'payload',
-    tokens: [...monitoringFieldTokens(field), ...monitoringFieldRuleTokens(field, rules), 'target:payload'],
-    level: 1,
-    kind: 'target'
-  })));
-
-  appendMappingSection(container, 'Host groups', zabbixHostGroups(rules, catalog).map(group => mappingNode({
-    label: group.name || group.groupid,
-    meta: zabbixHostGroupMeta(group),
-    tokens: zabbixItemTokens(rules, 'hostGroups', group.groupid, group.name),
-    level: 1,
-    kind: 'zabbix'
-  })));
-
-  appendMappingSection(container, 'Templates', zabbixTemplates(rules, catalog).map(template => mappingNode({
-    label: template.name || template.host || template.templateid,
-    meta: `templateid ${template.templateid}`,
-    tokens: zabbixItemTokens(rules, 'templates', template.templateid, template.name || template.host),
-    level: 1,
-    kind: 'zabbix'
-  })));
-
-  appendMappingSection(container, 'Template groups', zabbixTemplateGroups(rules, catalog).map(group => mappingNode({
-    label: group.name || group.groupid,
-    meta: `groupid ${group.groupid}`,
-    tokens: zabbixItemTokens(rules, 'templateGroups', group.groupid, group.name),
-    level: 1,
-    kind: 'zabbix'
-  })));
-
-  appendMappingSection(container, 'Tags', zabbixTags(rules, catalog).map(tag => mappingNode({
-    label: tag.tag,
-    meta: tag.value ?? '',
-    tokens: zabbixItemTokens(rules, 'tags', tag.tag, tag.value),
-    level: 1,
-    kind: 'zabbix'
-  })));
-
-  for (const definition of zabbixExtensionDefinitions) {
-    const items = zabbixExtensionItems(rules, catalog, definition);
-    const totalCount = catalog.counts?.[definition.catalogKey] ?? items.length;
-    appendLazyMappingSection(container, `${zabbixExtensionTitle(definition)} (${totalCount})`, () => zabbixExtensionSectionNodes(definition, items, rules, catalog), {
-      expanded: false,
-      help: zabbixExtensionHelp(definition),
-      tokens: zabbixLazySectionTokens(definition, items, rules)
-    });
-  }
-}
-
-function renderMappingRules(container, rules, cmdbuildCatalog = null) {
-  clear(container);
-  const lookupFields = new Set(lookupSourceFields(rules, cmdbuildCatalog));
-
-  appendMappingSection(container, 'Class attribute fields', Object.entries(rules.source?.fields ?? {}).map(([fieldKey, field]) => mappingNode({
-    label: fieldKey,
-    meta: `${sourceFieldMeta(field)}${field.required ? ' required' : ''}${field.validationRegex ? ` | ${field.validationRegex}` : ''}`,
-    tokens: [
-      ...sourceFieldTokensForRule(fieldKey, field),
-      ...sourceFieldTargetTokens(fieldKey),
-      ...lookupFieldTokens(fieldKey, lookupFields)
-    ],
-    level: 1,
-    kind: 'source',
-    help: sourceFieldHelp(fieldKey, field)
-  })));
-
-  appendMappingSection(container, 'Event routing', (rules.eventRoutingRules ?? []).map(rule => mappingNode({
-    label: rule.eventType,
-    meta: `${rule.method}${rule.fallbackMethod ? ` / ${rule.fallbackMethod}` : ''}`,
-    tokens: eventRoutingRuleTokens(rule, rules),
-    level: 1,
-    kind: 'rule',
-    help: eventRoutingHelp(rule)
-  })));
-
-  appendHostProfilesSection(container, rules);
-  appendConversionRuleSection(container, 'Group rules', rules.groupSelectionRules ?? [], 'hostGroups', null, rules);
-  appendConversionRuleSection(container, 'Template rules', rules.templateSelectionRules ?? [], 'templates', null, rules);
-  appendConversionRuleSection(container, 'Template group rules', rules.templateGroupSelectionRules ?? [], 'templateGroups', null, rules);
-  appendConversionRuleSection(container, t('mapping.rules.interfaceAddress'), rules.interfaceAddressRules ?? [], 'interfaceAddress', null, rules);
-  appendConversionRuleSection(container, t('mapping.rules.interface'), rules.interfaceSelectionRules ?? [], 'interface', null, rules);
-  appendConversionRuleSection(container, 'Tag rules', rules.tagSelectionRules ?? [], 'tags', null, rules);
-  appendConversionRuleSection(container, 'Monitoring suppression rules', rules.monitoringSuppressionRules ?? [], 'monitoringSuppression', null, rules);
-  appendOptionalZabbixRuleSections(container, rules, null, appendMappingSection);
-
-  appendMappingSection(container, 'T4 templates', Object.entries(rules.t4Templates ?? {})
-    .filter(([, value]) => Array.isArray(value))
-    .map(([name, value]) => mappingNode({
-      label: name,
-      meta: `${value.length} lines`,
-      tokens: [`template:${normalizeToken(name)}`, ...templateTargetTokens(name)],
-      level: 1,
-      kind: 'template',
-      help: t4TemplateHelp(name)
-    })));
-}
-
-function renderMappingCmdbuild(container, rules, catalog) {
-  clear(container);
-  const classes = rules.source?.entityClasses ?? [];
-  const attributesByClass = new Map((catalog.attributes ?? []).map(item => [String(item.className).toLowerCase(), item.items ?? []]));
-  const lookupFieldNames = new Set(lookupSourceFields(rules, catalog));
-  const hierarchyNodes = cmdbClassHierarchyNodes(rules, catalog, attributesByClass);
-
-  appendMappingSection(container, 'CMDBuild class hierarchy', hierarchyNodes, {
-    expanded: false,
-    status: sectionStatusFromNodes(hierarchyNodes),
-    help: 'Иерархия классов CMDBuild. Классы из source.entityClasses помечены как configured, остальные являются кандидатами для будущего добавления в правила. Super/prototype-классы выделены отдельно.'
-  });
-
-  for (const className of classes) {
-    const catalogClass = findCatalogClass(catalog, className);
-    const superclass = catalogClass ? isCmdbCatalogSuperclass(catalog, catalogClass) : false;
-    const displayName = catalogClassDisplayName(catalog, className);
-    const classNode = mappingNode({
-      label: displayName,
-      meta: `${classMeta(catalog, className)}${displayName !== className ? ` / rules: ${className}` : ''}${superclass ? ' / superclass / attributes skipped' : ''}`,
-      tokens: [`class:${normalizeToken(className)}`, `match:className:${normalizeToken(className)}`, ...sourceFieldTokens('className')],
-      level: 1,
-      kind: superclass ? 'cmdb-super' : 'cmdb',
-      help: superclass
-        ? `CMDBuild superclass/prototype "${displayName}" формально присутствует в source.entityClasses, но атрибуты не раскрываются и не проверяются: карточек superclass нет и monitoring webhook по нему не ожидается.`
-        : `Класс CMDBuild "${displayName}" участвует в правилах как source entity. Сам класс создается и меняется в CMDBuild; в JSON правил можно только включить или исключить его из source.entityClasses, если webhook уже передает события этого класса.`
-    });
-    const classAttributes = !superclass
-      ? catalogAttributesForClass(catalog, catalogClass ?? className)
-      : [];
-    const fieldNodes = superclass ? [] : Object.entries(rules.source?.fields ?? {}).flatMap(([fieldKey, field]) => {
-      const attribute = isVirtualSourceFieldRule(fieldKey, field)
-        ? null
-        : findCatalogAttributeForField(classAttributes, field, fieldKey);
-      if (!sourceFieldCanUseCatalogAttribute(attribute, field)) {
-        return [];
-      }
-
-      const canonicalField = canonicalSourceField(fieldKey);
-      const nodes = [mappingNode({
-        label: attribute.name,
-        meta: `${attribute.type}${attribute.mandatory ? ' mandatory' : ''}`,
-        tokens: [
-          ...sourceFieldTokensForRule(fieldKey, field),
-          ...sourceFieldTargetTokens(fieldKey),
-          ...lookupFieldTokens(fieldKey, lookupFieldNames),
-          classFieldToken(className, canonicalField)
-        ],
-        level: 2,
-        kind: 'cmdb',
-        help: cmdbFieldHelp(className, fieldKey, field, attribute)
-      })];
-
-      if (lookupFieldNames.has(canonicalField)) {
-        nodes.push(...cmdbLookupNodes(rules, catalog, canonicalField, className, 3));
-      }
-
-      return nodes;
-    });
-
-    appendMappingSection(container, displayName, [classNode, ...fieldNodes], {
-      help: superclass
-        ? `Superclass/prototype "${displayName}" показан только как класс. Атрибуты и lookup-значения не раскрываются, потому что по superclass нет карточек и значимых webhook для мониторинга.`
-        : `Класс "${displayName}" в CMDBuild-части mapping. Атрибуты и lookup-справочники приходят из CMDBuild catalog. Без изменения источника можно редактировать только правила, которые читают эти атрибуты.`
-    });
-  }
-}
 
 function cmdbClassHierarchyNodes(rules, catalog, attributesByClass) {
   const configuredClasses = new Set((rules.source?.entityClasses ?? []).map(normalizeClassName));
@@ -13296,7 +13092,7 @@ function updateMappingSectionVisibility(scope = document) {
       setMappingSectionExpanded(section, false);
     }
   });
-  updateMappingModeControls(scope, hasAnyActiveNode);
+  updateMappingModeControls(scope);
 }
 
 function shouldHideUnmarkedMappingNode(node, marked) {
@@ -13332,7 +13128,7 @@ function isMappingEditMode(scope) {
   return Boolean(mappingRoot) && state.mappingMode === 'edit';
 }
 
-function updateMappingModeControls(scope = document, hasAnyActiveNode = null) {
+function updateMappingModeControls(scope = document) {
   const mappingRoot = scope?.id === 'mapping' ? scope : scope?.closest?.('#mapping') ?? $('#mapping');
   if (!mappingRoot) {
     return;
@@ -13340,19 +13136,6 @@ function updateMappingModeControls(scope = document, hasAnyActiveNode = null) {
 
   mappingRoot.classList.toggle('mapping-edit-mode', state.mappingMode === 'edit');
   $('#mappingEditor')?.classList.toggle('hidden', state.mappingMode !== 'edit');
-  updateMappingClearSelectionButton(hasAnyActiveNode);
-}
-
-function updateMappingClearSelectionButton(hasAnyActiveNode = null) {
-  const button = $('#mappingClearSelection');
-  if (!button) {
-    return;
-  }
-
-  const hasSelection = hasAnyActiveNode ?? Boolean($('#mapping')?.querySelector('.mapping-node.is-selected, .mapping-node.is-related'));
-  const viewMode = state.mappingMode !== 'edit';
-  button.classList.toggle('hidden', !viewMode);
-  button.disabled = !viewMode || !hasSelection;
 }
 
 function setMappingSectionExpanded(section, expanded) {
@@ -14802,18 +14585,13 @@ async function checkGitSettingsFromButton() {
       body: readGitSettingsForm()
     });
     fillGitSettingsStatusFields(result);
-    if (result.content) {
+    if (result.content && !state.mappingLoaded) {
       state.currentRules = {
         ...(state.currentRules ?? {}),
         content: result.content,
         path: result.resolvedPath,
         source: result.readMode
       };
-      if (state.mappingLoaded) {
-        initializeMappingDraft(result.content);
-        renderMapping(result.content, state.mappingZabbixCatalog, state.mappingCmdbuildCatalog);
-        updateMappingEditor();
-      }
     }
 
     const key = result.ok ? 'gitSettings.checkOk' : 'gitSettings.checkFailed';
@@ -14875,7 +14653,7 @@ async function saveGitSettings() {
 
 async function currentRulesContentForGitExport() {
   if (!state.currentRules?.content) {
-    state.currentRules = await api('/api/rules/current');
+    await loadRules();
   }
 
   const rules = state.mappingLoaded
@@ -15422,7 +15200,6 @@ function applyHelpText() {
     '#loadMapping': 'tooltip.loadMapping',
     '#mappingMode': 'tooltip.mappingMode',
     '#mappingEditAction': 'tooltip.mappingEditAction',
-    '#mappingClearSelection': 'tooltip.mappingClearSelection',
     '#mappingUndo': 'tooltip.mappingUndo',
     '#mappingRedo': 'tooltip.mappingRedo',
     '#mappingSaveAs': 'tooltip.mappingSaveAs',

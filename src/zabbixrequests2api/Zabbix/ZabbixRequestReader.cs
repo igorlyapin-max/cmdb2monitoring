@@ -8,7 +8,7 @@ public sealed class ZabbixRequestReader
 
     public ZabbixRequestDocument Read(string? key, string messageValue, string? hostOverride = null)
     {
-        using var document = JsonDocument.Parse(messageValue);
+        using var document = JsonDocument.Parse(messageValue, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)
         {
@@ -57,6 +57,7 @@ public sealed class ZabbixRequestReader
             SourceCode = ReadString(metadata, "sourceCode") ?? ReadString(metadata, "code"),
             IsMainProfile = isMainProfile,
             ConfiguredHostNaming = ReadBool(metadata, "configuredHostNaming"),
+            Identity = ReadString(metadata, "identity"),
             RulesVersion = ReadString(metadata, "rulesVersion"),
             SchemaVersion = ReadString(metadata, "schemaVersion"),
             FallbackForMethod = ReadString(metadata, "fallbackForMethod"),

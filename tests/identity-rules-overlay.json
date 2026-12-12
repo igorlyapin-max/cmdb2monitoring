@@ -1,0 +1,40 @@
+{
+  "hostProfiles": [
+    {
+      "name": "main",
+      "isMainProfile": true,
+      "when": { "expression": { "operator": "equals", "field": "className", "value": "Server" } },
+      "hostNaming": { "host": "${Code}" },
+      "interfaces": [
+        { "interfaceProfileRef": "agent", "mode": "ip", "valueField": "ipAddress",
+          "when": { "expression": { "operator": "exists", "field": "ipAddress" } } }
+      ]
+    }
+  ],
+  "selectionStrategies": { "templates": "firstMatch" },
+  "templateSelectionRules": [
+    {
+      "name": "first", "priority": 10,
+      "when": { "expression": { "operator": "all", "items": [
+        { "operator": "equals", "field": "hostProfile", "value": "main" }
+      ] } },
+      "templates": [{ "templateid": "10001", "name": "First" }]
+    },
+    {
+      "name": "next", "priority": 10,
+      "when": { "expression": { "operator": "all", "items": [
+        { "operator": "equals", "field": "hostProfile", "value": "main" }
+      ] } },
+      "templates": [{ "templateid": "10002", "name": "Second" }]
+    }
+  ],
+  "groupSelectionRules": [
+    {
+      "name": "servers",
+      "when": { "expression": { "operator": "all", "items": [
+        { "operator": "equals", "field": "hostProfile", "value": "main" }
+      ] } },
+      "hostGroups": [{ "groupid": "101", "name": "Servers" }]
+    }
+  ]
+}

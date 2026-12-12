@@ -95,10 +95,10 @@ public sealed class ZabbixBindingEventPublisher : IZabbixBindingEventPublisher, 
         producer.Dispose();
     }
 
-    private static bool ShouldPublish(ZabbixProcessingResult result)
+    internal static bool ShouldPublish(ZabbixProcessingResult result)
     {
         return result.Success
-            && result.ZabbixRequestSent
+            && (result.ZabbixRequestSent || result.IsCreateReplay)
             && (string.Equals(result.Method, "host.create", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(result.Method, "host.update", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(result.Method, "host.delete", StringComparison.OrdinalIgnoreCase));
@@ -130,7 +130,7 @@ public sealed class ZabbixBindingEventPublisher : IZabbixBindingEventPublisher, 
         return string.Equals(method, "host.delete", StringComparison.OrdinalIgnoreCase) ? "deleted" : "active";
     }
 
-    private static string BuildPayload(
+    internal static string BuildPayload(
         ZabbixProcessingResult result,
         ConsumeResult<string, string> input,
         string eventType,

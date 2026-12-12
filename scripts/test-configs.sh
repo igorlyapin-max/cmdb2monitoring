@@ -7,5 +7,6 @@ cd "$ROOT_DIR"
 ./scripts/dotnet run --project tests/configvalidation/configvalidation.csproj -- "$ROOT_DIR"
 ./scripts/dotnet run --project tests/cmdbresolver/cmdbresolver.csproj -- "$ROOT_DIR"
 ./scripts/dotnet run --project tests/zabbixbindings/zabbixbindings.csproj -- "$ROOT_DIR"
+./scripts/dotnet run --project tests/zabbixwriter/zabbixwriter.csproj
 npm --prefix src/monitoring-ui-api test
 ./scripts/validate-observability.sh

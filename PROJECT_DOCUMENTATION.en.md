@@ -253,13 +253,13 @@ The rules file defines:
 
 Zabbix host identity during `update/delete`:
 
-- priority 1: explicit `zabbix_hostid` from webhook payload or `source.fields.zabbixHostId`; for a concrete `hostProfiles[]` item, `hostProfiles[].zabbixHostIdField` is also respected;
+- priority 1: `hostProfiles[].zabbixHostIdField` if configured. Only main profiles can use the shared `zabbix_hostid` from the payload;
 - priority 2: stored CMDBuild reverse binding. For the main profile, `cmdbkafka2zabbix` reads the source card and uses `Cmdbuild:MainHostIdAttributeName`, default `zabbix_main_hostid`. For an additional profile, it reads `Cmdbuild:BindingClassName`, default `ZabbixHostBinding`, and looks for an active card by `OwnerClass + OwnerCardId + HostProfile`;
-- priority 3: fallback `host.get` by the computed technical host name. The name is built by `normalization.hostName` or `hostProfiles[].hostNameTemplate` and must use stable CMDBuild identity: class, `id`, immutable `code`, and profile name. IP/DNS must not be part of the host identifier if those values can change;
+- priority 3: exact match of the writer-managed `cmdb2monitoring.identity` tag. Configure a permanent, unique `CMDBUILD_SOURCE_ID` for each source deployment. The tag hashes the source ID, class, card ID and profile. A matching name is not evidence of ownership;
 - after `host.get`, `zabbixrequests2api` reads the found `hostid`, existing interfaces/templates, and builds the actual `host.update` or `host.delete`;
-- if CMDBuild binding data cannot be read or returns an empty value, the converter logs the condition and uses fallback `host.get` when the route defines it. Stage 2 therefore keeps old rules working while reducing update/delete dependency on host name once `zabbixbindings2cmdbuild` has written hostids.
-- when the primary IP changes, the host is still found by name and the new IP is applied as an interface update. For the first interface, if no exact match exists, the first existing `interfaceid` is reused, so a primary IP change updates the existing Zabbix host. Additional interfaces depend on profile rules and type/port/address matching;
-- the `cmdb.id` tag is written to Zabbix as useful metadata, but the current fallback lookup searches by technical host name, not by tag. Service state files store processing progress, not a `CMDBuild id -> Zabbix hostid` registry.
+- a replayed create restores the binding only on a single verified tag match. Conflicting tags or an ambiguous result require manual reconciliation. For untagged old hosts verify ownership manually and set the correct main or additional binding in CMDBuild;
+- when the primary IP changes, the host is still found by ID or exact identity tag and the new IP is applied as an interface update. For the first interface, if no exact match exists, the first existing `interfaceid` is reused, so a primary IP change updates the existing Zabbix host. Additional interfaces depend on profile rules and type/port/address matching;
+- drain outstanding requests before upgrading writer, converter and BFF together. Older create and fallback messages lack the required identity.
 
 During `host.update`, `groups[]`, `templates[]`, `tags[]`, `macros[]`, and `inventory` are merged with the current Zabbix host state. `zabbixrequests2api` reads the current host first, preserves external values that are not present in the rules payload, and adds or overrides only values from rules: groups by `groupid`, templates by `templateid`, tags by the `tag/value` pair, macros by `macro`, and inventory by field name. `templates_clear` remains an explicit removal operation for conflicting templates and is filtered to template IDs that are actually linked. `interfaces[]` intentionally keep the previous authoritative behavior: rules define the resulting interface list, while the writer only injects existing `interfaceid` values for a valid update.
 
@@ -267,6 +267,7 @@ Zabbix template compatibility. Before `host.create` and before the actual merged
 
 Rules reload:
 
+- `POST /admin/rules-validate` on the reload origin uses the reload bearer token. BFF verifies the candidate hash and current revision before writing. Validation failure keeps the old file and draft;
 - `POST /admin/reload-rules` in `cmdbkafka2zabbix` reloads conversion rules through `IConversionRulesProvider`;
 - `GET /admin/rules-status` returns the current provider `name`, `schemaVersion`, `rulesVersion`, location, and git/version without reloading rules;
 - the endpoint has no direct Git logic; the current provider runs `git pull --ff-only` only when both `ConversionRules:ReadFromGit=true` and `ConversionRules:PullOnReload=true`;

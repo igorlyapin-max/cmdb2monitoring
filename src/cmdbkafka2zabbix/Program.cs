@@ -77,6 +77,7 @@ builder.Services.AddOptions<KafkaOptions>()
 
 builder.Services.AddOptions<ConversionRulesOptions>()
     .Bind(builder.Configuration.GetSection(ConversionRulesOptions.SectionName))
+    .Validate(options => !string.IsNullOrWhiteSpace(options.SourceId), "ConversionRules:SourceId must identify this CMDBuild instance.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.RepositoryPath), "Conversion rules repository path is required.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.BaseDirectory), "Conversion rules base directory is required.")
     .Validate(options => !string.IsNullOrWhiteSpace(options.RulesFilePath), "Conversion rules file path is required.")
@@ -205,6 +206,7 @@ app.MapServiceRuntimeEndpoints(serviceOptions.Name, serviceOptions.HealthRoute);
 
 if (!string.IsNullOrWhiteSpace(serviceOptions.RulesReloadRoute))
 {
+    app.MapPost("/admin/rules-validate", RulesValidationEndpoint.HandleAsync);
     app.MapPost(
         serviceOptions.RulesReloadRoute,
         async (HttpContext context, IConversionRulesProvider rulesProvider, IOptions<ServiceOptions> options, CancellationToken cancellationToken) =>

@@ -27,6 +27,19 @@ public sealed record ZabbixProcessingResult(
 {
     public string? CorrelationId { get; init; }
 
+    public bool IsCreateReplay { get; private init; }
+
+    internal static ZabbixProcessingResult FromCreateReplay(ZabbixRequestDocument request, string hostId, string host)
+    {
+        return FromApiResult(request, new ZabbixApiCallResult(true, null, null, null)) with
+        {
+            Host = host,
+            ZabbixHostId = hostId,
+            ZabbixRequestSent = false,
+            IsCreateReplay = true
+        };
+    }
+
     public static ZabbixProcessingResult FromValidationError(
         ZabbixRequestDocument? request,
         string errorCode,

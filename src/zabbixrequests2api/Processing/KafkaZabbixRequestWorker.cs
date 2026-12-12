@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cmdb2Monitoring.Kafka;
 using Cmdb2Monitoring.Logging;
 using Cmdb2Monitoring.Metrics;
@@ -27,6 +28,7 @@ public sealed class KafkaZabbixRequestWorker(
     IOptions<ExtendedDebugLoggingOptions> debugLoggingOptions,
     ILogger<KafkaZabbixRequestWorker> logger) : BackgroundService
 {
+    private const string IdentityTag = "cmdb2monitoring.identity";
     private readonly object inFlightLock = new();
     private Task? inFlightTask;
     private volatile bool stopRequested;
@@ -411,7 +413,7 @@ public sealed class KafkaZabbixRequestWorker(
         }
     }
 
-    private async Task<ZabbixProcessingResult> ProcessRequestWithRetryAsync(
+    internal async Task<ZabbixProcessingResult> ProcessRequestWithRetryAsync(
         ZabbixRequestDocument request,
         CancellationToken cancellationToken)
     {
@@ -479,356 +481,264 @@ public sealed class KafkaZabbixRequestWorker(
         ZabbixRequestDocument request,
         CancellationToken cancellationToken)
     {
-        request = await dynamicHostGroupResolver.ResolveAsync(request, cancellationToken);
-        var validation = await requestValidator.ValidateAsync(request, cancellationToken);
-        if (!validation.IsValid)
+        var shape = ZabbixRequestValidator.ValidateShape(request);
+        if (!shape.IsValid) return ValidationFailure(request, shape);
+
+        var create = string.Equals(request.Method, "host.create", StringComparison.OrdinalIgnoreCase);
+        var fallback = request.IsUpdateFallback || request.IsDeleteFallback;
+        if (!create && !fallback && !IsHostUpdateOrDeleteRequest(request))
+            return await ExecuteValidatedAsync(request, cancellationToken);
+
+        var byIdentity = create || fallback;
+        var invalid = ValidateIdentityPayload(request, byIdentity) ?? ValidateProtectedHostPayload(request);
+        if (invalid is not null) return invalid;
+
+        var update = IsDirectUpdateRequest(request) || request.IsUpdateFallback;
+        var (hosts, error) = await ResolveTargetsAsync(request, byIdentity, update, cancellationToken);
+        if (error is not null) return error;
+        if (hosts.Length == 0)
         {
-            logger.LogBasic(
-                debugLoggingOptions,
-                "Rejected Zabbix request {Method} for entity {EntityId}: {ValidationErrorCode} {ValidationErrorMessage}",
-                request.Method,
-                request.EntityId ?? "<unknown>",
-                validation.PrimaryErrorCode(),
-                validation.PrimaryErrorMessage());
-            return ZabbixProcessingResult.FromValidationError(
-                request,
-                validation.PrimaryErrorCode(),
-                validation.PrimaryErrorMessage(),
-                validation.MissingHostGroups.ToArray(),
-                validation.MissingTemplates.ToArray(),
-                validation.MissingTemplateGroups.ToArray());
+            if (create) return await CreateHostAsync(request, cancellationToken);
+            return await MissingFallbackAsync(request, cancellationToken);
         }
 
-        var protectedPayloadResult = ValidateProtectedHostPayload(request);
-        if (protectedPayloadResult is not null)
+        var target = hosts[0];
+        if (create)
         {
-            return protectedPayloadResult;
+            logger.LogBasic(debugLoggingOptions, "Restoring binding for existing host {HostId} on host.create replay", target.HostId);
+            return ZabbixProcessingResult.FromCreateReplay(request, target.HostId, target.Host!);
         }
 
-        if (request.ConfiguredHostNaming && (request.Method is "host.create" or "host.update"))
+        if (!update)
         {
-            var conflict = await ValidateConfiguredHostNamesAsync(request, cancellationToken);
-            if (conflict is not null) return conflict;
+            var delete = fallback
+                ? requestReader.Read(request.EntityId, BuildHostDeleteRequestJson(request, target.HostId), target.Host)
+                : request;
+            var result = await ExecuteValidatedAsync(delete, cancellationToken);
+            return hosts.Length == 1 ? result with { Host = target.Host, ZabbixHostId = result.Success ? target.HostId : null } : result;
         }
 
-        if (IsDirectUpdateRequest(request) && (request.ConfiguredHostNaming || HasMergeableHostUpdateFields(request.Params)))
-        {
-            logger.LogBasic(
-                debugLoggingOptions,
-                "Processing direct mergeable host.update for entity {EntityId}, host {Host}",
-                request.EntityId ?? "<unknown>",
-                request.Host ?? "<unknown>");
-            return await ProcessDirectUpdateAsync(request, cancellationToken);
-        }
-
-        var protectedMutationResult = await ValidateProtectedHostMutationAsync(request, cancellationToken);
-        if (protectedMutationResult is not null)
-        {
-            return protectedMutationResult;
-        }
-
-        logger.LogBasic(
-            debugLoggingOptions,
-            "Sending Zabbix API request {Method} for entity {EntityId}, host {Host}",
-            request.Method,
-            request.EntityId ?? "<unknown>",
-            request.Host ?? "<unknown>");
-        var apiResult = await zabbixClient.ExecuteAsync(request, cancellationToken);
-        if (IsDeleteFallbackRequest(request))
-        {
-            return await ProcessDeleteFallbackAsync(request, apiResult, cancellationToken);
-        }
-
-        if (IsUpdateFallbackRequest(request))
-        {
-            return await ProcessUpdateFallbackAsync(request, apiResult, cancellationToken);
-        }
-
-        return ZabbixProcessingResult.FromApiResult(request, apiResult);
+        var desired = fallback ? request.FallbackUpdateParams : request.Params;
+        if (desired.ValueKind != JsonValueKind.Object)
+            return Reject(request, "missing_update_payload", "Fallback host.update params are missing.");
+        var requestedHost = ReadString(desired, "host") ?? target.Host;
+        var merged = requestReader.Read(request.EntityId, BuildHostUpdateRequestJson(request, desired, target), requestedHost);
+        var conflict = await CheckNamesAsync(merged, target.HostId, lookupHost: null, cancellationToken);
+        var outcome = conflict ?? await ExecuteValidatedAsync(merged, cancellationToken);
+        return outcome.Success ? outcome : outcome with { Host = target.Host };
     }
 
-    private async Task<ZabbixProcessingResult> ProcessDeleteFallbackAsync(
-        ZabbixRequestDocument lookupRequest,
-        ZabbixApiCallResult lookupResult,
-        CancellationToken cancellationToken)
+    private static ZabbixProcessingResult? ValidateIdentityPayload(ZabbixRequestDocument request, bool required)
     {
-        if (!lookupResult.Success)
+        if (required && request.Identity is null)
+            return Reject(request, "missing_host_identity", "A trusted host identity is required for create and fallback.");
+        if (request.Identity is { } identity && (identity.Length != 67
+            || !identity.StartsWith("v1:", StringComparison.Ordinal)
+            || identity.AsSpan(3).ContainsAnyExcept("0123456789abcdef")))
+            return Reject(request, "invalid_host_identity", "Invalid host identity format.");
+
+        foreach (var payload in new[] { request.Params, request.FallbackCreateParams, request.FallbackUpdateParams })
         {
-            return ZabbixProcessingResult.FromApiResult(lookupRequest, lookupResult);
+            if (payload.ValueKind != JsonValueKind.Object) continue;
+            if (payload.EnumerateObject().Any(p => !p.NameEquals("tags") && SameScalar(p.Name, "tags")))
+                return Reject(request, "invalid_tags", "Host tags must use the canonical tags property.");
+            if (!payload.TryGetProperty("tags", out var tags)) continue;
+            if (tags.ValueKind != JsonValueKind.Array)
+                return Reject(request, "invalid_tags", "Host tags must be an array.");
+            if (tags.EnumerateArray().Any(IsIdentityTag))
+                return Reject(request, "reserved_host_tag", "The host identity tag is writer-owned.");
         }
 
-        var hostInfo = ReadFirstHostLookupInfo(lookupResult.ResponseJson);
-        if (hostInfo is null)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                lookupRequest,
-                "host_not_found",
-                $"Zabbix host '{lookupRequest.Host ?? "<unknown>"}' was not found for delete fallback.",
-                [],
-                [],
-                []);
-        }
-
-        var deleteRequestJson = BuildHostDeleteRequestJson(lookupRequest, hostInfo.HostId);
-        var deleteRequest = requestReader.Read(lookupRequest.EntityId, deleteRequestJson, lookupRequest.Host);
-        var deleteValidation = await requestValidator.ValidateAsync(deleteRequest, cancellationToken);
-        if (!deleteValidation.IsValid)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                deleteRequest,
-                deleteValidation.PrimaryErrorCode(),
-                deleteValidation.PrimaryErrorMessage(),
-                deleteValidation.MissingHostGroups.ToArray(),
-                deleteValidation.MissingTemplates.ToArray(),
-                deleteValidation.MissingTemplateGroups.ToArray());
-        }
-
-        var protectedHostResult = RejectProtectedAggregateHost(deleteRequest, hostInfo);
-        if (protectedHostResult is not null)
-        {
-            return protectedHostResult;
-        }
-
-        var deleteResult = await zabbixClient.ExecuteAsync(deleteRequest, cancellationToken);
-        return ZabbixProcessingResult.FromApiResult(deleteRequest, deleteResult);
+        return null;
     }
 
-    private async Task<ZabbixProcessingResult> ProcessUpdateFallbackAsync(
-        ZabbixRequestDocument lookupRequest,
-        ZabbixApiCallResult lookupResult,
-        CancellationToken cancellationToken)
+    private async Task<(ZabbixHostLookupInfo[] Hosts, ZabbixProcessingResult? Error)> ResolveTargetsAsync(
+        ZabbixRequestDocument request, bool byIdentity, bool update, CancellationToken cancellationToken)
     {
-        if (!lookupResult.Success)
+        // Never forward the converter's name filter as a mutation target.
+        var ids = byIdentity ? [] : ReadMutationHostIds(request).OfType<string>().Distinct().ToArray();
+        var query = new Dictionary<string, object>
         {
-            return ZabbixProcessingResult.FromApiResult(lookupRequest, lookupResult);
+            ["output"] = new[] { "hostid", "host", "name" },
+            ["selectTags"] = new[] { "tag", "value" }
+        };
+        if (byIdentity)
+        {
+            query["tags"] = new[] { new { tag = IdentityTag, value = request.Identity, @operator = 1 } };
+            query["limit"] = 2;
+        }
+        else
+        {
+            query["hostids"] = ids;
         }
 
-        var hostInfo = ReadFirstHostLookupInfo(lookupResult.ResponseJson);
-        if (hostInfo is null)
+        if (update)
         {
-            if (lookupRequest.CreateOnUpdateWhenMissing)
-            {
-                logger.LogBasic(
-                    debugLoggingOptions,
-                    "Zabbix update fallback did not find host {Host}; create-on-update is enabled",
-                    lookupRequest.Host ?? "<unknown>");
-                return await ProcessCreateOnMissingUpdateAsync(lookupRequest, cancellationToken);
-            }
-
-            return ZabbixProcessingResult.FromValidationError(
-                lookupRequest,
-                "host_not_found",
-                $"Zabbix host '{lookupRequest.Host ?? "<unknown>"}' was not found for update fallback.",
-                [],
-                [],
-                []);
+            query["selectInterfaces"] = new[] { "interfaceid", "type", "main", "useip", "ip", "dns", "port" };
+            query["selectHostGroups"] = new[] { "groupid", "name" };
+            query["selectParentTemplates"] = new[] { "templateid" };
+            query["selectMacros"] = new[] { "hostmacroid", "macro", "value", "description", "type" };
+            query["selectInventory"] = "extend";
         }
 
-        if (lookupRequest.FallbackUpdateParams.ValueKind != JsonValueKind.Object)
+        var (hosts, lookupError) = await LookupHostsAsync(request, query, cancellationToken);
+        if (lookupError is not null) return ([], lookupError);
+        if (byIdentity && hosts.Length > 1)
+            return ([], Reject(request, "host_identity_ambiguous", "Multiple hosts have the same identity; manual reconciliation required."));
+        if (!byIdentity && (hosts.Length != ids.Length || !ids.ToHashSet().SetEquals(hosts.Select(h => h.HostId))))
+            return ([], Reject(request, "host_not_found", "Could not verify all requested Zabbix host IDs."));
+
+        foreach (var host in hosts)
         {
-            return ZabbixProcessingResult.FromValidationError(
-                lookupRequest,
-                "missing_update_payload",
-                "Fallback host.update params are missing in cmdb2monitoring metadata.",
-                [],
-                [],
-                []);
+            var protection = RejectProtectedAggregateHost(request, host);
+            if (protection is not null) return ([], protection);
+
+            var markers = host.Tags.Where(IsIdentityTag).ToArray();
+            if (!byIdentity && markers.Length == 0) continue;
+            if (markers.Length != 1 || request.Identity is null
+                || ReadString(markers[0], "tag") != IdentityTag || ReadString(markers[0], "value") != request.Identity)
+                return ([], Reject(request, "host_identity_conflict", "Host identity could not be verified; manual reconciliation required."));
         }
 
-        var existingProtectedHostResult = RejectProtectedAggregateHost(lookupRequest, hostInfo);
-        if (existingProtectedHostResult is not null)
-        {
-            return existingProtectedHostResult;
-        }
-
-        var updateRequestJson = BuildHostUpdateRequestJson(
-            lookupRequest,
-            hostInfo);
-        logger.LogVerbose(
-            debugLoggingOptions,
-            "Built fallback host.update payload for hostid {HostId}: {ZabbixPayload}",
-            hostInfo.HostId,
-            updateRequestJson);
-        var updateRequest = requestReader.Read(lookupRequest.EntityId, updateRequestJson, lookupRequest.Host);
-        updateRequest = await dynamicHostGroupResolver.ResolveAsync(updateRequest, cancellationToken);
-        var updateValidation = await requestValidator.ValidateAsync(updateRequest, cancellationToken);
-        if (!updateValidation.IsValid)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                updateRequest,
-                updateValidation.PrimaryErrorCode(),
-                updateValidation.PrimaryErrorMessage(),
-                updateValidation.MissingHostGroups.ToArray(),
-                updateValidation.MissingTemplates.ToArray(),
-                updateValidation.MissingTemplateGroups.ToArray());
-        }
-
-        var protectedPayloadResult = ValidateProtectedHostPayload(updateRequest);
-        if (protectedPayloadResult is not null)
-        {
-            return protectedPayloadResult;
-        }
-
-        var updateResult = await zabbixClient.ExecuteAsync(updateRequest, cancellationToken);
-        return ZabbixProcessingResult.FromApiResult(updateRequest, updateResult);
+        return (hosts, null);
     }
 
-    private async Task<ZabbixProcessingResult?> ValidateConfiguredHostNamesAsync(
+    private static bool IsIdentityTag(JsonElement item) =>
+        string.Equals(ReadString(item, "tag")?.Trim(), IdentityTag, StringComparison.OrdinalIgnoreCase);
+
+    private async Task<ZabbixProcessingResult> MissingFallbackAsync(
         ZabbixRequestDocument request, CancellationToken cancellationToken)
     {
-        var hostId = ReadString(request.Params, "hostid");
-        foreach (var field in new[] { "host", "name" })
+        if (request.IsUpdateFallback && request.CreateOnUpdateWhenMissing && !request.ConfiguredHostNaming)
         {
-            var value = ReadString(request.Params, field);
-            if (string.IsNullOrWhiteSpace(value)) continue;
-            var json = JsonSerializer.Serialize(new
+            if (request.FallbackCreateParams.ValueKind != JsonValueKind.Object)
+                return Reject(request, "missing_create_payload", "Fallback host.create params are missing.");
+            var create = requestReader.Read(request.EntityId, BuildHostCreateRequestJson(request));
+            return await CreateHostAsync(create, cancellationToken, request.Host);
+        }
+
+        var error = await CheckNamesAsync(request, null, request.Host, cancellationToken);
+        return error ?? Reject(request, "host_not_found", "No Zabbix host with the requested identity was found.");
+    }
+
+    private async Task<ZabbixProcessingResult> CreateHostAsync(
+        ZabbixRequestDocument request, CancellationToken cancellationToken, string? lookupHost = null)
+    {
+        var shape = ZabbixRequestValidator.ValidateShape(request);
+        if (!shape.IsValid) return ValidationFailure(request, shape);
+        var error = await CheckNamesAsync(request, null, lookupHost, cancellationToken);
+        if (error is not null) return error;
+
+        var root = JsonNode.Parse(request.RawJson)!.AsObject();
+        var parameters = root["params"]!.AsObject();
+        var tags = (parameters["tags"] ??= new JsonArray()).AsArray();
+        tags.Add(new JsonObject { ["tag"] = IdentityTag, ["value"] = request.Identity });
+        var tagged = requestReader.Read(request.EntityId, root.ToJsonString());
+        tagged.CorrelationId = request.CorrelationId;
+        return await ExecuteValidatedAsync(tagged, cancellationToken);
+    }
+
+    private async Task<ZabbixProcessingResult?> CheckNamesAsync(
+        ZabbixRequestDocument request, string? allowedId, string? lookupHost, CancellationToken cancellationToken)
+    {
+        var payload = request.IsUpdateFallback ? request.FallbackUpdateParams : request.Params;
+        var host = ReadString(payload, "host");
+        var name = ReadString(payload, "name");
+        if (request.Method.Equals("host.create", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(name))
+            name = host;
+
+        foreach (var (field, values) in new[] { ("host", new[] { host, lookupHost }), ("name", new[] { name }) })
+        {
+            var candidates = values.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct().ToArray();
+            if (candidates.Length == 0) continue;
+            var (hosts, error) = await LookupHostsAsync(request, new
             {
-                jsonrpc = "2.0",
-                method = "host.get",
-                @params = new { output = new[] { "hostid" }, filter = new Dictionary<string, string[]> { [field] = [value] } },
-                id = request.Id
-            });
-            var lookup = requestReader.Read(request.EntityId, json);
-            var result = await zabbixClient.ExecuteAsync(lookup, cancellationToken);
-            if (!result.Success) return ZabbixProcessingResult.FromApiResult(request, result);
-            if (ReadHostLookupInfos(result.ResponseJson).Any(found => found.HostId != hostId))
-                return ZabbixProcessingResult.FromValidationError(request, "host_name_conflict",
-                    "The requested Zabbix name belongs to another host.", [], [], []);
+                output = new[] { "hostid" },
+                filter = new Dictionary<string, string?[]> { [field] = candidates }
+            }, cancellationToken, identifiersOnly: true);
+            if (error is not null) return error;
+            if (hosts.Any(host => host.HostId != allowedId))
+                return Reject(request, "host_name_conflict", "Zabbix name belongs to another host; manual reconciliation required.");
         }
         return null;
     }
 
-    private async Task<ZabbixProcessingResult> ProcessDirectUpdateAsync(
-        ZabbixRequestDocument updateRequest,
-        CancellationToken cancellationToken)
+    private async Task<(ZabbixHostLookupInfo[] Hosts, ZabbixProcessingResult? Error)> LookupHostsAsync(
+        ZabbixRequestDocument request, object parameters, CancellationToken cancellationToken, bool identifiersOnly = false)
     {
-        var hostId = ReadString(updateRequest.Params, "hostid");
-        if (string.IsNullOrWhiteSpace(hostId))
+        var json = JsonSerializer.Serialize(new
         {
-            return ZabbixProcessingResult.FromValidationError(
-                updateRequest,
-                "missing_hostid",
-                "host.update params.hostid is required for mergeable host update fields.",
-                [],
-                [],
-                []);
-        }
-
-        var lookupRequestJson = BuildHostGetByIdRequestJson(updateRequest, hostId);
-        var lookupRequest = requestReader.Read(updateRequest.EntityId, lookupRequestJson, updateRequest.Host);
-        var lookupValidation = await requestValidator.ValidateAsync(lookupRequest, cancellationToken);
-        if (!lookupValidation.IsValid)
+            jsonrpc = "2.0", method = "host.get", @params = parameters, id = request.Id
+        });
+        ZabbixApiCallResult result;
+        try
         {
-            return ZabbixProcessingResult.FromValidationError(
-                lookupRequest,
-                lookupValidation.PrimaryErrorCode(),
-                lookupValidation.PrimaryErrorMessage(),
-                lookupValidation.MissingHostGroups.ToArray(),
-                lookupValidation.MissingTemplates.ToArray(),
-                lookupValidation.MissingTemplateGroups.ToArray());
+            result = await zabbixClient.ExecuteAsync(requestReader.Read(request.EntityId, json), cancellationToken);
         }
-
-        var lookupResult = await zabbixClient.ExecuteAsync(lookupRequest, cancellationToken);
-        if (!lookupResult.Success)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            return ZabbixProcessingResult.FromApiResult(lookupRequest, lookupResult);
+            throw new InvalidOperationException($"host.get failed before mutation: {ex.Message}", ex);
         }
+        if (!result.Success)
+            return ([], Reject(request, result.ErrorCode ?? "host_lookup_failed", $"host.get failed before mutation: {result.ErrorMessage}"));
 
-        var hostInfo = ReadFirstHostLookupInfo(lookupResult.ResponseJson);
-        if (hostInfo is null)
+        // Only a well-formed empty array establishes absence and permits create.
+        try
         {
-            return ZabbixProcessingResult.FromValidationError(
-                updateRequest,
-                "host_not_found",
-                $"Zabbix hostid '{hostId}' was not found for update merge.",
-                [],
-                [],
-                []);
+            using var document = JsonDocument.Parse(result.ResponseJson ?? "", new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("error", out _)
+                && root.TryGetProperty("result", out var rows) && rows.ValueKind == JsonValueKind.Array
+                && rows.EnumerateArray().All(row => IsValidLookupRow(row, identifiersOnly)))
+                return (ReadHostLookupInfos(rows), null);
         }
-
-        var existingProtectedHostResult = RejectProtectedAggregateHost(updateRequest, hostInfo);
-        if (existingProtectedHostResult is not null)
+        catch (JsonException)
         {
-            return existingProtectedHostResult;
+            // Never treat an unreadable response as an empty search.
         }
-
-        var mergedUpdateRequestJson = BuildHostUpdateRequestJson(
-            updateRequest,
-            updateRequest.Params,
-            hostInfo);
-        logger.LogVerbose(
-            debugLoggingOptions,
-            "Built merged host.update payload for hostid {HostId}: {ZabbixPayload}",
-            hostInfo.HostId,
-            mergedUpdateRequestJson);
-        var mergedUpdateRequest = requestReader.Read(updateRequest.EntityId, mergedUpdateRequestJson, updateRequest.Host);
-        mergedUpdateRequest = await dynamicHostGroupResolver.ResolveAsync(mergedUpdateRequest, cancellationToken);
-        var mergedValidation = await requestValidator.ValidateAsync(mergedUpdateRequest, cancellationToken);
-        if (!mergedValidation.IsValid)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                mergedUpdateRequest,
-                mergedValidation.PrimaryErrorCode(),
-                mergedValidation.PrimaryErrorMessage(),
-                mergedValidation.MissingHostGroups.ToArray(),
-                mergedValidation.MissingTemplates.ToArray(),
-                mergedValidation.MissingTemplateGroups.ToArray());
-        }
-
-        var protectedPayloadResult = ValidateProtectedHostPayload(mergedUpdateRequest);
-        if (protectedPayloadResult is not null)
-        {
-            return protectedPayloadResult;
-        }
-
-        var mergedUpdateResult = await zabbixClient.ExecuteAsync(mergedUpdateRequest, cancellationToken);
-        return ZabbixProcessingResult.FromApiResult(mergedUpdateRequest, mergedUpdateResult);
+        return ([], Reject(request, "invalid_host_lookup", "host.get returned an invalid or incomplete response."));
     }
 
-    private async Task<ZabbixProcessingResult> ProcessCreateOnMissingUpdateAsync(
-        ZabbixRequestDocument lookupRequest,
-        CancellationToken cancellationToken)
+    private static bool IsValidLookupRow(JsonElement row, bool identifiersOnly)
     {
-        if (lookupRequest.FallbackCreateParams.ValueKind != JsonValueKind.Object)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                lookupRequest,
-                "missing_create_payload",
-                "Fallback host.create params are missing in cmdb2monitoring metadata.",
-                [],
-                [],
-                []);
-        }
-
-        var createRequestJson = BuildHostCreateRequestJson(lookupRequest);
-        logger.LogVerbose(
-            debugLoggingOptions,
-            "Built create-on-update host.create payload for host {Host}: {ZabbixPayload}",
-            lookupRequest.Host ?? "<unknown>",
-            createRequestJson);
-        var createRequest = requestReader.Read(lookupRequest.EntityId, createRequestJson, lookupRequest.Host);
-        createRequest = await dynamicHostGroupResolver.ResolveAsync(createRequest, cancellationToken);
-        var createValidation = await requestValidator.ValidateAsync(createRequest, cancellationToken);
-        if (!createValidation.IsValid)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                createRequest,
-                createValidation.PrimaryErrorCode(),
-                createValidation.PrimaryErrorMessage(),
-                createValidation.MissingHostGroups.ToArray(),
-                createValidation.MissingTemplates.ToArray(),
-                createValidation.MissingTemplateGroups.ToArray());
-        }
-
-        var protectedPayloadResult = ValidateProtectedHostPayload(createRequest);
-        if (protectedPayloadResult is not null)
-        {
-            return protectedPayloadResult;
-        }
-
-        var createResult = await zabbixClient.ExecuteAsync(createRequest, cancellationToken);
-        return ZabbixProcessingResult.FromApiResult(createRequest, createResult);
+        if (ReadString(row, "hostid") is not { Length: > 0 } id || !id.All(char.IsAsciiDigit) || id[0] == '0')
+            return false;
+        return identifiersOnly || (row.TryGetProperty("host", out var host) && host.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(host.GetString())
+            && row.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String
+            && row.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array
+            && tags.EnumerateArray().All(tag => tag.ValueKind == JsonValueKind.Object
+                && tag.TryGetProperty("tag", out var key) && key.ValueKind == JsonValueKind.String
+                && !string.IsNullOrWhiteSpace(key.GetString())
+                && tag.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.String));
     }
+
+    private async Task<ZabbixProcessingResult> ExecuteValidatedAsync(
+        ZabbixRequestDocument request, CancellationToken cancellationToken)
+    {
+        var shape = ZabbixRequestValidator.ValidateShape(request);
+        if (!shape.IsValid) return ValidationFailure(request, shape);
+        var protection = ValidateProtectedHostPayload(request);
+        if (protection is not null) return protection;
+
+        request = await dynamicHostGroupResolver.ResolveAsync(request, cancellationToken);
+        var validation = await requestValidator.ValidateAsync(request, cancellationToken);
+        if (!validation.IsValid) return ValidationFailure(request, validation);
+
+        logger.LogBasic(debugLoggingOptions, "Sending Zabbix API request {Method} for entity {EntityId}, host {Host}",
+            request.Method, request.EntityId ?? "<unknown>", request.Host ?? "<unknown>");
+        var apiResult = await zabbixClient.ExecuteAsync(request, cancellationToken);
+        return ZabbixProcessingResult.FromApiResult(request, apiResult);
+    }
+
+    private static ZabbixProcessingResult Reject(ZabbixRequestDocument request, string code, string message) =>
+        ZabbixProcessingResult.FromValidationError(request, code, message, [], [], []);
+
+    private static ZabbixProcessingResult ValidationFailure(ZabbixRequestDocument request, ZabbixValidationResult validation) =>
+        ZabbixProcessingResult.FromValidationError(
+            request, validation.PrimaryErrorCode(), validation.PrimaryErrorMessage(),
+            validation.MissingHostGroups.ToArray(), validation.MissingTemplates.ToArray(),
+            validation.MissingTemplateGroups.ToArray());
 
     private ZabbixProcessingResult? ValidateProtectedHostPayload(ZabbixRequestDocument request)
     {
@@ -846,58 +756,6 @@ public sealed class KafkaZabbixRequestWorker(
             ReadObjectArray(request.Params, "tags"));
 
         return violation is null ? null : RejectProtectedHost(request, violation);
-    }
-
-    private async Task<ZabbixProcessingResult?> ValidateProtectedHostMutationAsync(
-        ZabbixRequestDocument request,
-        CancellationToken cancellationToken)
-    {
-        if (!processingOptions.Value.ProtectManagedAggregateHosts
-            || !IsHostUpdateOrDeleteRequest(request))
-        {
-            return null;
-        }
-
-        var hostIds = ReadMutationHostIds(request)
-            .Where(hostId => !string.IsNullOrWhiteSpace(hostId))
-            .Select(hostId => hostId!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (hostIds.Length == 0)
-        {
-            return null;
-        }
-
-        var lookupRequestJson = BuildHostGetByIdsRequestJson(request, hostIds);
-        var lookupRequest = requestReader.Read(request.EntityId, lookupRequestJson, request.Host);
-        var lookupValidation = await requestValidator.ValidateAsync(lookupRequest, cancellationToken);
-        if (!lookupValidation.IsValid)
-        {
-            return ZabbixProcessingResult.FromValidationError(
-                lookupRequest,
-                lookupValidation.PrimaryErrorCode(),
-                lookupValidation.PrimaryErrorMessage(),
-                lookupValidation.MissingHostGroups.ToArray(),
-                lookupValidation.MissingTemplates.ToArray(),
-                lookupValidation.MissingTemplateGroups.ToArray());
-        }
-
-        var lookupResult = await zabbixClient.ExecuteAsync(lookupRequest, cancellationToken);
-        if (!lookupResult.Success)
-        {
-            return ZabbixProcessingResult.FromApiResult(lookupRequest, lookupResult);
-        }
-
-        foreach (var hostInfo in ReadHostLookupInfos(lookupResult.ResponseJson))
-        {
-            var protectedHostResult = RejectProtectedAggregateHost(request, hostInfo);
-            if (protectedHostResult is not null)
-            {
-                return protectedHostResult;
-            }
-        }
-
-        return null;
     }
 
     private ZabbixProcessingResult? RejectProtectedAggregateHost(
@@ -1025,18 +883,6 @@ public sealed class KafkaZabbixRequestWorker(
         return violation.HostId is null ? "<new>" : $"hostid {violation.HostId}";
     }
 
-    private static bool IsDeleteFallbackRequest(ZabbixRequestDocument request)
-    {
-        return string.Equals(request.Method, "host.get", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(request.FallbackForMethod, "host.delete", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsUpdateFallbackRequest(ZabbixRequestDocument request)
-    {
-        return string.Equals(request.Method, "host.get", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(request.FallbackForMethod, "host.update", StringComparison.OrdinalIgnoreCase);
-    }
-
     private static bool IsDirectUpdateRequest(ZabbixRequestDocument request)
     {
         return string.Equals(request.Method, "host.update", StringComparison.OrdinalIgnoreCase)
@@ -1074,65 +920,18 @@ public sealed class KafkaZabbixRequestWorker(
         }
     }
 
-    private static bool HasMergeableHostUpdateFields(JsonElement parameters)
+    private static ZabbixHostLookupInfo[] ReadHostLookupInfos(JsonElement rows)
     {
-        if (parameters.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        return parameters.TryGetProperty("groups", out var groups) && groups.ValueKind == JsonValueKind.Array
-            || parameters.TryGetProperty("templates", out var templates) && templates.ValueKind == JsonValueKind.Array
-            || parameters.TryGetProperty("templates_clear", out var templatesClear) && templatesClear.ValueKind == JsonValueKind.Array
-            || parameters.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array
-            || parameters.TryGetProperty("macros", out var macros) && macros.ValueKind == JsonValueKind.Array
-            || parameters.TryGetProperty("inventory", out var inventory) && inventory.ValueKind == JsonValueKind.Object;
-    }
-
-    private static ZabbixHostLookupInfo? ReadFirstHostLookupInfo(string? responseJson)
-    {
-        return ReadHostLookupInfos(responseJson).FirstOrDefault();
-    }
-
-    private static ZabbixHostLookupInfo[] ReadHostLookupInfos(string? responseJson)
-    {
-        if (string.IsNullOrWhiteSpace(responseJson))
-        {
-            return [];
-        }
-
-        using var document = JsonDocument.Parse(responseJson);
-        if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array)
-        {
-            return [];
-        }
-
-        var hostInfos = new List<ZabbixHostLookupInfo>();
-        foreach (var host in result.EnumerateArray())
-        {
-            if (host.ValueKind == JsonValueKind.Object
-                && host.TryGetProperty("hostid", out var hostId))
-            {
-                var parsedHostId = ReadScalar(hostId);
-                if (string.IsNullOrWhiteSpace(parsedHostId))
-                {
-                    continue;
-                }
-
-                hostInfos.Add(new ZabbixHostLookupInfo(
-                    parsedHostId,
-                    ReadString(host, "host"),
-                    ReadString(host, "name"),
-                    ReadInterfaces(host),
-                    ReadTemplateIds(host),
-                    ReadObjectArray(host, "groups"),
-                    ReadObjectArray(host, "tags"),
-                    ReadObjectArray(host, "macros"),
-                    ReadObject(host, "inventory")));
-            }
-        }
-
-        return hostInfos.ToArray();
+        return rows.EnumerateArray().Select(host => new ZabbixHostLookupInfo(
+            ReadString(host, "hostid")!,
+            ReadString(host, "host"),
+            ReadString(host, "name"),
+            ReadInterfaces(host),
+            ReadTemplateIds(host),
+            ReadObjectArray(host, host.TryGetProperty("hostgroups", out _) ? "hostgroups" : "groups"),
+            ReadObjectArray(host, "tags"),
+            ReadObjectArray(host, "macros"),
+            ReadObject(host, "inventory"))).ToArray();
     }
 
     private static JsonElement[] ReadObjectArray(JsonElement value, string propertyName)
@@ -1205,16 +1004,6 @@ public sealed class KafkaZabbixRequestWorker(
         }
 
         return [];
-    }
-
-    private static string BuildHostUpdateRequestJson(
-        ZabbixRequestDocument lookupRequest,
-        ZabbixHostLookupInfo hostInfo)
-    {
-        return BuildHostUpdateRequestJson(
-            lookupRequest,
-            lookupRequest.FallbackUpdateParams,
-            hostInfo);
     }
 
     private static string BuildHostUpdateRequestJson(
@@ -1302,50 +1091,6 @@ public sealed class KafkaZabbixRequestWorker(
         return System.Text.Encoding.UTF8.GetString(stream.ToArray());
     }
 
-    private static string BuildHostGetByIdRequestJson(
-        ZabbixRequestDocument updateRequest,
-        string hostId)
-    {
-        return BuildHostGetByIdsRequestJson(updateRequest, [hostId]);
-    }
-
-    private static string BuildHostGetByIdsRequestJson(
-        ZabbixRequestDocument updateRequest,
-        IReadOnlyCollection<string> hostIds)
-    {
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream))
-        {
-            writer.WriteStartObject();
-            WriteCmdbMetadata(writer, updateRequest);
-            writer.WriteString("jsonrpc", "2.0");
-            writer.WriteString("method", "host.get");
-            writer.WritePropertyName("params");
-            writer.WriteStartObject();
-            writer.WritePropertyName("output");
-            WriteStringArray(writer, new[] { "hostid", "host", "name" });
-            writer.WritePropertyName("hostids");
-            WriteStringArray(writer, hostIds);
-            writer.WritePropertyName("selectInterfaces");
-            WriteStringArray(writer, new[] { "interfaceid", "type", "main", "useip", "ip", "dns", "port" });
-            writer.WritePropertyName("selectGroups");
-            WriteStringArray(writer, new[] { "groupid", "name" });
-            writer.WritePropertyName("selectParentTemplates");
-            WriteStringArray(writer, new[] { "templateid" });
-            writer.WritePropertyName("selectTags");
-            WriteStringArray(writer, new[] { "tag", "value" });
-            writer.WritePropertyName("selectMacros");
-            WriteStringArray(writer, new[] { "hostmacroid", "macro", "value", "description", "type" });
-            writer.WriteString("selectInventory", "extend");
-            writer.WriteEndObject();
-            writer.WritePropertyName("id");
-            updateRequest.Id.WriteTo(writer);
-            writer.WriteEndObject();
-        }
-
-        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
-    }
-
     private static string BuildHostDeleteRequestJson(ZabbixRequestDocument lookupRequest, string hostId)
     {
         using var stream = new MemoryStream();
@@ -1393,6 +1138,9 @@ public sealed class KafkaZabbixRequestWorker(
     {
         writer.WritePropertyName("cmdb2monitoring");
         writer.WriteStartObject();
+        WriteOptionalString(writer, "identity", request.Identity);
+        WriteOptionalString(writer, "correlationId", request.CorrelationId);
+        writer.WriteBoolean("configuredHostNaming", request.ConfiguredHostNaming);
         WriteOptionalString(writer, "entityId", request.EntityId);
         WriteOptionalString(writer, "sourceCardId", request.SourceCardId ?? request.EntityId);
         WriteOptionalString(writer, "sourceClass", request.SourceClass);
@@ -1709,17 +1457,6 @@ public sealed class KafkaZabbixRequestWorker(
         writer.WriteEndObject();
     }
 
-    private static void WriteStringArray(Utf8JsonWriter writer, IReadOnlyCollection<string> values)
-    {
-        writer.WriteStartArray();
-        foreach (var value in values)
-        {
-            writer.WriteStringValue(value);
-        }
-
-        writer.WriteEndArray();
-    }
-
     private static string? FindMatchingInterfaceId(
         JsonElement zabbixInterface,
         IReadOnlyList<ZabbixInterfaceLookupInfo> existingInterfaces,
@@ -1769,16 +1506,6 @@ public sealed class KafkaZabbixRequestWorker(
     private static bool SameScalar(string? left, string? right)
     {
         return string.Equals(left ?? string.Empty, right ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static object ResolveJsonRpcId(ZabbixRequestDocument request)
-    {
-        return request.Id.ValueKind switch
-        {
-            JsonValueKind.Number when request.Id.TryGetInt64(out var value) => value,
-            JsonValueKind.String => request.Id.GetString() ?? request.RequestId ?? "1",
-            _ => request.RequestId ?? "1"
-        };
     }
 
     private static string? ReadString(JsonElement element, string propertyName)

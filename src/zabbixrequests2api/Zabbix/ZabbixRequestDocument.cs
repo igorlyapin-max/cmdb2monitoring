@@ -36,11 +36,19 @@ public sealed class ZabbixRequestDocument
 
     public bool ConfiguredHostNaming { get; init; }
 
+    public string? Identity { get; init; }
+
     public string? RulesVersion { get; init; }
 
     public string? SchemaVersion { get; init; }
 
     public string? FallbackForMethod { get; init; }
+
+    internal bool IsUpdateFallback => Method.Equals("host.get", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(FallbackForMethod, "host.update", StringComparison.OrdinalIgnoreCase);
+
+    internal bool IsDeleteFallback => Method.Equals("host.get", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(FallbackForMethod, "host.delete", StringComparison.OrdinalIgnoreCase);
 
     public bool CreateOnUpdateWhenMissing { get; init; }
 

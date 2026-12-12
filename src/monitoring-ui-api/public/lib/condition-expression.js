@@ -1,5 +1,62 @@
+import { compareIPv4, ipv4Operators, isIPv4Operator, validIPv4Template } from './ipv4-set.js';
+
 const groupOperators = new Set(['all', 'any', 'not']);
-const leafOperators = new Set(['always', 'equals', 'notequals', 'regex', 'notregex', 'exists', 'empty']);
+const leafOperators = new Set(['always', 'equals', 'notequals', 'regex', 'notregex', 'exists', 'empty', ...ipv4Operators.map(op => op.toLowerCase())]);
+const placeholder = /\$\{([a-zA-Z0-9_]+(?:\|[a-zA-Z0-9_]+)*)\}/g;
+
+function normalizeOperator(operator) {
+  return typeof operator === 'string' ? operator.trim().toLowerCase() : '';
+}
+
+function operand(expression, operator) {
+  if (operator === 'regex' || operator === 'notregex') return typeof expression.pattern === 'string' ? expression.pattern : null;
+  if (operator === 'equals' || operator === 'notequals' || isIPv4Operator(operator)) {
+    return typeof expression.value === 'string' ? expression.value : null;
+  }
+  return '';
+}
+
+export function conditionOperandFields(expression) {
+  if (!expression) return [];
+  const op = normalizeOperator(expression.operator);
+  if (groupOperators.has(op)) return Array.isArray(expression.items) ? expression.items.flatMap(conditionOperandFields) : [];
+  return [...(operand(expression, op) ?? '').matchAll(placeholder)].flatMap(match => match[1].split('|'));
+}
+
+// Literal escaping is only safe outside character classes and escape sequences.
+function unsafeRegexSubstitution(pattern) {
+  let depth = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === '\\') {
+      if (pattern.startsWith('${', ++i)) return true;
+    } else if (pattern[i] === '[' && (!depth || pattern[i - 1] === '-')) {
+      // .NET also supports class subtraction and a leading literal ']'.
+      depth++;
+      if (pattern[i + 1] === '^') i++;
+      if (pattern[i + 1] === ']') i++;
+    } else if (depth && pattern[i] === ']') {
+      depth--;
+    } else if (depth && pattern.startsWith('${', i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveOperand(text, readField, regex) {
+  if (!text.includes('${')) return text;
+  if (regex && unsafeRegexSubstitution(text)) return null;
+  let missing = false;
+  const result = text.replace(placeholder, (_, alternatives) => {
+    for (const field of alternatives.split('|')) {
+      const value = String(readField(field) ?? '').trim();
+      if (value) return regex ? value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : value;
+    }
+    missing = true;
+    return '';
+  });
+  return missing ? null : result;
+}
 const legacyProperties = new Set(['allRegex', 'anyRegex', 'fieldExists', 'fieldsExist', 'fallback']);
 const profileScopedRuleCollections = [
   'groupSelectionRules',
@@ -19,7 +76,7 @@ const profileScopedRuleCollections = [
 
 export function requiredHostProfileName(rule = {}) {
   const root = conditionExpression(rule.when);
-  if (String(root?.operator ?? '').trim().toLowerCase() !== 'all') {
+  if (normalizeOperator(root?.operator) !== 'all') {
     return '';
   }
   const values = [];
@@ -58,10 +115,11 @@ export function alwaysCondition() {
 }
 
 export function conditionLeaf(field, operator, value = '') {
-  const expression = { operator, field };
-  if (operator === 'regex' || operator === 'notRegex') {
+  const op = normalizeOperator(operator);
+  const expression = { operator: operator.trim(), field };
+  if (op === 'regex' || op === 'notregex') {
     expression.pattern = value;
-  } else if (operator === 'equals' || operator === 'notEquals') {
+  } else if (op === 'equals' || op === 'notequals' || isIPv4Operator(op)) {
     expression.value = value;
   }
   return expression;
@@ -74,7 +132,7 @@ export function allCondition(items) {
 
 export function profileBoundCondition(profileName, objectExpression = { operator: 'always' }) {
   const items = [conditionLeaf('hostProfile', 'equals', String(profileName ?? '').trim())];
-  if (String(objectExpression?.operator ?? '').toLowerCase() !== 'always') {
+  if (normalizeOperator(objectExpression?.operator) !== 'always') {
     items.push(objectExpression);
   }
   return { expression: { operator: 'all', items } };
@@ -138,7 +196,7 @@ export function conditionSummary(condition = {}, fieldLabel = field => field) {
 }
 
 export function matchesConditionExpression(condition, readField) {
-  return matchesExpression(conditionExpression(condition), readField);
+  return matchesExpression(conditionExpression(condition), readField) === true;
 }
 
 function conditionCollections(rules) {
@@ -171,6 +229,14 @@ function validateRuleCondition(rule, path, errors) {
 }
 
 function validateProfileScopedRules(rules, errors) {
+  for (const [index, profile] of (rules.hostProfiles ?? []).entries()) {
+    const path = `hostProfiles[${index}]`;
+    validateProfileFields(profile?.when, profile, path, rules, errors);
+    if (Array.isArray(profile?.interfaces)) {
+      profile.interfaces.forEach((item, i) =>
+        validateProfileFields(item?.when, profile, `${path}.interfaces[${i}]`, rules, errors));
+    }
+  }
   for (const collection of profileScopedRuleCollections) {
     const entries = rules?.[collection];
     if (!Array.isArray(entries)) {
@@ -181,12 +247,11 @@ function validateProfileScopedRules(rules, errors) {
 }
 
 function validateProfileScopedRule(rule, path, rules, errors) {
-  const expression = rule?.when?.expression;
-  const fields = conditionFields(rule?.when);
   if (!isProfileScopedRule(rule, rules)) {
     return;
   }
 
+  const fields = conditionFields(rule.when);
   for (const field of fields) {
     if (sameField(field, 'className') || sameField(field, 'outputProfile')) {
       errors.push(`${path} cannot use '${field}' when scoped to hostProfile; derive the class from the profile.`);
@@ -204,22 +269,31 @@ function validateProfileScopedRule(rule, path, rules, errors) {
     errors.push(`${path} references disabled hostProfile '${profile.name}'.`);
   }
 
-  const profileClasses = conditionExactValues(profile.when, 'className');
-  if (profileClasses.length !== 1) {
+  validateProfileFields(rule.when, profile, path, rules, errors, [...fields, rule.valueField]);
+}
+
+function validateProfileFields(when, profile, path, rules, errors, selectionFields) {
+  const dependencies = new Set(conditionOperandFields(when?.expression));
+  if (!selectionFields && !dependencies.size) return;
+  for (const field of dependencies) {
+    if (field.toLowerCase() !== 'code' && !Object.hasOwn(rules.source?.fields ?? {}, field)) {
+      errors.push(`${path} references unknown source field '${field}' in a substitution.`);
+    }
+  }
+  const profileClasses = requiredProfileValues(profile.when?.expression, 'className');
+  if (selectionFields && profileClasses.length !== 1) {
     errors.push(`${path}.when.expression cannot derive exactly one CMDBuild class from hostProfile '${profile.name}'.`);
     return;
   }
-
-  for (const field of [...fields, rule?.valueField].filter(Boolean)) {
-    if (sameField(field, 'eventType') || sameField(field, 'hostProfile')) {
-      continue;
-    }
-    if (sameField(field, 'className') || sameField(field, 'outputProfile')) {
-      continue;
-    }
-
-    const sourceField = sourceFieldRule(rules, field);
+  for (const field of selectionFields ?? dependencies) {
+    if (!field) continue;
+    if (!dependencies.has(field) && ['eventType', 'hostProfile', 'className', 'outputProfile'].some(name => sameField(field, name))) continue;
+    const sourceField = dependencies.has(field) ? rules.source?.fields?.[field] : sourceFieldRule(rules, field);
     const sourceClass = cmdbPathClassName(sourceField?.cmdbPath);
+    if (sourceClass && profileClasses.length !== 1) {
+      errors.push(`${path}.when.expression cannot derive exactly one CMDBuild class from hostProfile '${profile.name}'.`);
+      return;
+    }
     if (sourceClass && !sameValue(sourceClass, profileClasses[0], {})) {
       errors.push(`${path} field '${field}' belongs to CMDBuild class '${sourceClass}', not hostProfile '${profile.name}' class '${profileClasses[0]}'.`);
     }
@@ -230,13 +304,13 @@ function collectRequiredEqualsValues(expression, fieldName, values) {
   if (!expression || typeof expression !== 'object') {
     return;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (operator === 'all') {
     (expression.items ?? []).forEach(item => collectRequiredEqualsValues(item, fieldName, values));
     return;
   }
-  if (operator === 'equals' && sameField(expression.field, fieldName) && String(expression.value ?? '').trim()) {
-    values.push(String(expression.value));
+  if (operator === 'equals' && sameField(expression.field, fieldName) && typeof expression.value === 'string' && expression.value.trim()) {
+    values.push(expression.value);
   }
 }
 
@@ -248,13 +322,15 @@ function requiredProfileValues(expression, fieldName, values = []) {
   if (!expression || typeof expression !== 'object') {
     return values;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
-  if (operator === 'all') {
-    (expression.items ?? []).forEach(item => requiredProfileValues(item, fieldName, values));
-  } else if (operator === 'equals' && sameField(expression.field, fieldName) && String(expression.value ?? '').trim()) {
-    values.push(String(expression.value));
-  } else if (operator === 'regex' && sameField(expression.field, fieldName)) {
-    values.push(...regexLiteralValues(expression.pattern));
+  const operator = normalizeOperator(expression.operator);
+  if (operator === 'all' && Array.isArray(expression.items)) {
+    expression.items.forEach(item => requiredProfileValues(item, fieldName, values));
+  } else if (operator === 'equals' && sameField(expression.field, fieldName) && typeof expression.value === 'string' && expression.value.trim()) {
+    values.push(expression.value);
+  } else if (operator === 'regex' && sameField(expression.field, fieldName) && typeof expression.pattern === 'string') {
+    let literal = expression.pattern.replaceAll('(?i)', '').trim();
+    if (literal.startsWith('^') && literal.endsWith('$')) literal = literal.slice(1, -1);
+    if (literal && !/[\[\](){}|*+?]/.test(literal)) values.push(literal.replaceAll('\\', '').trim());
   }
   return [...new Map(values.map(value => [String(value).trim().toLowerCase(), value])).values()];
 }
@@ -274,8 +350,14 @@ function validateExpression(expression, path, errors) {
     return;
   }
 
-  const operator = String(expression.operator ?? '').trim();
-  const normalized = operator.toLowerCase();
+  for (const key of ['field', 'value', 'pattern']) {
+    if (Object.hasOwn(expression, key) && typeof expression[key] !== 'string') {
+      errors.push(`${path}.${key} must be a string.`);
+      return;
+    }
+  }
+  const operator = typeof expression.operator === 'string' ? expression.operator.trim() : '';
+  const normalized = normalizeOperator(operator);
   if (!groupOperators.has(normalized) && !leafOperators.has(normalized)) {
     errors.push(`${path}.operator '${operator}' is unsupported.`);
     return;
@@ -305,18 +387,27 @@ function validateExpression(expression, path, errors) {
   if (!String(expression.field ?? '').trim()) {
     errors.push(`${path}.field is required for operator '${operator}'.`);
   }
+  const text = operand(expression, normalized) ?? '';
+  const literal = text.replace(placeholder, '#');
+  if (literal.includes('${') || (text.includes('${') && ['hostprofile', 'classname', 'outputprofile'].includes(String(expression.field).toLowerCase()))) {
+    errors.push(`${path} contains an invalid attribute substitution.`);
+  }
+  if (isIPv4Operator(normalized) && (text.includes('#') || !validIPv4Template(literal))) {
+    errors.push(`${path}: IPv4 / CIDR: ${text}`);
+  }
   if (normalized === 'equals' || normalized === 'notequals') {
-    if (!String(expression.value ?? '').trim()) {
+    if (!text.trim()) {
       errors.push(`${path}.value is required for operator '${operator}'; use 'empty' for blank values.`);
     }
   }
   if (normalized === 'regex' || normalized === 'notregex') {
-    const pattern = String(expression.pattern ?? '');
-    if (!pattern) {
+    if (!text.trim()) {
       errors.push(`${path}.pattern is required for operator '${operator}'.`);
+    } else if (text.includes('${') && unsafeRegexSubstitution(text)) {
+      errors.push(`${path}.pattern cannot substitute attributes inside a character class or escape sequence.`);
     } else {
       try {
-        compileRegex(pattern);
+        compileRegex(literal);
       } catch (error) {
         errors.push(`${path}.pattern is invalid: ${error.message}`);
       }
@@ -347,11 +438,11 @@ function collectConditionFields(expression, fields) {
   if (!expression || typeof expression !== 'object') {
     return;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (groupOperators.has(operator)) {
     (expression.items ?? []).forEach(item => collectConditionFields(item, fields));
   } else if (operator !== 'always' && expression.field) {
-    fields.push(expression.field);
+    fields.push(expression.field, ...conditionOperandFields(expression));
   }
 }
 
@@ -359,7 +450,7 @@ function collectExactValues(expression, fieldName, values) {
   if (!expression || typeof expression !== 'object') {
     return;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (groupOperators.has(operator)) {
     (expression.items ?? []).forEach(item => collectExactValues(item, fieldName, values));
     return;
@@ -377,7 +468,7 @@ function replaceExpressionField(expression, oldField, newField) {
   if (!expression || typeof expression !== 'object') {
     return false;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (groupOperators.has(operator)) {
     return (expression.items ?? []).some(item => replaceExpressionField(item, oldField, newField));
   }
@@ -392,7 +483,7 @@ function expressionMayApplyToClass(expression, className, options) {
   if (!expression || typeof expression !== 'object') {
     return true;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (operator === 'all') {
     return (expression.items ?? []).every(item => expressionMayApplyToClass(item, className, options));
   }
@@ -432,24 +523,25 @@ function matchesExpression(expression, readField) {
   if (!expression || typeof expression !== 'object') {
     return false;
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (operator === 'always') {
     return true;
   }
-  if (operator === 'all') {
-    return Array.isArray(expression.items)
-      && expression.items.length > 0
-      && expression.items.every(item => matchesExpression(item, readField));
-  }
-  if (operator === 'any') {
-    return Array.isArray(expression.items)
-      && expression.items.length > 0
-      && expression.items.some(item => matchesExpression(item, readField));
+  if (operator === 'all' || operator === 'any') {
+    if (!Array.isArray(expression.items) || !expression.items.length) return false;
+    const decisive = operator === 'any';
+    let result = !decisive;
+    for (const child of expression.items) {
+      const match = matchesExpression(child, readField);
+      if (match === decisive) return decisive;
+      if (match === null) result = null;
+    }
+    return result;
   }
   if (operator === 'not') {
-    return Array.isArray(expression.items)
-      && expression.items.length === 1
-      && !matchesExpression(expression.items[0], readField);
+    if (!Array.isArray(expression.items) || expression.items.length !== 1) return false;
+    const match = matchesExpression(expression.items[0], readField);
+    return match === null ? null : !match;
   }
 
   const value = String(readField(expression.field) ?? '').trim();
@@ -459,24 +551,29 @@ function matchesExpression(expression, readField) {
   if (operator === 'empty') {
     return value === '';
   }
+  const text = operand(expression, operator);
+  if (!text?.trim()) return null;
+  const right = resolveOperand(text, readField, operator.endsWith('regex'));
+  if (right === null || (!value && text.includes('${'))) return null;
+  if (isIPv4Operator(operator)) return compareIPv4(operator, value, right);
   if (value === '') {
     return false;
   }
   if (operator === 'equals') {
-    return value.localeCompare(String(expression.value ?? '').trim(), undefined, { sensitivity: 'accent' }) === 0;
+    return value.localeCompare(right.trim(), undefined, { sensitivity: 'accent' }) === 0;
   }
   if (operator === 'notequals') {
-    return value.localeCompare(String(expression.value ?? '').trim(), undefined, { sensitivity: 'accent' }) !== 0;
+    return value.localeCompare(right.trim(), undefined, { sensitivity: 'accent' }) !== 0;
   }
   try {
     if (operator === 'regex') {
-      return compileRegex(expression.pattern).test(value);
+      return compileRegex(right).test(value);
     }
     if (operator === 'notregex') {
-      return !compileRegex(expression.pattern).test(value);
+      return !compileRegex(right).test(value);
     }
   } catch {
-    return false;
+    return null;
   }
   return false;
 }
@@ -485,7 +582,7 @@ function expressionSummary(expression, fieldLabel) {
   if (!expression || typeof expression !== 'object') {
     return '';
   }
-  const operator = String(expression.operator ?? '').toLowerCase();
+  const operator = normalizeOperator(expression.operator);
   if (operator === 'always') {
     return 'Всегда';
   }
@@ -497,6 +594,7 @@ function expressionSummary(expression, fieldLabel) {
     return `НЕ (${expressionSummary(expression.items?.[0], fieldLabel)})`;
   }
   const field = fieldLabel(expression.field || '?');
+  if (isIPv4Operator(operator)) return `${field} ${expression.operator} ${expression.value ?? ''}`;
   return {
     equals: `${field} = ${expression.value ?? ''}`,
     notequals: `${field} != ${expression.value ?? ''}`,
