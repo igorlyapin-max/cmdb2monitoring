@@ -51,7 +51,7 @@ groups:
           summary: monitoring-ui-api metrics are missing
           description: monitoring-ui-api has not exposed its base metrics for more than 3 minutes.
 
-      # No target when the optional profile is absent. A disabled index still exports 0.
+      # The worker runs continuously. Only enabled processing needs a ready index.
       - alert: Cmdb2MonitoringDependencyMetricsMissing
         expr: |
           (up{job="cmdbdependencies2kafka"} == 0)

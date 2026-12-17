@@ -44,7 +44,8 @@ public sealed record ZabbixProcessingResult(
         "invalid_tls_accept" or "invalid_tls_psk" or "invalid_host_group" or "auto_expand_disabled" or
         "missing_template_group" or "template_conflict" or "missing_update_payload" or "missing_create_payload" or
         "missing_host_identity" or "invalid_host_identity" or "reserved_host_tag" or "host_identity_ambiguous" or
-        "host_not_found" or "host_identity_conflict" or "host_name_conflict" or "host_lookup_failed" or
+        "host_not_found" or "host_binding_not_found" or "invalid_host_name" or "event_route_mismatch" or
+        "host_identity_conflict" or "host_name_conflict" or "host_lookup_failed" or
         "invalid_host_lookup" or "invalid_host_response" or "protected_aggregate_host" or "zabbix_api_endpoint_not_configured" or
         "zabbix_http_error" or "-32700" or "-32600" or "-32601" or "-32602" or "-32603" => code,
         _ => "zabbix_api_error"

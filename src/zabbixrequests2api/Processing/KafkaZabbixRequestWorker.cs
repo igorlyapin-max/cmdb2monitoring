@@ -264,7 +264,13 @@ public sealed class KafkaZabbixRequestWorker(
         }
 
         stageStopwatch.Restart();
-        result = await ProcessRequestWithRetryAsync(request, cancellationToken);
+        if (MatchesIncomingRoute(request, consumed.Message.Headers))
+            result = await ProcessRequestWithRetryAsync(request, cancellationToken);
+        else
+        {
+            metrics.Increment("event_route_mismatch");
+            result = Reject(request, "event_route_mismatch", "Kafka route does not match the Zabbix request.");
+        }
         if (string.IsNullOrWhiteSpace(result.CorrelationId))
         {
             result = result with { CorrelationId = request.CorrelationId ?? correlationId };
@@ -303,11 +309,20 @@ public sealed class KafkaZabbixRequestWorker(
             processMs,
             publishCommitMs);
 
+        var action = request.IsUpdateFallback
+            ? result.Method switch
+            {
+                "host.create" => "create_on_update",
+                "host.update" => "recover_by_identity",
+                _ => "lookup_by_identity"
+            }
+            : IsDirectUpdateRequest(request) ? "update_by_id" : "other";
         logger.LogInformation(
-            "Processed Zabbix request from {Topic}[{Partition}]@{Offset}, success {Success}, error {ErrorCode}",
+            "Processed Zabbix request from {Topic}[{Partition}]@{Offset}, action {BindingAction}, success {Success}, error {ErrorCode}",
             consumed.Topic,
             consumed.Partition.Value,
             consumed.Offset.Value,
+            action,
             result.Success,
             result.DiagnosticErrorCode ?? "<none>");
     }
@@ -331,6 +346,27 @@ public sealed class KafkaZabbixRequestWorker(
             parseMs,
             processMs,
             publishCommitMs);
+    }
+
+    private bool MatchesIncomingRoute(ZabbixRequestDocument request, Headers? headers)
+    {
+        var input = kafkaOptions.Value.Input;
+        var method = headers?.Where(h => h.Key == input.MethodHeaderName).ToArray() ?? [];
+        var events = headers?.Where(h => h.Key == input.EventTypeHeaderName).ToArray() ?? [];
+        static string Text(IHeader h) => System.Text.Encoding.UTF8.GetString(h.GetValueBytes() ?? []);
+        if (method.Length > 1 || events.Length > 1 || method.Length == 1 && Text(method[0]) != request.Method)
+            return false;
+        string? eventType = events.Length == 1 ? Text(events[0]) : null;
+        if (request.Root.TryGetProperty("cmdb2monitoring", out var meta) && meta.ValueKind == JsonValueKind.Object
+            && meta.TryGetProperty("eventType", out var body))
+        {
+            if (body.ValueKind != JsonValueKind.String || eventType is not null
+                && !string.Equals(eventType, body.GetString(), StringComparison.OrdinalIgnoreCase)) return false;
+            eventType = body.GetString();
+        }
+        // Standalone JSON-RPC tools have no CMDB event contract.
+        return eventType is null || ZabbixEventRoute.Matches(eventType, request.Method,
+            request.FallbackForMethod, request.CreateOnUpdateWhenMissing);
     }
 
     private async Task PublishDeadLetterAsync(
@@ -540,7 +576,9 @@ public sealed class KafkaZabbixRequestWorker(
         if (byIdentity && hosts.Length > 1)
             return ([], Reject(request, "host_identity_ambiguous", "Multiple hosts have the same identity; manual reconciliation required."));
         if (!byIdentity && (hosts.Length != ids.Length || !ids.ToHashSet().SetEquals(hosts.Select(h => h.HostId))))
-            return ([], Reject(request, "host_not_found", "Could not verify all requested Zabbix host IDs."));
+            return ([], update
+                ? Reject(request, "host_binding_not_found", "Stored Zabbix host ID could not be verified. Check the binding and access rights.")
+                : Reject(request, "host_not_found", "Could not verify all requested Zabbix host IDs."));
 
         foreach (var host in hosts)
         {
@@ -563,10 +601,13 @@ public sealed class KafkaZabbixRequestWorker(
     private async Task<ZabbixProcessingResult> MissingFallbackAsync(
         ZabbixRequestDocument request, CancellationToken cancellationToken)
     {
-        if (request.IsUpdateFallback && request.CreateOnUpdateWhenMissing && !request.ConfiguredHostNaming)
+        if (request.IsUpdateFallback && request.CreateOnUpdateWhenMissing)
         {
             if (request.FallbackCreateParams.ValueKind != JsonValueKind.Object)
                 return Reject(request, "missing_create_payload", "Fallback host.create params are missing.");
+            if (!ZabbixHostNames.Valid(ReadString(request.FallbackCreateParams, "host"),
+                ReadString(request.FallbackCreateParams, "name")))
+                return Reject(request, "invalid_host_name", "Cannot create a host with invalid technical or visible name.");
             var create = requestReader.Read(request.EntityId, BuildHostCreateRequestJson(request));
             return await CreateHostAsync(create, cancellationToken, request.Host);
         }

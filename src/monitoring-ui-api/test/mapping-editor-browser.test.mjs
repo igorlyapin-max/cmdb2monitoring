@@ -253,6 +253,7 @@ test('profile creation from starter requires explicit event route confirmation',
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
     await page.locator('[data-view="profiles"]').click();
     await checkHostNameEditor(page);
+    assert.equal(await page.locator('#mappingProfileCreateOnUpdate').count(), 0);
     await page.locator('#mappingProfileClass').selectOption('ARM');
     assert.equal(await page.locator('#mappingHostNamingHost').inputValue(), '${Code}');
     assert.equal(await page.locator('#mappingHostNamingSame').isChecked(), true);
@@ -310,6 +311,7 @@ test('profile creation from starter requires explicit event route confirmation',
     const alias = Object.keys(draft.source.fields).find(key => draft.source.fields[key].cmdbPath === 'ARM.Network');
     assert.ok(alias && alias !== 'Network');
     assert.equal(draft.source.fields.Network.cmdbPath, 'Server.Network');
+    assert.equal(Object.hasOwn(draft.hostProfiles[0], 'createOnUpdateWhenMissing'), false);
     assert.deepEqual(draft.hostProfiles[0].hostNaming, {
       host: 'arm-${' + alias + '}', name: 'Label ${aRMCritical|' + alias + '|Code}'
     });
@@ -321,6 +323,11 @@ test('profile creation from starter requires explicit event route confirmation',
     await page.locator('[data-view="profiles"]').click();
     assert.ok((await page.locator('#mappingProfileStatus').boundingBox()).width > 0);
     await page.locator('[data-view="eventRoutes"]').click();
+    await page.locator('#eventRoutesHelp').click();
+    await assertVisible(page, '#eventRoutesGuide');
+    assert.match(await page.locator('#eventRoutesGuide').innerText(), /Отключение create не запрещает создание/);
+    await page.keyboard.press('Escape');
+    assert.match(await page.locator('#eventRoutesList').innerText(), /host.update \/ host.create/);
     await page.getByRole('checkbox', { name: 'update -> host.update' }).click();
     assert.equal(await page.getByRole('checkbox', { name: 'update -> host.update' }).isChecked(), false);
     await page.getByRole('checkbox', { name: 'create -> host.create' }).click();
@@ -955,8 +962,12 @@ async function openDependencyPage(browser, role, status) {
   const reads = [];
   const operation = {
     id: 'abc-123', createdAt: '2026-01-16T00:00:00Z', className: 'Network', cardId: 42,
-    eventType: 'update', found: 456, processed: 44, failed: 1, merged: 3, ignored: 7,
-    status: 'pending', correlationId: 'cor-123', reason: 'approval', durationMs: 512
+    eventType: 'update', found: 456, processed: 44, failed: 0, merged: 3, ignored: 7,
+    status: 'pending', control: 'pending', finished: null, correlationId: 'cor-123', reason: 'approval', durationMs: 512
+  };
+  const card = {
+    className: 'ARM', cardId: 128, status: 'applied', reason: null, partial: false,
+    correlationId: 'cor-detail', attemptId: detailAttemptId
   };
   await page.route('**/api/dependencies/**', async route => {
     const req = route.request();
@@ -969,10 +980,7 @@ async function openDependencyPage(browser, role, status) {
         return route.fulfill({ json: status });
       }
       if (path === '/operations') return route.fulfill({ json: { items: [operation], total: 51 } });
-      return route.fulfill({ json: { items: [{
-        className: 'ARM', cardId: 128, status: 'applied', reason: null, correlationId: 'cor-detail', attemptId: detailAttemptId,
-        path: 'ARM.Network.' + url.searchParams.get('offset')
-      }], total: 101 } });
+      return route.fulfill({ json: { items: [{ ...card, path: 'ARM.Network.' + url.searchParams.get('offset') }], total: 101 } });
     }
     const body = req.postDataJSON();
     writes.push({ path, method: req.method(), body, csrf: req.headers()['x-csrf-token'] });
@@ -987,6 +995,12 @@ async function openDependencyPage(browser, role, status) {
       }
     } else if (path.startsWith('/operations/')) {
       operation.status = { start: 'processing', pause: 'paused', resume: 'queued', cancel: 'cancelled', retry: 'queued' }[path.split('/').at(-1)];
+      operation.control = operation.status === 'processing' ? 'queued' : operation.status;
+      operation.finished = operation.status === 'cancelled' ? Date.now() : null;
+      if (path.endsWith('/retry')) {
+        Object.assign(operation, { failed: 0, partial: 0, manualRetries: 1 });
+        Object.assign(card, { status: 'queued', reason: 'manual_retry', reasons: [], partial: false, manualRetries: 1 });
+      }
     }
     return route.fulfill({ json: { ok: true } });
   });
@@ -1001,7 +1015,7 @@ async function openDependencyPage(browser, role, status) {
   });
   await page.goto('http://ui.test/', { waitUntil: 'networkidle' });
   assert.deepEqual(errors, []);
-  return { page, reads, writes, errors, operation, runtimeScenario };
+  return { page, reads, writes, errors, operation, card, runtimeScenario };
 }
 
 test('dependency administration: sync while disabled, tune, decide, provision and delete related triggers separately', async () => {
@@ -1012,7 +1026,8 @@ test('dependency administration: sync while disabled, tune, decide, provision an
     const nav = view => page.locator('[data-view="' + view + '"]').click();
     const dashboard = page.locator('#dependencyDashboard');
     assert.equal(await dashboard.locator('dd').count(), 11);
-    for (const [metric, value] of Object.entries({ queued: '3', paused: '4', waiting: '77', pending: '2', dead: '5', consumerReady: 'Не готов' })) {
+    assert.equal(await dashboard.locator('[data-metric="consumerReady"] .status-bad').count(), 0);
+    for (const [metric, value] of Object.entries({ queued: '3', paused: '4', waiting: '77', pending: '2', dead: '5', consumerReady: 'Выключен' })) {
       const selector = '#dependencyCounts [data-metric="' + metric + '"] dd';
       await assertVisible(page, selector);
       assert.equal(await page.locator(selector).innerText(), value);
@@ -1032,7 +1047,12 @@ test('dependency administration: sync while disabled, tune, decide, provision an
     await page.locator('#dependencyGeneral .is-success').waitFor();
     assert.deepEqual(writes.at(-1), { path: '/settings', method: 'PUT', body: { enabled: true }, csrf: 'browser-test' });
     assert.equal(await page.locator('#generalPublish').isDisabled(), true);
-    Object.assign(status.index, { consumerReady: true, dlqError: null });
+    Object.assign(status.index, { error: 'kafka_topic_missing_related' });
+    await nav('dashboard');
+    await dashboard.getByText(/Kafka .*CMDB_DEPENDENCIES_TOPIC/).waitFor();
+    await dashboard.locator('[data-metric="consumerReady"] .status-bad').getByText('Не готов').waitFor();
+    await nav('general');
+    Object.assign(status.index, { error: null, consumerReady: true, dlqError: null });
     await nav('dashboard');
     await dashboard.locator('[data-metric="consumerReady"] dd').getByText('Готов', { exact: true }).waitFor();
     assert.doesNotMatch(await dashboard.innerText(), /dlq_delivery_failed/);
@@ -1144,6 +1164,92 @@ test('dependency administration: sync while disabled, tune, decide, provision an
   }
 });
 
+test('dependency webhook occupying a lifecycle code blocks a cached plan without entering lifecycle rows', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const { page, runtimeScenario, writes, errors } = await openDependencyPage(browser, 'admin', dependencyFixture());
+    const code = 'cmdbwebhooks2kafka-zabbix-host-arm-update';
+    runtimeScenario.webhooks = [{
+      code, event: 'card_update_after', target: 'ARM',
+      body: { triggerType: 'related', className: 'ARM', eventType: 'update' }
+    }];
+    const source = { entityClasses: ['Server'], supportedEvents: ['update'] };
+    await page.route('**/api/rules/current', route => route.fulfill({ json: { source: 'active', content: { source } } }));
+    await page.locator('[data-view="webhooks"]').click();
+    await page.locator('#webhooksLoadCmdb').click();
+    await page.locator('#webhooksLoadCmdb:not([aria-busy])').waitFor();
+    const table = page.locator('#webhooksOperationsTable');
+    const analyze = page.locator('#webhooksAnalyze');
+    const apply = page.locator('#webhooksApplyCmdb');
+    assert.doesNotMatch(await table.innerText(), /zabbix-host-arm-update/);
+    await analyze.click();
+    await table.locator('[data-webhook-detail-kind="operation"]').first().waitFor();
+    assert.equal(await apply.isEnabled(), true);
+    source.entityClasses = ['ARM'];
+    await analyze.click();
+    await page.locator('#webhooksStatus').filter({ hasText: 'Конфликт webhook зависимостей' }).waitFor();
+    assert.equal(await apply.isDisabled(), true);
+    assert.equal(await page.locator('#webhooksUndo').isDisabled(), true);
+    assert.equal(await table.locator('[data-webhook-detail-kind]').count(), 0);
+    runtimeScenario.webhooks = [];
+    await analyze.click();
+    await table.getByText(code, { exact: true }).first().waitFor();
+    assert.equal(await apply.isEnabled(), true);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency webhook preview lists fields and header names only and blocks trigger conflicts', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const status = dependencyFixture();
+    status.settings.enabled = true;
+    status.index.state = 'ready';
+    const { page, runtimeScenario, writes, errors } = await openDependencyPage(browser, 'admin', status);
+    const hook = {
+      code: 'cmdbwebhooks2kafka-dependency-address-update', target: 'Address', event: 'card_update_after',
+      active: false, url: 'http://cmdbwebhooks2kafka:8080/webhooks/cmdbuild', description: 'Address update',
+      headers: { 'X-Routing-Key': 'test-route-value', Authorization: 'test-auth-value' },
+      body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle', className: 'Address',
+        triggerType: 'related', id: '{card:Id}', eventType: 'update' }
+    };
+    runtimeScenario.webhooks = [hook];
+    await page.locator('[data-view="webhooks"]').click();
+    await page.locator('#dependencyPlanTab').click();
+    const plan = page.locator('#dependencyPlan');
+    const row = plan.locator('tr').filter({ hasText: hook.code });
+    await row.locator('summary').click();
+    assert.match(await row.innerText(), /Изменения: active/);
+    assert.match(await row.innerText(), /Заголовки: X-Routing-Key/);
+    assert.doesNotMatch(await plan.innerHTML(), /test-route-value|test-auth-value|Authorization/i);
+    hook.body.triggerType = 'direct';
+    await page.locator('#dependencyAnalyze').click();
+    await plan.locator('.is-error').filter({ hasText: 'triggerType' }).waitFor();
+    assert.equal(await plan.locator('[data-provision]').count(), 0);
+    assert.equal(await page.locator('#dependencyApply').isVisible(), false);
+    assert.deepEqual(writes, []);
+
+    hook.body.triggerType = 'related';
+    await page.context().addCookies([{ name: 'c2m_lang', value: 'en', url: page.url() }]);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('[data-view="webhooks"]').click();
+    await page.locator('#dependencyPlanTab').click();
+    await row.getByText('Headers: X-Routing-Key').waitFor();
+    await page.route('**/api/cmdbuild/webhooks/apply', route =>
+      route.fulfill({ status: 409, json: { error: 'dependency_webhook_conflict' } }), { times: 1 });
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#dependencyApply').click();
+    await plan.locator('.is-error').filter({ hasText: 'trigger type' }).waitFor();
+    assert.equal(await page.locator('#dependencyApply').isVisible(), false);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('dependency webhook selection spans pages and enforces the apply limit', async () => {
   const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
   try {
@@ -1211,7 +1317,7 @@ test('dependency journal: permissions, actions, paging and mobile detail geometr
       await page.locator('#dependencies .is-success').waitFor();
       assert.equal(writes.at(-1).path, '/operations/abc-123/' + action);
     }
-    operation.status = 'failed';
+    Object.assign(operation, { status: 'failed', control: 'queued', finished: Date.now(), failed: 1 });
     await page.locator('#dependencyRefreshJournal').click();
     page.once('dialog', dialog => dialog.accept());
     await page.locator('[data-dep-action="retry"]').click();
@@ -1246,6 +1352,132 @@ test('dependency journal: permissions, actions, paging and mobile detail geometr
     assert.equal(await viewer.page.locator('[data-view="dependencies"]').isVisible(), false);
     assert.equal(await viewer.page.locator('#dependencyDashboard button:visible').count(), 0);
     assert.deepEqual(viewer.writes, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency journal offers retry only after failure is final and control is queued', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const { page, operation, writes, errors } = await openDependencyPage(browser, 'admin', dependencyFixture());
+    const cases = [
+      ['queued', 'queued', null, ['pause', 'cancel']],
+      ['processing', 'queued', null, ['pause', 'cancel']],
+      ['sent', 'queued', null, ['pause', 'cancel']],
+      ['converted', 'queued', null, ['pause', 'cancel']],
+      ['paused', 'paused', null, ['resume', 'cancel']],
+      ['paused', 'paused', 123, []],
+      ['completed', 'queued', 123, []],
+      ['failed', 'cancelled', 123, []],
+      ['failed', 'queued', null, []],
+      ['failed', 'queued', 0, ['retry']]
+    ];
+    const items = cases.map(([status, control, finished], index) => ({
+      ...operation, id: 'op-' + index, status, control, finished, failed: 1
+    }));
+    await page.route('**/api/dependencies/operations?*', route => route.fulfill({ json: { items, total: items.length } }));
+    await page.locator('#dependencyJournalLink').click();
+    await page.locator('[data-operation-id="op-0"]').waitFor();
+    const actions = await page.locator('#dependencyOperations tbody tr').evaluateAll(rows =>
+      rows.map(row => Array.from(row.querySelectorAll('[data-dep-action]'), button => button.dataset.depAction)));
+    assert.deepEqual(actions, cases.map(entry => entry[3]));
+    assert.deepEqual(writes, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency journal refreshes actions and open details after conflicts and confirms retry per failed CI', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const { page, reads, writes, errors, operation, card } = await openDependencyPage(browser, 'admin', dependencyFixture());
+    const action = name => page.locator('[data-dep-action="' + name + '"]');
+    const cards = page.locator('#dependencyCards');
+    operation.failed = 0;
+    await page.locator('#dependencyJournalLink').click();
+    await page.locator('#dependencyOperations .dep-pager button').last().click();
+    await page.locator('#dependencyOperations .dep-pager button:disabled').last().waitFor();
+    await page.locator('[data-operation-id]').click();
+    await cards.locator('.dep-pager button').last().click();
+    await cards.getByText('ARM.Network.100').waitFor();
+    for (const [command, status, next] of [['start', 409, 'processing'], ['pause', 400, 'failed']]) {
+      await page.route('**/api/dependencies/operations/abc-123/' + command, route => {
+        const failed = next === 'failed';
+        Object.assign(operation, { status: next, control: 'queued', finished: failed ? Date.now() : null,
+          failed: Number(failed), partial: Number(failed) });
+        Object.assign(card, { status: next, partial: failed, reason: failed ? 'host_binding_lookup_failed' : null,
+          reasons: failed ? ['host_binding_lookup_failed', 'no_template_rule_matched'] : [] });
+        return route.fulfill({ status, json: { error: 'invalid_request' } });
+      }, { times: 1 });
+      const before = reads.length;
+      page.once('dialog', dialog => dialog.accept());
+      await action(command).click();
+      await cards.locator('[data-state="' + next + '"]').waitFor();
+      await page.locator('#dependencies .is-error').filter({ hasText: 'Состояние операции изменилось' }).waitFor();
+      assert.equal(await action(command).count(), 0);
+      assert.deepEqual(reads.slice(before), ['/status', '/operations?limit=50&offset=50', '/operations/abc-123?limit=100&offset=100']);
+    }
+    assert.match(await cards.innerText(), /Частичная ошибка/);
+    assert.match(await page.locator('#dependencyOperationSummary').innerText(), /частично применёнными профилями: 1/);
+    assert.match(await cards.innerText(), /Не удалось прочитать привязку.*host_binding_lookup_failed/);
+    assert.equal(await cards.getByText(/host_binding_lookup_failed/).count(), 1);
+    assert.match(await cards.innerText(), /no_template_rule_matched/);
+    let confirmation;
+    page.once('dialog', dialog => { confirmation = dialog.message(); return dialog.dismiss(); });
+    await action('retry').click();
+    assert.match(confirmation, /КЕ с ошибками \(1\).*все профили/);
+    assert.deepEqual(writes, []);
+
+    await page.context().addCookies([{ name: 'c2m_lang', value: 'en', url: page.url() }]);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('#dependencyJournalLink').click();
+    await page.locator('[data-operation-id]').click();
+    await cards.getByText(/Partial failure/).waitFor();
+    assert.match(await cards.innerText(), /Could not read the Zabbix host binding/);
+    card.partial = false;
+    operation.partial = 0;
+    await page.locator('#dependencyRefreshJournal').click();
+    await cards.getByText(/Partial failure/).waitFor({ state: 'hidden' });
+    await cards.getByText(/host_binding_lookup_failed/).waitFor();
+    assert.doesNotMatch(await cards.innerText(), /Partial failure/);
+    page.once('dialog', dialog => { confirmation = dialog.message(); return dialog.accept(); });
+    await action('retry').click();
+    await cards.getByText(/Manual retry/).waitFor();
+    assert.match(await cards.innerText(), /Manual retries: 1/);
+    assert.doesNotMatch(await cards.innerText(), /host_binding_lookup_failed/);
+    assert.match(confirmation, /failed CIs \(1\).*All profiles/);
+    assert.deepEqual(writes, [{ path: '/operations/abc-123/retry', method: 'POST', body: {}, csrf: 'browser-test' }]);
+    assert.equal(await action('retry').count(), 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('dependency PAM errors are localized without displaying upstream messages', async () => {
+  const browser = await chromium.launch({ executablePath: chromeExecutable, args: ['--no-sandbox'] });
+  try {
+    const status = dependencyFixture();
+    Object.assign(status.index, { state: 'error', error: 'pam_unavailable', partial: 2 });
+    const { page, errors } = await openDependencyPage(browser, 'admin', status);
+    const dashboard = page.locator('#dependencyDashboard');
+    assert.match(await dashboard.innerText(), /PAM недоступен.*pam_unavailable/);
+    assert.match(await dashboard.innerText(), /частично применёнными профилями: 2/);
+    status.index.error = 'pam_config_invalid';
+    await page.locator('#refreshDashboard').click();
+    await dashboard.getByText(/Некорректная конфигурация PAM.*pam_config_invalid/).waitFor();
+    await page.context().addCookies([{ name: 'c2m_lang', value: 'en', url: page.url() }]);
+    await page.reload({ waitUntil: 'networkidle' });
+    assert.match(await dashboard.innerText(), /Invalid PAM configuration/);
+    await page.route('**/api/dependencies/status', route => route.fulfill({
+      status: 503, json: { error: 'pam_unavailable', message: 'test-private-detail' }
+    }), { times: 1 });
+    await page.locator('#refreshDashboard').click();
+    await dashboard.getByText(/PAM is unavailable/).waitFor();
+    assert.doesNotMatch(await dashboard.innerText(), /test-private-detail/);
+    assert.deepEqual(errors, []);
   } finally {
     await browser.close();
   }

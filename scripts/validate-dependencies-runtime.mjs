@@ -3,10 +3,13 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { cmdbEndpoint } from '../src/cmdbdependencies2kafka/graph-http.mjs';
+import { pamAccount } from '../src/cmdbdependencies2kafka/pam.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const worker = 'cmdbdependencies2kafka';
 const bff = 'monitoring-ui-api';
+const reference = /^(?:secret|aapm):\/\//i;
 
 function configured(value) {
   return typeof value === 'string' && value.trim() !== '' &&
@@ -28,14 +31,19 @@ function validRoutes(services) {
   const ingress = services.cmdbwebhooks2kafka?.environment;
   const converter = services.cmdbkafka2zabbix?.environment;
   const writer = services.zabbixrequests2api?.environment;
+  const writeback = services.zabbixbindings2cmdbuild?.environment;
   const topics = [env.CMDB_WEBHOOKS_TOPIC, env.CMDB_DEPENDENCIES_TOPIC, env.DEPENDENCY_RESULTS_TOPIC,
-    env.ZABBIX_RESPONSES_TOPIC, env.DEPENDENCIES_DLQ_TOPIC, env.LOGS_KAFKA_TOPIC, converter?.Kafka__Output__Topic];
+    env.ZABBIX_RESPONSES_TOPIC, env.DEPENDENCIES_DLQ_TOPIC, env.LOGS_KAFKA_TOPIC,
+    env.ZABBIX_REQUESTS_TOPIC, env.ZABBIX_BINDINGS_TOPIC];
   if (!topics.every(topic => configured(topic) && /^[a-zA-Z0-9._-]{1,249}$/.test(topic) && topic !== '.' && topic !== '..')
       || new Set(topics).size !== topics.length) return false;
-  return ingress?.Kafka__Topic === env.CMDB_WEBHOOKS_TOPIC && converter.Kafka__Input__Topic === env.CMDB_WEBHOOKS_TOPIC
+  return ingress?.Kafka__Topic === env.CMDB_WEBHOOKS_TOPIC && converter?.Kafka__Input__Topic === env.CMDB_WEBHOOKS_TOPIC
     && ingress.Kafka__DependenciesTopic === env.CMDB_DEPENDENCIES_TOPIC
     && converter.Kafka__DependencyResultsTopic === env.DEPENDENCY_RESULTS_TOPIC
-    && writer?.Kafka__Input__Topic === converter.Kafka__Output__Topic
+    && converter.Kafka__Output__Topic === env.ZABBIX_REQUESTS_TOPIC
+    && writer?.Kafka__Input__Topic === env.ZABBIX_REQUESTS_TOPIC
+    && writer.Kafka__BindingOutput__Topic === env.ZABBIX_BINDINGS_TOPIC
+    && writeback?.Kafka__Input__Topic === env.ZABBIX_BINDINGS_TOPIC
     && writer.Kafka__Output__Topic === env.ZABBIX_RESPONSES_TOPIC;
 }
 
@@ -47,13 +55,46 @@ function validBrokers(brokers) {
   });
 }
 
-function kafkaSink(env) {
-  if (env.LOGS_ENABLED !== 'true' || !configured(env.KAFKA_BOOTSTRAP_SERVERS)) return false;
+function validGroup(services) {
+  const group = services[worker].environment.DEPENDENCIES_GROUP_ID;
+  return configured(group) && group === group.trim() &&
+    ['cmdbkafka2zabbix', 'zabbixrequests2api', 'zabbixbindings2cmdbuild'].every(name =>
+      group !== name && group !== services[name]?.environment?.Kafka__Input__GroupId);
+}
+
+function literal(value) {
+  return configured(value) && !reference.test(value.trim());
+}
+
+function validPamReference(env, value) {
+  try {
+    const {url, accountPath, accountName} = pamAccount(env, value);
+    // The runtime parser checks syntax. Deployment also rejects template placeholders.
+    const bootstrap = env.PAMTOKEN?.trim() ? [env.PAMTOKEN] : [env.PAMUSERNAME, env.PAMPASSWORD];
+    return [env.PAMURL, url.hostname, accountPath, accountName, ...bootstrap].every(configured);
+  } catch { return false; }
+}
+
+function validSecret(env, value) {
+  return configured(value) && (!reference.test(value.trim()) || validPamReference(env, value));
+}
+
+function validCmdb(env) {
+  if (!configured(env.CMDBUILD_BASE_URL) || !configured(cmdbEndpoint(env.CMDBUILD_BASE_URL, true)?.hostname)) return false;
+  if (env.CMDBUILD_TOKEN?.trim()) return validSecret(env, env.CMDBUILD_TOKEN);
+  return literal(env.CMDBUILD_USERNAME) && validSecret(env, env.CMDBUILD_PASSWORD);
+}
+
+function validKafka(env) {
+  if (!configured(env.KAFKA_BOOTSTRAP_SERVERS)) return false;
   const protocol = (env.KAFKA_SECURITY_PROTOCOL || 'SaslSsl').toLowerCase().replace(/[-_]/g, '');
+  if (protocol.endsWith('plaintext') && env.ALLOW_PLAINTEXT_KAFKA !== 'true') return false;
   if (['ssl', 'plaintext'].includes(protocol)) return true;
   const mechanism = (env.KAFKA_SASL_MECHANISM || 'Plain').toLowerCase().replace(/[-_]/g, '');
+  const password = env.KAFKA_PASSWORD?.trim() ? env.KAFKA_PASSWORD : env.SASLPASSWORD;
   return ['saslssl', 'saslplaintext'].includes(protocol) && ['plain', 'scramsha256', 'scramsha512'].includes(mechanism) &&
-    configured(env.KAFKA_USERNAME) && configured(env.KAFKA_PASSWORD);
+    literal(env.KAFKA_USERNAME || env.SASLUSERNAME) && (password?.trim()
+      ? validSecret(env, password) : validPamReference(env, env.SASLPASSWORDSECRET));
 }
 
 // Accept a direct Vector docker_logs -> HTTP route, not just an operator affirmation.
@@ -71,7 +112,7 @@ function collectorSink(model, collector) {
 function logSink(model, collector) {
   const service = model.services[worker];
   const {driver, options = {}} = service.logging ?? {};
-  if (kafkaSink(service.environment)) return 'kafka';
+  if (service.environment.LOGS_ENABLED === 'true') return 'kafka';
   if (driver === 'syslog' && endpoint(options['syslog-address'], ['udp:', 'tcp:', 'tcp+tls:', 'unix:', 'unixgram:'])) return 'syslog';
   if (collector && [undefined, 'json-file', 'local', 'journald'].includes(driver) && collectorSink(model, collector)) return 'collector';
   return null;
@@ -86,25 +127,49 @@ function production() {
     model = JSON.parse(readFileSync(0, 'utf8'));
     if (values['collector-config'] !== undefined) collector = JSON.parse(readFileSync(values['collector-config'], 'utf8'));
     const services = model.services;
-    if (!Object.hasOwn(services, worker)) {
-      if (services.cmdbwebhooks2kafka?.environment?.Kafka__DependenciesTopic !== '' ||
-          services.cmdbkafka2zabbix?.environment?.Kafka__DependencyResultsTopic !== '') throw Error();
-      console.log('Dependency sink not applicable: profile and routes disabled.');
+    if (!services[worker] || services[worker].profiles?.length) {
+      console.error('ERROR: cmdbdependencies2kafka must be deployed without a profile.');
+      process.exitCode = 1;
       return;
     }
-    if (!validBrokers(services[worker]?.environment?.KAFKA_BOOTSTRAP_SERVERS)) {
+    const env = services[worker].environment;
+    const token = env?.DEPENDENCIES_ADMIN_TOKEN;
+    const ui = services[bff]?.environment;
+    if (!configured(token) || token !== ui?.DEPENDENCIES_ADMIN_TOKEN ||
+        [ui.CMDBUILD_WEBHOOK_BEARER_TOKEN, ui.MONITORING_UI_RULES_RELOAD_TOKEN, ui.MONITORING_UI_RULES_STATUS_TOKEN].includes(token)) {
+      console.error('ERROR: set the same dedicated DEPENDENCIES_ADMIN_TOKEN on the worker and BFF.');
+      process.exitCode = 1;
+      return;
+    }
+    if (!validGroup(services)) {
+      console.error('ERROR: DEPENDENCIES_GROUP_ID must be a dedicated consumer group.');
+      process.exitCode = 1;
+      return;
+    }
+    if (!validBrokers(env.KAFKA_BOOTSTRAP_SERVERS)) {
       console.error('ERROR: KafkaJS requires DNS or IPv4 host:port bootstrap addresses.');
       process.exitCode = 1;
       return;
     }
     if (!validRoutes(services)) {
-      console.error('ERROR: dependency routes require distinct matching ingress, worker, converter and writer topics.');
+      console.error('ERROR: dependency routes require distinct matching ingress, worker, converter, writer and writeback topics.');
+      process.exitCode = 1;
+      return;
+    }
+    // The consumer needs valid Kafka settings even with a non-Kafka log sink.
+    if (!validKafka(env)) {
+      console.error('ERROR: check worker Kafka broker, TLS policy, SASL credentials and active PAM references.');
+      process.exitCode = 1;
+      return;
+    }
+    if (!validCmdb(env)) {
+      console.error('ERROR: check worker HTTPS CMDBUILD_BASE_URL, CMDBuild token or username/password and active PAM references.');
       process.exitCode = 1;
       return;
     }
     const sink = logSink(model, collector);
     if (sink) {
-      console.log(worker + ' external log sink configured: ' + sink);
+      console.log(worker + ' external log sink configured: ' + sink + '; secret resolution and delivery not verified.');
       return;
     }
     console.error('ERROR: ' + worker + ' requires an external log sink: Kafka, syslog overlay or collector.');
@@ -115,15 +180,14 @@ function production() {
 }
 
 // Render templates only. Do not inherit secrets, profile selectors or local topic overrides.
-function compose(enabled, variables = {}, syslog = false) {
+function compose(variables = {}, syslog = false) {
   const args = ['compose', '--env-file', 'deploy/production.env.example'];
-  if (enabled) args.push('--env-file', 'deploy/dependencies.env.example');
   args.push('-f', 'deploy/compose.production.yml');
   if (syslog) args.push('-f', 'deploy/compose.logging-syslog.yml');
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     /^(HOME|PATH|USER|LANG|XDG_RUNTIME_DIR|DOCKER_.*|SNAP.*)$/.test(name)));
   const json = execFileSync('docker', [...args, 'config', '--format', 'json'], {
-    cwd: root, encoding: 'utf8', env: { ...env, ...variables }
+    cwd: root, encoding: 'utf8', stdio: 'pipe', env: { ...env, ...variables }
   });
   return JSON.parse(json).services;
 }
@@ -132,24 +196,24 @@ if (process.argv.length > 2) production();
 else validateTemplates();
 
 function validateTemplates() {
-  const base = compose(false);
-  assert.ok(!base[worker]);
-  assert.equal(base.cmdbwebhooks2kafka.environment.Kafka__DependenciesTopic, '');
-  assert.equal(base.cmdbkafka2zabbix.environment.Kafka__DependencyResultsTopic, '');
-  assert.equal(base[bff].environment.DEPENDENCIES_ADMIN_TOKEN, '');
-  assert.ok(!JSON.parse(base[bff].environment.MONITORING_UI_HEALTH_ENDPOINTS_JSON).some(item => item.Name === worker));
-  assert.ok(!JSON.parse(base[bff].environment.MONITORING_UI_EVENTS_TOPICS_JSON).some(item => item.Service === worker));
-
-  const defaults = compose(true);
+  assert.throws(() => compose(), /DEPENDENCIES_ADMIN_TOKEN/);
+  const secret = {DEPENDENCIES_ADMIN_TOKEN: 'test-only'};
+  const defaults = compose(secret);
   const env = defaults[worker].environment;
   assert.equal(env.CMDB_DEPENDENCIES_TOPIC, 'cmdbuild.dependencies');
   assert.equal(env.DEPENDENCY_RESULTS_TOPIC, 'cmdbuild.dependency.results');
   assert.equal(env.DEPENDENCIES_DLQ_TOPIC, 'cmdbuild.dependencies.dlq');
   assert.equal(env.DEPENDENCIES_GROUP_ID, worker);
-  assert.equal(env.DEPENDENCIES_ADMIN_TOKEN, '');
+  assert.equal(env.DEPENDENCIES_ADMIN_TOKEN, secret.DEPENDENCIES_ADMIN_TOKEN);
   assert.equal(env.DEBUG_ENABLED, 'false');
   assert.equal(env.DEBUG_LEVEL, 'Basic');
   assert.equal(env.LOGS_ENABLED, 'false');
+  assert.equal(env.NODE_ENV, 'production');
+  assert.equal(env.ALLOW_PLAINTEXT_KAFKA, 'false');
+  assert.equal(env.SECRETS_PROVIDER, 'None');
+  for (const key of ['PAMURL','PAMTOKEN','PAMUSERNAME','PAMPASSWORD','PAMDEFAULTACCOUNTPATH','SASLPASSWORDSECRET']) {
+    assert.equal(env[key], '', key);
+  }
   assert.equal(logSink({services: defaults}), null);
   assert.equal(env.KAFKA_USERNAME, defaults.cmdbkafka2zabbix.environment.SASLUSERNAME);
   assert.equal(env.KAFKA_PASSWORD, defaults.cmdbkafka2zabbix.environment.SASLPASSWORD);
@@ -157,24 +221,42 @@ function validateTemplates() {
   const overrides = {
     CMDB_WEBHOOKS_TOPIC: 'root.test', CMDB_DEPENDENCIES_TOPIC: 'related.test',
     DEPENDENCY_RESULTS_TOPIC: 'summary.test', ZABBIX_RESPONSES_TOPIC: 'response.test',
+    ZABBIX_REQUESTS_TOPIC: 'request.test', ZABBIX_BINDINGS_TOPIC: 'binding.test',
     DEPENDENCIES_DLQ_TOPIC: 'failed.test', LOGS_KAFKA_TOPIC: 'worker.logs.test',
     DEPENDENCIES_ADMIN_TOKEN: 'test-only', DEPENDENCIES_GROUP_ID: 'worker.test',
     KAFKA_BOOTSTRAP_SERVERS: 'broker.test:9093',
     KAFKA_USERNAME: 'worker', KAFKA_PASSWORD: 'test-only', CMDBUILD_TOKEN: 'test-only',
+    CMDBUILD_BASE_URL: 'https://cmdb.test/services/rest/v4',
+    ALLOW_PLAINTEXT_KAFKA: 'true', SECRETS_PROVIDER: 'IndeedPamAapm',
+    PAMURL: 'https://pam.test', PAMTOKEN: 'test-token', PAMUSERNAME: 'app', PAMPASSWORD: 'test-password',
+    PAMDEFAULTACCOUNTPATH: 'test.path', SASLPASSWORDSECRET: 'reader',
     CMDBUILD_MAIN_HOST_ID_ATTRIBUTE: 'MainId', CMDBUILD_BINDING_CLASS: 'Bindings',
     LOGS_ENABLED: 'true', DEBUG_ENABLED: 'true', DEBUG_LEVEL: 'Verbose'
   };
-  const custom = compose(true, {
+  const custom = compose({
     ...overrides, SYSLOG_ADDRESS: 'udp://127.0.0.1:514',
     CONVERSION_RULES_FILE_PATH: 'rules/custom.json', CMDB_WEBHOOK_TECHNICAL_FIELDS: 'MainId,ChangedAt'
   }, true);
   for (const [key, value] of Object.entries(overrides)) assert.equal(custom[worker].environment[key], value, key);
   assert.equal(custom.cmdbwebhooks2kafka.environment.CmdbWebhook__TechnicalFields, 'MainId,ChangedAt');
   assert.equal(custom[worker].logging.driver, 'syslog');
+  assert.ok(validKafka(custom[worker].environment) && validCmdb(custom[worker].environment));
   assert.equal(logSink({services: custom}), 'kafka');
-  assert.equal(logSink({services: compose(true, {SYSLOG_ADDRESS: 'udp://127.0.0.1:514'}, true)}), 'syslog');
+  assert.equal(logSink({services: compose({...secret, SYSLOG_ADDRESS: 'udp://127.0.0.1:514'}, true)}), 'syslog');
 
-  for (const services of [defaults, custom]) {
+  const implicit = compose({...secret, CMDB_DEPENDENCIES_TOPIC: '', DEPENDENCY_RESULTS_TOPIC: '',
+    SECRETS_PROVIDER: 'IndeedPamAapm', PAMURL: 'https://pam.test', PAMTOKEN: 'test-token',
+    PAMDEFAULTACCOUNTPATH: 'test.path', SASLUSERNAME: 'reader', SASLPASSWORD: '', SASLPASSWORDSECRET: 'reader',
+    KAFKA_BOOTSTRAP_SERVERS: 'broker.test:9093', CMDBUILD_TOKEN: 'aapm://reader',
+    CMDBUILD_BASE_URL: 'https://cmdb.test/services/rest/v4'});
+  const pam = implicit[worker].environment;
+  assert.equal(pam.KAFKA_USERNAME, 'reader');
+  assert.equal(pam.KAFKA_PASSWORD, '');
+  assert.equal(pam.SASLPASSWORDSECRET, 'reader');
+  assert.ok(validKafka(pam) && validCmdb(pam));
+  assert.equal(implicit.cmdbkafka2zabbix.environment.Secrets__IndeedPamAapm__DefaultAccountPath, pam.PAMDEFAULTACCOUNTPATH);
+  assert.equal(implicit[bff].environment.PAMDEFAULTACCOUNTPATH, pam.PAMDEFAULTACCOUNTPATH);
+  for (const services of [defaults, custom, implicit]) {
     const w = services[worker];
     const e = w.environment;
     assert.ok(validBrokers(e.KAFKA_BOOTSTRAP_SERVERS));
@@ -189,7 +271,8 @@ function validateTemplates() {
     assert.equal(e.HOST, '0.0.0.0');
     assert.match(w.healthcheck.test.join(' '), /127\.0\.0\.1:8080\/ready/);
     assert.equal(w.ports, undefined);
-    for (const name of Object.keys(base)) assert.deepEqual(services[name].ports, base[name].ports);
+    assert.equal(w.profiles, undefined);
+    for (const name of Object.keys(defaults)) assert.deepEqual(services[name].ports, defaults[name].ports);
     const rules = name => services[name].volumes.find(v => v.target === '/app/rules');
     assert.equal(rules(worker).source, rules('cmdbkafka2zabbix').source);
     assert.equal(rules(worker).source, rules(bff).source);
@@ -208,7 +291,7 @@ function validateTemplates() {
     assert.equal(e.CMDB_DEPENDENCIES_TOPIC, ingress.Kafka__DependenciesTopic);
     assert.equal(e.DEPENDENCY_RESULTS_TOPIC, converter.Kafka__DependencyResultsTopic);
     assert.equal(e.ZABBIX_RESPONSES_TOPIC, services.zabbixrequests2api.environment.Kafka__Output__Topic);
-    assert.notEqual(e.DEPENDENCIES_GROUP_ID, converter.Kafka__Input__GroupId);
+    assert.ok(validGroup(services));
     assert.ok(JSON.parse(ui.MONITORING_UI_HEALTH_ENDPOINTS_JSON).some(item => item.Name === worker && item.Url === ui.DEPENDENCIES_URL + '/ready'));
     const topics = JSON.parse(ui.MONITORING_UI_EVENTS_TOPICS_JSON).map(item => item.Name);
     assert.equal(new Set(topics).size, topics.length);
@@ -216,5 +299,5 @@ function validateTemplates() {
       assert.ok(topics.includes(name), name);
     }
   }
-  console.log('Dependency Compose template contracts passed: off, enabled, overrides + syslog. Deployment not checked.');
+  console.log('Dependency Compose contracts passed: standard deployment, required token, defaults, overrides + syslog. Deployment not checked.');
 }

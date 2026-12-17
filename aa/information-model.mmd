@@ -32,6 +32,7 @@ flowchart LR
     conv -->|AAPI7 сводка :9092| kafka
     ui -->|OAPI11 управление, H1 ready :5084| dep
     dep -->|OAPI12 REST GET :8090| cmdb
+    dep -->|OAPI13 HTTPS GET :443 при ссылках| pam[Indeed PAM AAPM :443]
     dep -->|IF5| idx[(SQLite WAL)]
     rules -->|IF5 только чтение| dep
     prom -->|M1 GET /metrics :5084| dep

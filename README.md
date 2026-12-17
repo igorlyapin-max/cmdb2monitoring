@@ -19,7 +19,7 @@ Run .NET commands through the repository wrapper:
 ## Services
 
 - `cmdbwebhooks2kafka`: receives CMDBuild webhook payloads on `POST /webhooks/cmdbuild` and publishes normalized events to Kafka.
-- `cmdbdependencies2kafka` (optional): indexes related cards and schedules bounded source updates. Disabled by default. See [setup and operation](PROJECT_DOCUMENTATION.en.md#related-card-recalculation).
+- `cmdbdependencies2kafka`: deployed by default. Supply a dedicated `DEPENDENCIES_ADMIN_TOKEN` at deployment. Related-card recalculation is initially off and can be enabled in the UI without a restart. See [setup and operation](PROJECT_DOCUMENTATION.en.md#related-card-recalculation).
 - `cmdbkafka2zabbix`: reads CMDB events from Kafka, applies JSON/T4 conversion rules including `hostProfiles[]`, and publishes one or more Zabbix JSON-RPC requests.
 - `zabbixrequests2api`: reads Zabbix JSON-RPC requests from Kafka, validates them, calls Zabbix API, and publishes responses.
 - `zabbixbindings2cmdbuild`: reads Zabbix binding events and writes `zabbix_main_hostid` / `ZabbixHostBinding` back to CMDBuild.

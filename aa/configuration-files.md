@@ -10,18 +10,19 @@ Production/base конфиги не должны содержать реальн
 
 ## Пересчёт зависимостей
 
-`deploy/compose.production.yml` и `deploy/production.env.example` задают базу. `deploy/dependencies.env.example` подключается вторым файлом для профиля `dependencies`. Настройки обработки и решения хранятся в SQLite. При первой инициализации `enabled=false`.
+`deploy/compose.production.yml` запускает сервис без профиля. Используйте один защищённый env-файл по образцу `deploy/production.env.example`. Настройки обработки и решения хранятся в SQLite. При первой инициализации `enabled=false`.
 
 | Контракт | Настройка |
 | --- | --- |
 | Node, H1/M1 | Локально `HOST=127.0.0.1`, `PORT=5084`. Контейнер: `HOST=0.0.0.0`, `PORT=8080`. |
 | IF5 | `STATE_DIR=/app/state`, `RULES_PATH=/app/${CONVERSION_RULES_FILE_PATH}`; путь в env относительно `/app`, начинается с `rules/`. |
-| OAPI11 | `DEPENDENCIES_URL=http://cmdbdependencies2kafka:8080` задан BFF. `DEPENDENCIES_ADMIN_TOKEN` одинаковый с обеих сторон. Пустое значение отключает admin API, но не запуск или ранее включённую обработку. |
+| OAPI11 | `DEPENDENCIES_URL=http://cmdbdependencies2kafka:8080` задан BFF. Отдельный `DEPENDENCIES_ADMIN_TOKEN` обязателен в Compose и одинаковый с обеих сторон. |
 | OAPI12 | `CMDBUILD_BASE_URL` до REST v4 (`:443`), `CMDBUILD_SOURCE_ID` как у конвертера. `CMDBUILD_TOKEN` либо `CMDBUILD_USERNAME` и `CMDBUILD_PASSWORD` только для чтения. |
+| OAPI13 | Для активных ссылок `secret://путь.имя`, `aapm://имя` или `SASLPASSWORDSECRET`: явный `SECRETS_PROVIDER=IndeedPamAapm`, `PAMURL` (HTTPS), `PAMTOKEN` либо `PAMUSERNAME` и `PAMPASSWORD`. При отсутствии пути нужен `PAMDEFAULTACCOUNTPATH`. |
 | Защита от обратной записи | `CMDBUILD_MAIN_HOST_ID_ATTRIBUTE=zabbix_main_hostid`, `CMDBUILD_BINDING_CLASS=ZabbixHostBinding` согласованы с конвертером и writer. `CMDB_WEBHOOK_TECHNICAL_FIELDS` → `CmdbWebhook__TechnicalFields`: CSV, по умолчанию основной атрибут. При переопределении включить его в список. |
-| AAPI0, AAPI2, AAPI5–8 | `CMDB_WEBHOOKS_TOPIC` и `ZABBIX_RESPONSES_TOPIC` общие. `CMDB_DEPENDENCIES_TOPIC` → `Kafka__DependenciesTopic`, `DEPENDENCY_RESULTS_TOPIC` → `Kafka__DependencyResultsTopic`: вне профиля пусто. `DEPENDENCIES_GROUP_ID` и `DEPENDENCIES_DLQ_TOPIC` выделены worker. |
-| KafkaJS | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SECURITY_PROTOCOL` (обычно `SaslSsl`, `Ssl` без SASL, `Plaintext`/`SaslPlaintext` только для изолированного dev), `KAFKA_SASL_MECHANISM` (`Plain` по умолчанию поверх TLS, `ScramSha256` или `ScramSha512`), `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SSL_CA_LOCATION`. |
-| L1 | `DEBUG_ENABLED=false`, `DEBUG_LEVEL=Basic` или временно `Verbose` с маскированием. `LOGS_ENABLED=false`: stdout/stderr и внешний сбор платформы. `true` добавляет `LOGS_KAFKA_TOPIC` при подключённом транспорте. |
+| AAPI0, AAPI2, AAPI5–8 | `CMDB_WEBHOOKS_TOPIC` и `ZABBIX_RESPONSES_TOPIC` общие. `CMDB_DEPENDENCIES_TOPIC` → `Kafka__DependenciesTopic`, `DEPENDENCY_RESULTS_TOPIC` → `Kafka__DependencyResultsTopic`: по умолчанию `cmdbuild.dependencies` и `cmdbuild.dependency.results`. `DEPENDENCIES_GROUP_ID` и `DEPENDENCIES_DLQ_TOPIC` выделены worker. |
+| KafkaJS | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SECURITY_PROTOCOL` (обычно `SaslSsl`, `Ssl` без SASL, `Plaintext`/`SaslPlaintext` в production только при `ALLOW_PLAINTEXT_KAFKA=true`), `KAFKA_SASL_MECHANISM` (`Plain` по умолчанию поверх TLS, `ScramSha256` или `ScramSha512`), `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SSL_CA_LOCATION`. |
+| L1 | `DEBUG_ENABLED=false`, `DEBUG_LEVEL=Basic` или временно `Verbose` с маскированием. `LOGS_ENABLED=false`: stdout/stderr и внешний сбор платформы. `true` добавляет `LOGS_KAFKA_TOPIC` даже при выключенном пересчёте. |
 
 ## Общие правила
 
@@ -188,7 +189,7 @@ Rules-файл `rules/cmdbuild-to-zabbix-host-create.json` управляет:
 - regex validation;
 - lookup/reference/domain path conversion через `source.fields[].cmdbPath` и `resolve`;
 - hostProfiles fan-out: один CMDB object -> один Zabbix host с несколькими interfaces[] или несколько Zabbix hosts;
-- `hostProfiles[].createOnUpdateWhenMissing`: для update fallback разрешает создать отсутствующий дополнительный Zabbix host по `fallbackCreateParams`, если `host.get` не нашел host;
+- `eventRoutingRules[]`: Для каждого включённого маршрута `create`, `update`, `delete` метод и шаблон должны соответствовать событию: `host.create` + `hostCreateJsonRpcRequestLines`, `host.update` + `hostUpdateJsonRpcRequestLines`, `host.delete` + `hostDeleteJsonRpcRequestLines`. Для `create` нужен `requiresZabbixHostId=false` без резервного поиска, для остальных `true` и `host.get` с `hostGetByHostJsonRpcRequestLines`. Подмена метода после рендеринга или расхождение с метаданными даёт `event_route_mismatch` до изменения Zabbix. Предпросмотр `update` учитывает исключения и шаблоны, но не читает живые привязки: `possibleMethods` перечисляет варианты, а не выполненные операции.
 - количество IP задается rules: текущий плоский webhook/rules контракт поддерживает named fields, а не произвольный массив IP; для дополнительных IP добавляются новые `source.fields` и `hostProfiles[].interfaces` или отдельные `hostProfiles[]`;
 - выбором groups/templates/interfaces/tags;
 - расширенными Zabbix host параметрами: proxy, proxy group, interface profile, host status, TLS/PSK, host macros, inventory fields, maintenances, value maps;

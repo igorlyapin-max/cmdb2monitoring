@@ -939,7 +939,7 @@ h2 {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   grid-template-areas:
     "class kind name address"
-    "recognized mode interface create"
+    "recognized mode interface interface"
     "naming naming naming naming"
     "strategies strategies strategies strategies"
     "actions actions actions actions"
@@ -1157,12 +1157,6 @@ h2 {
 
 .mapping-profile-interface-field {
   grid-area: interface;
-}
-
-.mapping-profile-create-on-update {
-  grid-area: create;
-  align-self: center;
-  margin-bottom: 2px;
 }
 
 .mapping-profile-actions {

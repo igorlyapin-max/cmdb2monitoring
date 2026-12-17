@@ -44,6 +44,7 @@ paths:
               schema: { $ref: '#/components/schemas/AdminStatus' }
         '401': { description: Требуется авторизация. }
         '400': { description: Некорректный запрос. }
+        '409': { description: 'stale_operation: операция больше не доступна.' }
   /admin/operations:
     get:
       summary: Журнал операций
@@ -133,6 +134,7 @@ paths:
   /admin/operations/{id}/{action}:
     post:
       summary: Управление операцией
+      description: Повтор разрешён после завершения операции с ошибками. Для каждой ошибочной КЕ заново проверяются все профили.
       x-information-flow: OAPI11
       parameters:
         - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
@@ -140,7 +142,8 @@ paths:
       responses:
         '200': { description: Операция принята. Выполнение проверяется по журналу. }
         '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '400': { description: 'invalid_request: неверный UUID или действие.' }
+        '409': { description: 'stale_operation: обновите журнал перед повторной попыткой.' }
 components:
   schemas:
     Settings:
@@ -189,7 +192,7 @@ components:
         index: { $ref: '#/components/schemas/IndexStatus' }
     IndexStatus:
       type: object
-      required: [state, entities, cards, edges, queued, pending, failed, waiting, paused, dead, oldest, lastSync, lastBuild, error, consumerReady, dlqError, exclusionWarnings, lag, inbox]
+      required: [state, entities, cards, edges, queued, pending, failed, waiting, paused, dead, oldest, lastSync, lastBuild, error, consumerReady, dlqError, exclusionWarnings, lag, inbox, partial]
       properties:
         state: { type: string, enum: [disabled, missing, building, stale, ready, error] }
         entities: { type: integer, minimum: 0 }
@@ -198,6 +201,7 @@ components:
         queued: { type: integer, minimum: 0 }
         pending: { type: integer, minimum: 0 }
         failed: { type: integer, minimum: 0 }
+        partial: { type: integer, minimum: 0 }
         waiting: { type: integer, minimum: 0 }
         paused: { type: integer, minimum: 0 }
         dead: { type: integer, minimum: 0 }
@@ -224,7 +228,7 @@ components:
         items: { type: array, items: { $ref: '#/components/schemas/Task' } }
     Operation:
       type: object
-      required: [id, className, cardId, eventType, correlationId, reason, control, status, time, finished, createdAt, durationMs, bulk, found, processed, failed, merged, ignored, processing, sent, converted]
+      required: [id, className, cardId, eventType, correlationId, reason, control, status, time, finished, createdAt, durationMs, bulk, found, processed, failed, merged, ignored, processing, sent, converted, partial, manualRetries]
       properties:
         id: { type: string, format: uuid }
         correlationId: { type: string, pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$' }
@@ -242,6 +246,8 @@ components:
         found: { type: integer, minimum: 0 }
         processed: { type: integer, minimum: 0 }
         failed: { type: integer, minimum: 0 }
+        partial: { type: integer, minimum: 0, description: Ошибочные КЕ с подтверждённым частичным применением. }
+        manualRetries: { type: integer, minimum: 0 }
         merged: { type: integer, minimum: 0 }
         ignored: { type: integer, minimum: 0 }
         processing: { type: integer, nullable: true, enum: [0, 1, null] }
@@ -249,13 +255,16 @@ components:
         converted: { type: integer, nullable: true, enum: [0, 1, null] }
     Task:
       type: object
-      required: [className, cardId, path, status, reason, recalculationId, correlationId, attemptId]
+      required: [className, cardId, path, status, reason, recalculationId, correlationId, attemptId, partial, manualRetries, reasons]
       properties:
         className: { type: string }
         cardId: { type: string }
         path: { type: string }
         status: { type: string, enum: [queued, processing, sent, converted, applied, skipped, failed, cancelled] }
         reason: { type: string, nullable: true }
+        partial: { type: boolean }
+        manualRetries: { type: integer, minimum: 0 }
+        reasons: { type: array, items: { type: string, pattern: '^[a-z_]{1,64}$' } }
         correlationId: { type: string, pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$' }
         recalculationId: { type: string, format: uuid, nullable: true }
         attemptId: { type: string, pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$', nullable: true, description: UUID принятой сводки или null до её получения. }
@@ -263,4 +272,4 @@ components:
     adminToken:
       type: http
       scheme: bearer
-      description: DEPENDENCIES_ADMIN_TOKEN. При пустом значении все запросы к admin отклоняются.
+      description: DEPENDENCIES_ADMIN_TOKEN обязателен в production Compose. При пустом значении все запросы к admin отклоняются.

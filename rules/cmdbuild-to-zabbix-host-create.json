@@ -1026,7 +1026,6 @@
     {
       "name": "c2mtestci-main",
       "priority": 10,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1055,7 +1054,6 @@
     {
       "name": "server-main",
       "priority": 20,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1084,7 +1082,6 @@
     {
       "name": "serveri-main",
       "priority": 30,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1113,7 +1110,6 @@
     {
       "name": "applicg-main",
       "priority": 40,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1142,7 +1138,6 @@
     {
       "name": "applicge-main",
       "priority": 50,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1171,7 +1166,6 @@
     {
       "name": "arm-main",
       "priority": 60,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1201,7 +1195,6 @@
     {
       "name": "dbgkm-main",
       "priority": 70,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1230,7 +1223,6 @@
     {
       "name": "netman-main",
       "priority": 80,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1259,7 +1251,6 @@
     {
       "name": "ngfw-main",
       "priority": 90,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1288,7 +1279,6 @@
     {
       "name": "printerdwh-main",
       "priority": 110,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1317,7 +1307,6 @@
     {
       "name": "routercore-main",
       "priority": 120,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1346,7 +1335,6 @@
     {
       "name": "routercore-mgmt",
       "priority": 130,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "all",
@@ -1395,7 +1383,6 @@
     {
       "name": "routerg-main",
       "priority": 140,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1424,7 +1411,6 @@
     {
       "name": "sfr-main",
       "priority": 150,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1453,7 +1439,6 @@
     {
       "name": "storagep-main",
       "priority": 160,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1482,7 +1467,6 @@
     {
       "name": "tdwifi-main",
       "priority": 170,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1511,7 +1495,6 @@
     {
       "name": "tkgk-main",
       "priority": 180,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1541,7 +1524,6 @@
     {
       "name": "vmware-main",
       "priority": 190,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1570,7 +1552,6 @@
     {
       "name": "vpn_hub-main",
       "priority": 200,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1600,7 +1581,6 @@
       "name": "iiirouter-main",
       "priority": 210,
       "isMainProfile": true,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1630,7 +1610,6 @@
       "name": "iiiphone-main",
       "priority": 220,
       "isMainProfile": true,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1660,7 +1639,6 @@
       "name": "iiipad-main",
       "priority": 230,
       "isMainProfile": true,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",
@@ -1690,7 +1668,6 @@
       "name": "ntbook-main",
       "priority": 240,
       "isMainProfile": true,
-      "createOnUpdateWhenMissing": true,
       "when": {
         "expression": {
           "operator": "regex",

@@ -6,6 +6,9 @@ using Microsoft.Extensions.Options;
 
 namespace CmdbKafka2Zabbix.Conversion;
 
+public sealed class HostBindingLookupException(Exception inner)
+    : Exception("CMDBuild host binding lookup failed.", inner);
+
 public sealed class CmdbZabbixHostBindingResolver(
     HttpClient httpClient,
     IOptions<CmdbuildOptions> options,
@@ -18,7 +21,7 @@ public sealed class CmdbZabbixHostBindingResolver(
         CancellationToken cancellationToken)
     {
         var currentOptions = options.Value;
-        if (!currentOptions.CanResolveHostBindings)
+        if (!currentOptions.Enabled || !currentOptions.HostBindingLookupEnabled)
         {
             return null;
         }
@@ -31,12 +34,21 @@ public sealed class CmdbZabbixHostBindingResolver(
 
         try
         {
+            if (!currentOptions.CanResolveHostBindings)
+                throw new InvalidOperationException("CMDBuild binding lookup is not configured.");
             return isMainProfile
                 ? await ResolveMainHostIdAsync(sourceClass, source.EntityId, hostProfile, cancellationToken)
                 : await ResolveAdditionalHostIdAsync(sourceClass, source.EntityId, hostProfile, cancellationToken);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.Equals(source.EventType, "update", StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning("CMDBuild binding lookup failed ({ErrorType}), skipping update for profile {HostProfile}",
+                    ex.GetType().Name, hostProfile);
+                throw new HostBindingLookupException(ex);
+            }
             logger.LogWarning(
                 "Failed to resolve stored Zabbix host binding ({ErrorType}), profile {HostProfile}; converter will use fallback host.get if route allows it",
                 ex.GetType().Name,
@@ -79,6 +91,8 @@ public sealed class CmdbZabbixHostBindingResolver(
 
         foreach (var card in ReadDataArray(document.RootElement))
         {
+            if (card.ValueKind != JsonValueKind.Object)
+                throw new JsonException("Expected a CMDBuild binding card.");
             if (!Same(ReadString(card, "OwnerClass"), sourceClass)
                 || !Same(ReadString(card, "OwnerCardId"), sourceCardId)
                 || !Same(ReadString(card, "HostProfile"), hostProfile)
@@ -149,7 +163,12 @@ public sealed class CmdbZabbixHostBindingResolver(
         using var response = await httpClient.SendAsync(request, timeout.Token);
         response.EnsureSuccessStatusCode();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        return await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+        var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+        if (document.RootElement.ValueKind == JsonValueKind.Object
+            && (!document.RootElement.TryGetProperty("success", out var success) || success.ValueKind == JsonValueKind.True))
+            return document;
+        document.Dispose();
+        throw new JsonException("CMDBuild binding lookup returned an unsuccessful response.");
     }
 
     private string BaseUrl()
@@ -166,7 +185,7 @@ public sealed class CmdbZabbixHostBindingResolver(
             return data.EnumerateArray().Select(item => item.Clone()).ToArray();
         }
 
-        return [];
+        throw new JsonException("Expected CMDBuild binding list.");
     }
 
     private static JsonElement ReadDataObject(JsonElement root)
@@ -178,7 +197,7 @@ public sealed class CmdbZabbixHostBindingResolver(
             return data.Clone();
         }
 
-        return root.Clone();
+        throw new JsonException("Expected CMDBuild card data.");
     }
 
     private static string? ReadString(JsonElement element, string propertyName)
@@ -199,9 +218,8 @@ public sealed class CmdbZabbixHostBindingResolver(
             {
                 JsonValueKind.String => property.Value.GetString(),
                 JsonValueKind.Number => property.Value.GetRawText(),
-                JsonValueKind.True => bool.TrueString,
-                JsonValueKind.False => bool.FalseString,
-                _ => null
+                JsonValueKind.Null => null,
+                _ => throw new JsonException("Expected a scalar binding field.")
             };
         }
 

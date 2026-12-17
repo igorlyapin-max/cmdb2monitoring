@@ -1,5 +1,6 @@
 using System.Net;
 using System.Security.Cryptography;
+using Cmdb2Monitoring.Kafka;
 using Cmdb2Monitoring.Logging;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -56,11 +57,17 @@ public sealed class CmdbToZabbixConverter(
             var requiresHostId = route.RequiresZabbixHostId || route.Method is "host.update" or "host.delete";
             if (requiresHostId && string.IsNullOrWhiteSpace(zabbixHostId))
             {
-                zabbixHostId = await hostBindingResolver.ResolveHostIdAsync(
-                    profiledSource,
-                    profileName,
-                    isMainProfile,
-                    cancellationToken);
+                try
+                {
+                    zabbixHostId = await hostBindingResolver.ResolveHostIdAsync(
+                        profiledSource, profileName, isMainProfile, cancellationToken);
+                }
+                catch (HostBindingLookupException)
+                {
+                    results.Add(ZabbixConversionResult.Skipped(
+                        profiledSource, route.Method, "host_binding_lookup_failed", profileName));
+                    continue;
+                }
             }
 
             var methodName = route.Method;
@@ -85,8 +92,7 @@ public sealed class CmdbToZabbixConverter(
             }
 
             var model = BuildModel(profiledSource, rules, methodName, fallbackForMethod, profile, zabbixHostId);
-            var validNames = profile.HostNaming is null ||
-                (HostNamePattern.IsValidTechnicalName(model.Host) && HostNamePattern.IsValidVisibleName(model.VisibleName));
+            var validNames = ZabbixHostNames.Valid(model.Host, model.VisibleName);
             if (!validNames && string.Equals(methodName, "host.create", StringComparison.OrdinalIgnoreCase))
             {
                 results.Add(ZabbixConversionResult.Skipped(profiledSource, methodName, "invalid_host_name", profileName));
@@ -114,6 +120,11 @@ public sealed class CmdbToZabbixConverter(
             var request = await templateRenderer.RenderAsync(templateLines, model, cancellationToken, templateName);
             var document = EnrichCmdb2MonitoringMetadata(request, model, rules, isMainProfile);
             var metadata = document["cmdb2monitoring"]!.AsObject();
+            if (!MatchesRenderedRoute(document, source.EventType, methodName))
+            {
+                results.Add(ZabbixConversionResult.Skipped(profiledSource, methodName, "event_route_mismatch", profileName));
+                continue;
+            }
             if (profile.HostNaming is not null)
                 metadata["configuredHostNaming"] = true;
             if (!rules.RenameExistingHosts || !validNames)
@@ -131,7 +142,7 @@ public sealed class CmdbToZabbixConverter(
             }
 
             // A lookup filter or diagnostic host is not a proposed rename.
-            if (profiles.Count > 1)
+            if (profiles.Count > 1 && validNames)
             {
                 var mutationHost = methodName switch
                 {
@@ -172,6 +183,24 @@ public sealed class CmdbToZabbixConverter(
             }
         }
         return results;
+    }
+
+    internal static bool MatchesRenderedRoute(JsonObject document, string eventType, string expectedMethod)
+    {
+        if (document["method"] is not JsonValue method || !method.TryGetValue<string>(out var rendered)
+            || rendered != expectedMethod || document["cmdb2monitoring"] is not JsonObject metadata)
+            return false;
+
+        string? fallbackFor = null;
+        var createOnMiss = false;
+        if (metadata.TryGetPropertyValue("fallbackForMethod", out var fallback)
+            && (fallback is not JsonValue target || !target.TryGetValue(out fallbackFor)))
+            return false;
+        if (metadata.TryGetPropertyValue("createOnUpdateWhenMissing", out var flag)
+            && (flag is not JsonValue value || !value.TryGetValue(out createOnMiss)))
+            return false;
+
+        return ZabbixEventRoute.Matches(eventType, rendered, fallbackFor, createOnMiss);
     }
 
     private SuppressionRule? ResolveSuppressionRule(
@@ -216,7 +245,7 @@ public sealed class CmdbToZabbixConverter(
             SchemaVersion = rules.SchemaVersion,
             CurrentMethod = currentMethod,
             FallbackForMethod = fallbackForMethod,
-            CreateOnUpdateWhenMissing = profile.HostNaming is null && profile.CreateOnUpdateWhenMissing
+            CreateOnUpdateWhenMissing = string.Equals(source.EventType, "update", StringComparison.OrdinalIgnoreCase)
                 && string.Equals(fallbackForMethod, "host.update", StringComparison.OrdinalIgnoreCase),
             SourceFields = source.SourceFields,
             Status = rules.Defaults.Host.Status,
@@ -541,26 +570,8 @@ public sealed class CmdbToZabbixConverter(
 
     private EventRoutingRule? ResolveRoute(CmdbSourceEvent source, ConversionRulesDocument rules)
     {
-        var route = rules.EventRoutingRules
+        return rules.EventRoutingRules
             .FirstOrDefault(route => string.Equals(route.EventType, source.EventType, StringComparison.OrdinalIgnoreCase));
-        if (route is not null)
-        {
-            return route;
-        }
-
-        if (rules.Source.HostCreateEvents.Length == 0
-            || rules.Source.HostCreateEvents.Contains(source.EventType, StringComparer.OrdinalIgnoreCase))
-        {
-            return new EventRoutingRule
-            {
-                EventType = source.EventType,
-                Method = string.IsNullOrWhiteSpace(rules.Zabbix.Method) ? "host.create" : rules.Zabbix.Method,
-                TemplateName = options.Value.TemplateName,
-                RequiredFields = ["entityId", "className", "interfaceAddress"]
-            };
-        }
-
-        return null;
     }
 
     private string BuildHostName(

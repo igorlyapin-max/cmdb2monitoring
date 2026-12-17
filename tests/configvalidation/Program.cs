@@ -1217,6 +1217,17 @@ static async Task ValidateHostIdentity(string repositoryRoot, List<string> error
     var source = new CmdbEventReader().Read(
         """{"source":"cmdbuild","eventType":"create","entityId":"2001","className":"Server","payload":{"id":"2001","className":"Server","code":"srv-01","ip_address":"192.0.2.10"}}""", rules);
     var mainNamingProfile = namingFixture["hostProfiles"]!.AsArray().First(node => node?["name"]?.GetValue<string>() == "main")!;
+    foreach (var wrongTemplate in new[] { "hostDeleteJsonRpcRequestLines", "hostCreateJsonRpcRequestLines" })
+    {
+        var altered = namingFixture.DeepClone();
+        altered["eventRoutingRules"]![1]!["templateName"] = wrongTemplate;
+        var wrong = altered.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        if (!ConversionRulesSchemaValidator.Validate(altered.ToJsonString(), wrong).Any(error => error.Contains("host.update")))
+            errors.Add("Schema accepted mismatched update template " + wrongTemplate);
+        var output = await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = "42" }, wrong, CancellationToken.None);
+        if (output.Single().SkipReason != "event_route_mismatch")
+            errors.Add("Rendered method mismatch was not blocked: " + wrongTemplate);
+    }
     mainNamingProfile["hostNaming"] = new JsonObject { ["host"] = "${brlCIName|Code}", ["name"] = "Visible ${Code}" };
     var namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
     var namedCreate = (await converter.ConvertAsync(source, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
@@ -1225,12 +1236,36 @@ static async Task ValidateHostIdentity(string repositoryRoot, List<string> error
     if (namedCreate.Value is { } namedJson && JsonNode.Parse(namedJson)?["params"]?["name"]?.GetValue<string>() != $"Visible {source.Code}")
         errors.Add("Configured naming must render the independent visible name.");
 
+    mainNamingProfile["createOnUpdateWhenMissing"] = false;
+    namingFixture["eventRoutingRules"]![0]!["publish"] = false;
+    namedRules = namingFixture.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
     var missingId = (await converter.ConvertAsync(source with { EventType = "update", ZabbixHostId = null }, namedRules, CancellationToken.None)).Single(result => result.ProfileName == "main");
     var recovery = JsonNode.Parse(missingId.Value ?? "{}")?["cmdb2monitoring"];
     var identity = JsonNode.Parse(namedCreate.Value ?? "{}")?["cmdb2monitoring"]?["identity"]?.GetValue<string>();
     if (identity?.Length != 67 || missingId.Method != "host.get" || !missingId.ShouldPublish
-        || recovery?["identity"]?.GetValue<string>() != identity || recovery?["createOnUpdateWhenMissing"]?.GetValue<bool>() != false)
-        errors.Add("Missing ID must request identity recovery, never create a configured host on update.");
+        || recovery?["identity"]?.GetValue<string>() != identity || recovery?["createOnUpdateWhenMissing"]?.GetValue<bool>() != true
+        || recovery?["fallbackCreateParams"]?["host"]?.GetValue<string>() != source.Code
+        || recovery?["fallbackCreateParams"]?["name"]?.GetValue<string>() != $"Visible {source.Code}")
+        errors.Add("An update without an ID must allow identity recovery or creation even with create disabled and the obsolete flag false.");
+    var invalid = (await converter.ConvertAsync(source with { EventType = "update", Code = "invalid/name" }, namedRules, CancellationToken.None)).Single();
+    var update = JsonNode.Parse(invalid.Value ?? "{}")?["cmdb2monitoring"]?["fallbackUpdateParams"]?.AsObject();
+    if (update is null || update.ContainsKey("host") || update.ContainsKey("name"))
+        errors.Add("An invalid name must not prevent identity recovery without renaming.");
+    namingFixture["eventRoutingRules"]![0]!["publish"] = true;
+
+    var createOnly = namingFixture.DeepClone();
+    createOnly["source"]!["hostCreateEvents"] = new JsonArray("create", "update");
+    var routes = createOnly["eventRoutingRules"]!.AsArray();
+    var updateRoute = routes.Single(item => item!["eventType"]!.GetValue<string>() == "update")!;
+    updateRoute["publish"] = false;
+    foreach (var missing in new[] { false, true })
+    {
+        if (missing) routes.Remove(updateRoute);
+        var filtered = createOnly.Deserialize<ConversionRulesDocument>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        var ignored = (await converter.ConvertAsync(source with { EventType = "update" }, filtered, CancellationToken.None)).Single();
+        if (ignored.ShouldPublish || ignored.SkipReason != "event_type_not_configured:update")
+            errors.Add("A disabled or missing update route must not emit a Zabbix request.");
+    }
 
     var additional = mainNamingProfile.DeepClone();
     additional["name"] = "separate-profile-1";
@@ -2233,7 +2268,8 @@ static void ValidateProfileScopedRuleContract(List<string> errors)
             "name": "arm-main",
             "when": { "expression": { "operator": "regex", "field": "className", "pattern": "(?i)^ARM$" } }
           }],
-          "eventRoutingRules": [{ "eventType": "update", "publish": true }],
+          "eventRoutingRules": [{ "eventType": "create", "publish": true, "method":"host.create", "templateName":"hostCreateJsonRpcRequestLines" }],
+          "t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},
           "templateSelectionRules": [{
             "when": { "expression": { "operator": "all", "items": [
               { "operator": "equals", "field": "hostProfile", "value": "arm-main" },
@@ -2254,7 +2290,8 @@ static void ValidateProfileScopedRuleContract(List<string> errors)
             "name": "arm-main",
             "when": { "expression": { "operator": "equals", "field": "className", "value": "ARM" } }
           }],
-          "eventRoutingRules": [{ "eventType": "update", "publish": true }],
+          "eventRoutingRules": [{ "eventType": "create", "publish": true, "method":"host.create", "templateName":"hostCreateJsonRpcRequestLines" }],
+          "t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},
           "templateSelectionRules": [{
             "when": { "expression": { "operator": "all", "items": [
               { "operator": "equals", "field": "hostProfile", "value": "arm-main" },
@@ -2337,7 +2374,8 @@ static void ValidateEventRoutingRuleContract(List<string> errors)
             "createOnUpdateWhenMissing": true,
             "when": { "expression": { "operator": "equals", "field": "className", "value": "ARM" } }
           }],
-          "eventRoutingRules": [{ "eventType": "create", "publish": true }]
+          "eventRoutingRules": [{ "eventType": "create", "publish": true, "method":"host.create", "templateName":"hostCreateJsonRpcRequestLines" }],
+          "t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]}
         }
         """;
     var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
@@ -2359,10 +2397,12 @@ static void ValidateEventRoutingRuleContract(List<string> errors)
     }
 
     var missingUpdateErrors = ConversionRulesSchemaValidator.Validate(missingUpdateJson, missingUpdateRules);
-    if (!missingUpdateErrors.Any(error => error.Contains("createOnUpdateWhenMissing requires a publish-enabled update", StringComparison.Ordinal)))
+    if (missingUpdateErrors.Any(error => error.Contains("update", StringComparison.OrdinalIgnoreCase)))
     {
-        errors.Add("Event routing contract accepted createOnUpdateWhenMissing without an update route.");
+        errors.Add("An obsolete profile option must not require an update route.");
     }
+    if (!duplicateErrors.Any(error => error.Contains("host.get fallback", StringComparison.Ordinal)))
+        errors.Add("An enabled update route without host.get was accepted.");
 }
 
 static async Task ValidateKafkaConsumerReadiness(List<string> errors)

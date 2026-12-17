@@ -215,7 +215,7 @@ public sealed class KafkaConversionWorker(
         try
         {
             stageStopwatch.Restart();
-            source = eventReader.Read(consumed.Message.Value, rules);
+            source = eventReader.Read(consumed.Message.Value ?? throw new JsonException("Empty Kafka value."), rules);
             if (source.RecalculationId is not null || headerCorrelation is null)
                 correlationId = KafkaCorrelation.Ensure(source.CorrelationId ?? correlationId);
             source = await fieldResolver.ResolveAsync(source, rules, cancellationToken);
@@ -285,6 +285,7 @@ public sealed class KafkaConversionWorker(
             results.Count(result => !result.ShouldPublish));
         foreach (var skippedResult in results.Where(result => !result.ShouldPublish))
         {
+            if (skippedResult.SafeSkipReason == "event_route_mismatch") metrics.Increment("event_route_mismatch");
             logger.LogInformation(
                 "Skipped CMDBuild event, profile {ProfileName}: {SkipReason}",
                 skippedResult.ProfileName ?? "<default>",

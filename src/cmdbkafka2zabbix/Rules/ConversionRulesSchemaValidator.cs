@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Cmdb2Monitoring.Kafka;
 
 namespace CmdbKafka2Zabbix.Rules;
 
@@ -177,6 +178,35 @@ public static class ConversionRulesSchemaValidator
             errors.Add($"eventRoutingRules declares duplicate eventType '{duplicate.Key}' at indexes {string.Join(", ", duplicate.Select(item => item.Index))}.");
         }
 
+        var t4 = rules.T4Templates;
+        for (var i = 0; i < rules.EventRoutingRules.Length; i++)
+        {
+            var route = rules.EventRoutingRules[i];
+            if (!route.Publish) continue;
+            var method = ZabbixEventRoute.Method(route.EventType);
+            (string template, string[] lines) = method switch
+            {
+                "host.create" => ("hostCreateJsonRpcRequestLines", t4.HostCreateJsonRpcRequestLines),
+                "host.update" => ("hostUpdateJsonRpcRequestLines", t4.HostUpdateJsonRpcRequestLines),
+                "host.delete" => ("hostDeleteJsonRpcRequestLines", t4.HostDeleteJsonRpcRequestLines),
+                _ => (string.Empty, Array.Empty<string>())
+            };
+            if (method is null)
+            {
+                errors.Add($"eventRoutingRules[{i}] has an unsupported event type.");
+                continue;
+            }
+            var needsId = method != "host.create";
+            var fallbackValid = needsId
+                ? route.FallbackMethod == "host.get" && route.FallbackTemplateName == "hostGetByHostJsonRpcRequestLines"
+                    && t4.HostGetByHostJsonRpcRequestLines is { Length: > 0 }
+                : string.IsNullOrEmpty(route.FallbackMethod) && string.IsNullOrEmpty(route.FallbackTemplateName);
+            if (route.Method != method || route.TemplateName != template || lines is not { Length: > 0 }
+                || route.RequiresZabbixHostId != needsId || !fallbackValid)
+                errors.Add($"eventRoutingRules[{i}] requires {method}, {template}, requiresZabbixHostId={needsId}, "
+                    + (needsId ? "host.get fallback with hostGetByHostJsonRpcRequestLines." : "no fallback."));
+        }
+
         var activeProfiles = rules.HostProfiles.Where(profile => profile.Enabled).ToArray();
         if (activeProfiles.Length == 0)
         {
@@ -190,10 +220,6 @@ public static class ConversionRulesSchemaValidator
         if (!enabledEventTypes.Contains("create") && !enabledEventTypes.Contains("update"))
         {
             errors.Add("Active hostProfiles require a publish-enabled create or update event route.");
-        }
-        if (activeProfiles.Any(profile => profile.CreateOnUpdateWhenMissing) && !enabledEventTypes.Contains("update"))
-        {
-            errors.Add("A hostProfile with createOnUpdateWhenMissing requires a publish-enabled update event route.");
         }
     }
 

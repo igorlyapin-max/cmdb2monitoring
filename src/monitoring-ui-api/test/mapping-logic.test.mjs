@@ -332,7 +332,7 @@ test('ensureMinimalHostProfileForClass creates an IP profile for a new class', (
   assert.equal(result.profileName, 'server-main');
   assert.equal(rules.hostProfiles.length, 1);
   assert.equal(rules.hostProfiles[0].isMainProfile, true);
-  assert.equal(rules.hostProfiles[0].createOnUpdateWhenMissing, true);
+  assert.equal(Object.hasOwn(rules.hostProfiles[0], 'createOnUpdateWhenMissing'), false);
   assert.deepEqual(rules.hostProfiles[0].when, {
     expression: { operator: 'equals', field: 'className', value: 'Server' }
   });
@@ -472,7 +472,7 @@ test('ensureMinimalHostProfileForClass uses selected interface profile options',
 
   assert.equal(result.created, true);
   assert.equal(rules.hostProfiles[0].isMainProfile, true);
-  assert.equal(rules.hostProfiles[0].createOnUpdateWhenMissing, false);
+  assert.equal(Object.hasOwn(rules.hostProfiles[0], 'createOnUpdateWhenMissing'), false);
   assert.equal(rules.hostProfiles[0].interfaces[0].name, 'network-device-mgmt-snmp-dns');
   assert.equal(rules.hostProfiles[0].interfaces[0].interfaceProfileRef, 'snmp');
 });

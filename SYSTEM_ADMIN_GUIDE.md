@@ -4,15 +4,19 @@
 
 ## Зоны ответственности
 
-Перед запуском профиля `dependencies` проверьте итоговую модель Compose с реальными защищёнными env-файлами. Не сохраняйте вывод `config` в журнал: в нём есть секреты.
+Штатный Compose запускает `cmdbdependencies2kafka` даже при выключенном пересчёте. Задайте отдельный обязательный `DEPENDENCIES_ADMIN_TOKEN` для BFF и worker до развёртывания. При обновлении перенесите настройки из `dependencies.env` в `production.env` без выбора профиля. Проверьте итоговую модель Compose. Не сохраняйте вывод `config` в журнал: в нём есть секреты.
 
 ```bash
-docker compose --env-file deploy/production.env --env-file deploy/dependencies.env \
+docker compose --env-file deploy/production.env \
   -f deploy/compose.production.yml config --format json |
   ./scripts/validate-production-runtime.sh --production
 ```
 
 Нужен внешний маршрут логов: Kafka (`LOGS_ENABLED=true`, отдельная тема с правом записи), syslog (добавить `-f deploy/compose.logging-syslog.yml` перед `config`) или Vector (добавить `--collector-config /path/to/vector.json` после `--production`; прямой маршрут docker_logs с меткой сервиса в HTTP). Без аргументов проверяются только шаблоны. Проверьте получение `service_started` на стороне приёмника. При обновлении см. [порядок остановки, резервирования и сверки](PROJECT_DOCUMENTATION.md#обновление-и-сверка-результатов).
+
+Для `cmdbdependencies2kafka` используйте отдельный `DEPENDENCIES_GROUP_ID`. В production `Plaintext` и `SaslPlaintext` запрещены без явного `ALLOW_PLAINTEXT_KAFKA=true`. Для прямых значений оставьте `SECRETS_PROVIDER=None`. Для ссылок задайте `SECRETS_PROVIDER=IndeedPamAapm`, `PAMURL` (HTTPS), `PAMTOKEN` либо `PAMUSERNAME` и `PAMPASSWORD`. В `KAFKA_PASSWORD`, `CMDBUILD_TOKEN` и `CMDBUILD_PASSWORD` допустимы `secret://путь.имя` и `aapm://имя` (с `PAMDEFAULTACCOUNTPATH`). Приоритет: `KAFKA_PASSWORD`, `SASLPASSWORD`, `SASLPASSWORDSECRET` (допустим ID без префикса); токен CMDBuild приоритетнее пароля. `DEPENDENCIES_ADMIN_TOKEN` задаётся отдельно, не ссылкой PAM.
+
+При `LOGS_ENABLED=true` доступ к SASL нужен уже при старте, даже если пересчёт выключен. Иначе Kafka подключается при включении обработки. Доступ CMDBuild нужен при чтении каталога или карточек. После ротации успешных значений перезапустите worker. `pam_config_invalid` означает ошибку настройки ссылки или доступа приложения, `pam_unavailable` означает сбой запроса или ответа PAM. Предварительная проверка не подтверждает получение секрета и права записи Kafka. Проверьте доставку тестового события и рост `dependency_pam_failures_total` и `dependency_log_failures_total`.
 
 Администратор системы отвечает за:
 - доступность микросервисов, Kafka topics, CMDBuild и Zabbix;
@@ -232,7 +236,12 @@ Runtime-защита:
 2. CMDBuild binding:
    - основной host: `zabbix_main_hostid`;
    - дополнительный hostProfile: `ZabbixHostBinding`;
-3. fallback `host.get` по техническому имени host.
+3. При пустом ID: `host.get` по точному значению служебного тега `cmdb2monitoring.identity`. Имя узла не подтверждает принадлежность.
+
+Маршрут `update` обрабатывает изменение КЕ независимо от `create`. Если совпадений по тегу нет, узел может быть создан по подходящему правилу. Это относится и к пересчёту зависимостей. Проверяйте права чтения привязок: при отключённом `HostBindingLookupEnabled` доступны только ID из события и служебный тег.
+При `host_binding_not_found` проверьте сохранённый ID и доступ сервисной учётной записи к узлу Zabbix. При `host_binding_lookup_failed` проверьте доступ конвертера к карточке КЕ или `ZabbixHostBinding`. После исправления повторите изменение КЕ.
+
+**Частичная ошибка.** При `host_binding_lookup_failed` не создавайте узел вручную. Сначала проверьте чтение привязки в CMDBuild. Worker ждёт все ответы заявленной попытки или тайм-аут, затем отмечает КЕ как `failed`. `partial=true` означает, что часть изменений уже подтверждена. После исправления выберите «Повторить» в журнале: повторятся только ошибочные КЕ, для каждой заново проверяются **все профили**. Автоповтора такой ошибки нет. При HTTP 409 (`stale_operation`) сверяйте доступные действия по обновлённому журналу.
 
 Слияние с ручными изменениями в Zabbix:
 - `groups[]`, `templates[]`, `tags[]`, `macros[]`, `inventory` применяются как merge с текущим состоянием host;
@@ -254,12 +263,12 @@ Runtime-защита:
 | Добавлен Zabbix template/group, но catalog не пересинхронизирован | UI не даст выбрать объект или logical control покажет отсутствие | Sync Zabbix catalog и metadata |
 | Rules сохранены в браузере, но не опубликованы туда, откуда читает микросервис | Панель покажет разные версии, converter продолжит старые правила | Проверять версии в Панели и нажимать reload после публикации |
 | Rule требует новый webhook field, но webhook не обновлен | Converter не получит значение, mapping не сработает | После изменения rules анализировать и загружать webhooks |
-| Изменили связанную карточку или связь без изменения исходной КЕ | Прямое событие КЕ не приходит | По умолчанию измените исходную КЕ. Для автоматического пересчёта разверните профиль `dependencies`, в «Общее» включите пересчёт, разрешите связанный класс и примените «Webhook зависимостей». Для разрыва без webhook дождитесь сверки или синхронизируйте индекс. См. [инструкцию](PROJECT_DOCUMENTATION.md#пересчёт-по-связанным-карточкам). |
+| Изменили связанную карточку или связь без изменения исходной КЕ | Прямое событие КЕ не приходит | По умолчанию измените исходную КЕ. Для автоматического пересчёта подготовьте топики и ACL Kafka, разрешите связанный класс, в «Общее» включите пересчёт и примените «Webhook зависимостей». Для разрыва без webhook дождитесь сверки или синхронизируйте индекс. См. [инструкцию](PROJECT_DOCUMENTATION.md#пересчёт-по-связанным-карточкам). |
 | Domain возвращает несколько связанных объектов, а rule пытается писать в скалярное поле Zabbix | UI должен запретить такой mapping; ручной JSON может дать неоднозначный результат | Использовать множественные структуры Zabbix или отдельные hostProfiles |
 | Включен dynamic host group без контроля значений leaf | В Zabbix появится много групп | Сначала оценить значения, нормализовать lookup, ограничить regex |
 | `zabbixbindings2cmdbuild` остановлен или нет прав | Host создастся, но `zabbix_main_hostid`/binding не запишутся; update пойдет через fallback | Проверять health 5083, logs и права CMDBuild |
 | Переименован `hostProfile` | Вычисляемое имя дополнительного Zabbix host изменится; старый host не удалится автоматически | Переименование делать как миграцию: правила, cleanup, проверка bindings |
-| Ручное переименование technical host в Zabbix при отсутствии binding-а | fallback `host.get` может не найти host | Не переименовывать technical host вручную или сначала добиться записи binding-а |
+| Старый узел без привязки и служебного тега | Система не может подтвердить принадлежность по имени | Сверить владельца и записать правильный Host ID в CMDBuild до включения `update` |
 | Выбран superclass в правилах | UI должен заменить его ближайшим конкретным class или запретить выбор | Использовать только конкретные CMDBuild classes |
 | Template conflict пропущен из-за устаревшей metadata | Runtime все равно заблокирует `host.create/update` | Sync metadata и исправить `templateConflictRules` |
 

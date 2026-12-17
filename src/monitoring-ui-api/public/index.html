@@ -395,6 +395,7 @@
           <section class="view" id="eventRoutes">
             <div class="view-header">
               <h1 data-i18n="nav.eventRoutes">Маршруты событий</h1>
+              <button id="eventRoutesHelp" type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="eventRoutesGuide" data-help-key="eventRoutes.helpTitle" aria-labelledby="eventRoutesGuideTitle">(?)</button>
             </div>
             <table>
               <thead><tr><th>CMDBuild</th><th>Zabbix</th><th data-i18n="eventRoutes.enabled">Включено</th></tr></thead>
@@ -441,10 +442,6 @@
                   <option value="dns" data-i18n="mapping.profileAddressModeDns">DNS</option>
                 </select></label>
                 <label class="mapping-profile-interface-field"><span data-i18n="mapping.profileInterfaceProfile">Профиль interfaces[]</span><select id="mappingProfileInterfaceProfile"></select></label>
-                <label class="mapping-checkbox-row mapping-profile-create-on-update">
-                  <input id="mappingProfileCreateOnUpdate" type="checkbox" checked>
-                  <span data-i18n="mapping.profileCreateOnUpdate">Создавать host при update, если он отсутствует</span>
-                </label>
                 <fieldset class="mapping-host-naming">
                   <legend>
                     <span data-i18n="mapping.hostNaming">Имя узла Zabbix</span>
@@ -1178,6 +1175,16 @@
       <pre data-i18n="conditions.example"></pre>
       <p data-i18n="conditions.result"></p>
     </dialog>
+    <dialog class="rules-guide" id="eventRoutesGuide" aria-labelledby="eventRoutesGuideTitle">
+      <form method="dialog">
+        <h2 id="eventRoutesGuideTitle" data-i18n="eventRoutes.helpTitle"></h2>
+        <button data-i18n="common.close">Закрыть</button>
+      </form>
+      <p data-i18n="eventRoutes.scope"></p>
+      <p data-i18n="eventRoutes.onUpdate"></p>
+      <p data-i18n="eventRoutes.binding"></p>
+      <p data-i18n="eventRoutes.example"></p>
+    </dialog>
     <dialog class="rules-guide" id="hostNamingGuide" aria-labelledby="hostNamingGuideTitle">
       <form method="dialog">
         <h2 id="hostNamingGuideTitle" data-i18n="mapping.namingHelpTitle"></h2>
@@ -1185,6 +1192,7 @@
       </form>
       <p data-i18n="mapping.namingTechnical"></p>
       <p data-i18n="mapping.namingVisible"></p>
+      <p data-i18n="eventRoutes.onUpdate"></p>
       <h3 data-i18n="mapping.namingOrder"></h3>
       <ol>
         <li data-i18n="mapping.namingSource"></li>

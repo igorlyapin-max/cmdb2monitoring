@@ -26,6 +26,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
   const settingsForm = id('dependencySettings');
   let snapshot = null;
   let unconfigured = false;
+  let pamError = null;
   let refreshing = false;
   let saving = false;
   let requestId = 0;
@@ -58,14 +59,35 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     setActionStatus(id(panel).querySelector('[data-dep-feedback]'), message, level);
   }
 
+  function pamErrorCode(error) {
+    const code = error.payload?.error ?? error.message;
+    return code === 'pam_unavailable' || code === 'pam_config_invalid' ? code : null;
+  }
+
+  function unavailableText() {
+    return pamError ? diagnostic(pamError) : label(unconfigured ? 'unconfigured' : 'unavailable');
+  }
+
   function errorText(error) {
+    const code = error.payload?.error ?? error.message;
+    if (pamErrorCode(error)) return diagnostic(code);
+    if (code === 'dependency_code_conflict') return label('collision');
+    if (['dependency_webhook_conflict', 'invalid_webhook_trigger', 'invalid_dependency_webhook'].includes(code)) {
+      return label('triggerConflict');
+    }
+    if (code === 'dependency_plan_stale' || code === 'webhook_plan_stale') return label('planStale');
+    if (code === 'webhook_operations_partial') return label('partial');
     if (error.status === 403) return label('denied');
     if (error.status === 409) return label('conflict');
     if ([400, 422].includes(error.status)) return label('invalid');
-    if (error.message === 'dependency_code_conflict') return label('collision');
-    if (error.message === 'dependency_plan_stale') return label('planStale');
-    if (error.payload?.error === 'webhook_operations_partial') return label('partial');
     return label('requestError') + (error.status ? ' HTTP ' + error.status : '');
+  }
+
+  function diagnostic(reason) {
+    if (!reason) return '-';
+    const key = 'dep.reason.' + reason;
+    const message = t(key);
+    return message === key ? reason : message + ' (' + reason + ')';
   }
 
   function table(container, headings, rows, emptyKey = 'noRows') {
@@ -153,11 +175,13 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
       if (token !== requestId) return;
       const visible = canView('webhooks');
       unconfigured = result.available === false && result.index?.state === 'disabled';
+      pamError = null;
       snapshot = result.available === true && result.settings && result.index && (!visible || Array.isArray(result.candidates))
         ? { ...result, candidates: visible ? result.candidates : [] } : null;
-    } catch {
+    } catch (error) {
       if (token !== requestId) return;
       unconfigured = false;
+      pamError = pamErrorCode(error);
       snapshot = null;
     } finally {
       if (token === requestId) {
@@ -171,7 +195,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
         }
         if (admin() && snapshot && !dirty()) fillSettings(snapshot.settings);
         for (const node of nodes('[data-dep-feedback]')) {
-          setActionStatus(node, snapshot ? '' : label(unconfigured ? 'unconfigured' : 'unavailable'),
+          setActionStatus(node, snapshot ? '' : unavailableText(),
             snapshot || unconfigured ? 'info' : 'warning');
         }
         renderStatus();
@@ -182,6 +206,11 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     return snapshot;
   }
 
+  async function refreshAfterMutation(panel) {
+    await refresh();
+    if (panel === 'dependencies' && snapshot) await loadOperations(operations?.offset ?? 0);
+  }
+
   async function mutate(panel, task, success = 'accepted') {
     if (saving || refreshing || !admin() || !snapshot) return false;
     saving = true;
@@ -189,17 +218,21 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     feedback(panel, t('common.running'), 'running');
     try {
       await task();
-      await refresh();
-      for (let i = 0; i < 6 && snapshot?.index.state === 'building'; i++) {
+      await refreshAfterMutation(panel);
+      for (let i = 0; i < 6 && panel !== 'dependencies' && snapshot?.index.state === 'building'; i++) {
         await new Promise(resolve => setTimeout(resolve, 500));
         await refresh();
       }
       if (snapshot) feedback(panel, label(success), 'success');
       return true;
     } catch (error) {
-      const stale = error.status === 409 || (error.status === 400 && panel === 'dependencyCandidates');
-      if (stale) await refresh();
-      feedback(panel, stale ? label('conflict') : errorText(error), 'error');
+      const stale = !pamErrorCode(error) && (error.status === 409 ||
+        (error.status === 400 && ['dependencyCandidates', 'dependencies'].includes(panel)));
+      if (stale) {
+        await refreshAfterMutation(panel);
+        if (!snapshot) return false;
+      }
+      feedback(panel, stale ? label(panel === 'dependencies' ? 'operationConflict' : 'conflict') : errorText(error), 'error');
       return false;
     } finally {
       saving = false;
@@ -238,16 +271,24 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
       const item = el('div', '', '');
       item.dataset.metric = key;
       const consumer = key === 'consumerReady';
-      const accent = (consumer && value === false) || (value > 0 && ['failed', 'dead'].includes(key)) ? 'status-bad'
+      const off = consumer && !snapshot.settings.enabled;
+      const accent = (consumer && !off && value === false) || (value > 0 && ['failed', 'dead'].includes(key)) ? 'status-bad'
         : value > 0 && ['decisions', 'pending', 'waiting', 'paused'].includes(key) ? 'status-warn' : '';
-      const text = consumer && typeof value === 'boolean' ? label(value ? 'ready' : 'notReady') : number(value);
+      const text = off ? label('disabled') : consumer && typeof value === 'boolean' ? label(value ? 'ready' : 'notReady') : number(value);
       const title = { queued: 'runnable', pending: 'pendingOperations' }[key] ?? key;
       item.append(el('dt', '', label(title)), el('dd', accent, text));
       counts.append(item);
     }
-    if (index.error) warnings.append(el('p', 'status-bad', index.error));
+    if (index.error) {
+      const match = /^kafka_topic_(missing|denied|unavailable)_(root|related|summary|result|dlq)$/.exec(index.error);
+      const routes = { root: 'CMDB_WEBHOOKS_TOPIC', related: 'CMDB_DEPENDENCIES_TOPIC',
+        summary: 'DEPENDENCY_RESULTS_TOPIC', result: 'ZABBIX_RESPONSES_TOPIC', dlq: 'DEPENDENCIES_DLQ_TOPIC' };
+      const message = match ? label('topic_' + match[1], { route: routes[match[2]] }) : diagnostic(index.error);
+      warnings.append(el('p', 'status-bad', message));
+    }
     if (index.dlqError) warnings.append(el('p', 'status-bad', label('dlqError') +
       (typeof index.dlqError === 'string' ? ': ' + index.dlqError : '')));
+    if (index.partial > 0) warnings.append(el('p', 'status-warn', label('partialCount', { count: number(index.partial) })));
     for (const [key, items] of [['warnings', index.exclusionWarnings], ['cycles', snapshot.cycles ?? index.cycles]]) {
       if (!items?.length) continue;
       const block = el('details', 'dep-warning', '');
@@ -339,7 +380,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
   });
   function resetSettings() {
     fillSettings(snapshot?.settings ?? settingsBaseline);
-    feedback('dependencyTuning', snapshot ? '' : label('unavailable'));
+    feedback('dependencyTuning', snapshot ? '' : unavailableText());
     updateControls();
   }
   id('dependencyReset').addEventListener('click', resetSettings);
@@ -370,29 +411,28 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     id('dependencyOperationSummary').replaceChildren();
   }
 
+  function availableActions({ control, status, finished, failed }) {
+    if (finished !== null) {
+      return Number.isSafeInteger(finished) && control === 'queued' && status === 'failed' && failed > 0 ? ['retry'] : [];
+    }
+    if (control === 'pending' && status === 'pending') return ['start', 'cancel'];
+    if (control === 'paused' && status === 'paused') return ['resume', 'cancel'];
+    if (control === 'queued' && ['queued', 'processing', 'sent', 'converted'].includes(status)) return ['pause', 'cancel'];
+    return [];
+  }
+
   function operationActions(item) {
-    const actions = {
-      pending: ['start', 'cancel'],
-      queued: ['pause', 'cancel'],
-      processing: ['pause', 'cancel'],
-      sent: ['pause', 'cancel'],
-      converted: ['pause', 'cancel'],
-      paused: ['resume', 'cancel'],
-      failed: ['retry'],
-      completed: item.failed > 0 ? ['retry'] : []
-    };
     const group = el('div', 'actions dep-row-actions', '');
     if (admin()) {
-      const available = actions[item.status] ?? [];
-      if (item.failed > 0 && available.includes('pause')) available.push('retry');
-      for (const action of available) {
+      for (const action of availableActions(item)) {
         const node = button(label(action), async () => {
-          const question = label('confirmAction', {
-            action: label(action), id: item.id, card: item.className + ' #' + item.cardId, found: number(item.found)
+          const question = label(action === 'retry' ? 'confirmRetry' : 'confirmAction', {
+            action: label(action), id: item.id, card: item.className + ' #' + item.cardId,
+            found: number(item.found), failed: number(item.failed)
           });
           if (!window.confirm(question)) return;
           const path = '/operations/' + encodeURIComponent(item.id) + '/' + action;
-          if (await mutate('dependencies', () => send(path)) && snapshot) await loadOperations(operations?.offset ?? 0);
+          await mutate('dependencies', () => send(path));
         }, action === 'cancel' ? 'danger' : 'secondary');
         node.dataset.depAction = action;
         node.disabled = refreshing || saving;
@@ -445,6 +485,17 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     }
   }
 
+  function cardReason(card) {
+    const group = el('div', 'dep-stack', '');
+    if (card.status === 'failed' && card.partial === true) {
+      group.append(el('strong', 'status-warn', label('partialFailure')));
+    }
+    const reasons = new Set([card.reason, ...(card.reasons ?? [])].filter(Boolean));
+    for (const reason of reasons) group.append(el('span', '', diagnostic(reason)));
+    if (card.manualRetries > 0) group.append(el('small', 'dep-muted', label('manualRetries', { count: number(card.manualRetries) })));
+    return group.childElementCount ? group : '-';
+  }
+
   function renderCards() {
     if (!details) return;
     const { item, items, total, offset } = details;
@@ -452,14 +503,16 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     const summary = id('dependencyOperationSummary');
     summary.replaceChildren(badge(item.status), el('span', '', label('operation') + ': ' + item.id),
       el('span', '', 'correlationId: ' + (item.correlationId || '-')));
-    if (item.reason) summary.append(el('span', '', label('reason') + ': ' + item.reason));
+    if (item.reason) summary.append(el('span', '', label('reason') + ': ' + diagnostic(item.reason)));
+    if (item.partial > 0) summary.append(el('span', 'status-warn', label('partialCount', { count: number(item.partial) })));
+    if (item.manualRetries > 0) summary.append(el('span', '', label('manualRetries', { count: number(item.manualRetries) })));
     const container = id('dependencyCards');
     if (!items) {
       container.replaceChildren(el('p', details.error ? 'status-bad' : 'dep-muted', details.error || t('common.loading')));
       return;
     }
     table(container, [label('card'), label('path'), label('status'), label('reason'), 'correlationId', 'attemptId'],
-      items.map(card => [card.className + ' #' + card.cardId, card.path, badge(card.status), card.reason || '-',
+      items.map(card => [card.className + ' #' + card.cardId, card.path, badge(card.status), cardReason(card),
         card.correlationId || '-', card.attemptId || '-']));
     pager(container, offset, total, 100, next => loadCards(item, next));
   }
@@ -644,6 +697,28 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     return label('planSummary', counts);
   }
 
+  function webhookPreview(item) {
+    const hook = item.desired ?? item.current;
+    const preview = el('div', 'dep-stack', '');
+    const payload = el('details', 'dep-payload', '');
+    payload.append(el('summary', '', item.code), el('pre', '', JSON.stringify(hook.body, null, 2)));
+    preview.append(payload);
+    if (item.diff?.length) {
+      preview.append(el('span', '', label('changedFields', { fields: item.diff.join(', ') })));
+    }
+    // Never include header values or the server-managed Authorization header in the preview.
+    const before = item.current?.headers ?? {};
+    const after = item.desired?.headers ?? {};
+    const names = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+      .filter(name => name.toLowerCase() !== 'authorization').sort();
+    if (names.length) {
+      const changed = item.diff?.includes('headers');
+      const visible = changed ? names.filter(name => before[name] !== after[name]) : names;
+      preview.append(el('small', 'dep-muted', label(changed ? 'headersChanged' : 'headers', { names: visible.join(', ') })));
+    }
+    return preview;
+  }
+
   function renderPlan(offset = 0) {
     if (!plan) return;
     const container = id('dependencyWebhookOperations');
@@ -651,10 +726,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     planOffset = offset;
     const choices = [];
     const rows = entries.slice(offset, offset + hookBatchLimit).map((item, index) => {
-      const hook = item.desired ?? item.current;
-      const payload = el('details', 'dep-payload', '');
-      payload.append(el('summary', '', item.code), el('pre', '', JSON.stringify(hook.body, null, 2)));
-      const row = [badge(item.action), item.target, label(item.eventType), payload];
+      const row = [badge(item.action), item.target, label(item.eventType), webhookPreview(item)];
       if (admin()) {
         const check = checkbox(item.code, 'provision', offset + index, item.selected);
         choices.push(check);
@@ -662,7 +734,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
       }
       return row;
     });
-    const headings = [t('webhooks.action'), label('className'), label('event'), 'Code / Payload'];
+    const headings = [t('webhooks.action'), label('className'), label('event'), label('codePayload')];
     if (admin()) headings.unshift(selectPage('provision', choices));
     id('dependencyPlanActions').hidden = !admin() || !entries.length;
     table(container, headings, rows, 'noPlan');
@@ -793,7 +865,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     for (const input of nodes('[data-candidate]')) input.checked = checked.has(input.dataset.candidate);
     if (!snapshot) {
       for (const node of nodes('[data-dep-feedback]')) {
-        if (node.textContent) setActionStatus(node, label(unconfigured ? 'unconfigured' : 'unavailable'),
+        if (node.textContent) setActionStatus(node, unavailableText(),
           unconfigured ? 'info' : 'warning');
       }
     }

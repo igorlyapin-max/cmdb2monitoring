@@ -16,7 +16,7 @@
 | `cmdbuild.dependencies.dlq.dev` | `cmdbuild.dependencies.dlq` | AAPI8, AAPI3 | cmdbdependencies2kafka | monitoring-ui-api read-only | Ошибки после исчерпания попыток; до подтверждения Kafka запись остаётся в SQLite (dependency_dlq_depth) | Plaintext |
 | `cmdbdependencies2kafka.logs.dev` | `cmdbdependencies2kafka.logs` | L1, AAPI3 | cmdbdependencies2kafka | monitoring-ui-api read-only, сборщик | Структурированные логи при `LOGS_ENABLED=true` | Plaintext |
 
-## ACL профиля dependencies
+## ACL пересчёта зависимостей
 
 Kafka dev `:9092` и production SASL/TLS `:9093`. Имена `.dev` задаются явно. Привязка principal и число партиций: Требует согласования. До включения создать темы и выдать права на конкретные ресурсы, без `CREATE`:
 
@@ -31,6 +31,8 @@ Kafka dev `:9092` и production SASL/TLS `:9093`. Имена `.dev` задают
 | monitoring-ui-api | Дополнительные темы AAPI5, AAPI7, AAPI8 и L1 в Events (AAPI3) | READ, DESCRIBE |
 
 Для AAPI6 повторная конвертация сохраняет `recalculationId`, но получает новый общий `attemptId` для публикаций этой попытки. AAPI7 перечисляет уникальные `requestIds`, их число равно `published`. Ответы AAPI2 сопоставляются с первой принятой сводкой по тройке `recalculationId`, `attemptId`, `requestId` независимо от порядка доставки. Дубли и чужие попытки не закрывают пересчёт. Контракт direct не меняется.
+
+Задайте отдельную `DEPENDENCIES_GROUP_ID`, не совпадающую с потребителями конвертации, запросов и привязок. Для L1 требуется отдельный топик, отличный от бизнес-топиков. Даже при выключенной обработке `LOGS_ENABLED=true` включает отправку логов. Ссылки на пароль разрешаются через OAPI13. Проверка метаданных не подтверждает право публикации.
 
 Членство в группе подтверждает GROUP_JOIN, а не подключение producer и не нулевой lag. Доступность записи AAPI8 проверяется отдельно по `dependency_dlq_error` и `dependency_dlq_failures_total`.
 

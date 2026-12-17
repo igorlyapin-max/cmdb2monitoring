@@ -69,7 +69,7 @@ Use an additional profile when an address or endpoint must become a separate Zab
 3. Set a clear profile name based on endpoint role, not a temporary attribute name.
 4. Select the IP/DNS leaf for the additional host.
 5. Select the Zabbix interface profile.
-6. Enable `createOnUpdateWhenMissing` if update should create a missing additional host.
+6. To process card changes, check the `update` route. A missing ID and no identity tag match allow creation even with `create` disabled. A stored but inaccessible ID requires manual reconciliation.
 7. Save the profile.
 
 Then assign templates/groups/tags to this profile:
@@ -132,10 +132,12 @@ Important: `do_not_monitor` on a related domain/leaf card is not the same as "st
 
 ## Update And Concurrent Edits
 
+Each enabled route must match its event: `host.create` + `hostCreateJsonRpcRequestLines`, `host.update` + `hostUpdateJsonRpcRequestLines`, `host.delete` + `hostDeleteJsonRpcRequestLines`. Create requires `requiresZabbixHostId=false` with no fallback; the other two require `true` and `host.get` with `hostGetByHostJsonRpcRequestLines`. A rendered method or metadata mismatch yields `event_route_mismatch` before any Zabbix mutation. Update preview applies suppression and template conflicts without reading live bindings. `possibleMethods` lists possible outcomes, not executed operations.
+
 During update/delete, host lookup order is:
-1. explicit `zabbix_hostid` from webhook/source fields;
+1. `zabbixHostIdField` for that profile, or the main profile's `zabbix_hostid` if no field is configured;
 2. `zabbix_main_hostid` for the main profile or `ZabbixHostBinding` for an additional profile;
-3. fallback `host.get` by technical host name.
+3. When the ID is absent: `host.get` by exact `cmdb2monitoring.identity` tag. A matching name does not prove ownership.
 
 Merge rules:
 - `groups[]`, `templates[]`, `tags[]`, `macros[]`, and `inventory` are merged with current Zabbix host state;

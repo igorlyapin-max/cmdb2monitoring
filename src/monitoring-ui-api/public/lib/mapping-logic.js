@@ -8,6 +8,41 @@ import {
 } from './condition-expression.js';
 import { defaultHostNamePattern, hostNameFields } from './host-naming.js';
 
+export function removeObsoleteProfileOptions(rules) {
+  if (Array.isArray(rules?.hostProfiles)) {
+    for (const profile of rules.hostProfiles) delete profile?.createOnUpdateWhenMissing;
+  }
+}
+
+export function eventRouteErrors(rules, language = 'en') {
+  const hasLines = name => Array.isArray(rules.t4Templates?.[name]) && rules.t4Templates[name].length > 0;
+  const errors = [];
+  for (const [i, route] of (rules.eventRoutingRules ?? []).entries()) {
+    if (route?.publish === false) continue;
+    const event = String(route?.eventType).toLowerCase();
+    const label = 'eventRoutingRules[' + i + ']';
+    if (!['create', 'update', 'delete'].includes(event)) {
+      errors.push(label + (language === 'ru' ? ': неизвестный тип события.' : ': unsupported event type.'));
+      continue;
+    }
+    const method = 'host.' + event;
+    const template = 'host' + event[0].toUpperCase() + event.slice(1) + 'JsonRpcRequestLines';
+    const needsId = event !== 'create';
+    const fallback = needsId
+      ? route.fallbackMethod === 'host.get' && route.fallbackTemplateName === 'hostGetByHostJsonRpcRequestLines'
+        && hasLines(route.fallbackTemplateName)
+      : !route.fallbackMethod && !route.fallbackTemplateName;
+    if (route.method !== method || route.templateName !== template || !hasLines(template)
+        || (route.requiresZabbixHostId === undefined ? false : route.requiresZabbixHostId) !== needsId || !fallback) {
+      const expected = [method, template, 'requiresZabbixHostId=' + needsId].join(', ');
+      errors.push(language === 'ru'
+        ? label + ': требуется ' + expected + (needsId ? ', поиск host.get с hostGetByHostJsonRpcRequestLines.' : ', без резервного поиска.')
+        : label + ' requires ' + expected + (needsId ? ', host.get fallback with hostGetByHostJsonRpcRequestLines.' : ', no fallback.'));
+    }
+  }
+  return errors;
+}
+
 const profileScopedRuleCollections = [
   'groupSelectionRules',
   'templateSelectionRules',
@@ -127,9 +162,6 @@ export function ensureMinimalHostProfileForClass(rules, className, fieldKey, fie
   const profileName = uniqueHostProfileName(rules, baseName);
   const nextPriority = Math.max(0, ...rules.hostProfiles.map(profile => Number(profile.priority) || 0)) + 10;
   const interfaceProfileRef = String(options.interfaceProfileRef ?? '').trim() || 'agent';
-  const createOnUpdateWhenMissing = options.createOnUpdateWhenMissing === undefined
-    ? true
-    : Boolean(options.createOnUpdateWhenMissing);
   const conditions = [conditionLeaf('className', 'equals', className)];
   if (forceAdditional) {
     conditions.push({
@@ -144,7 +176,6 @@ export function ensureMinimalHostProfileForClass(rules, className, fieldKey, fie
     name: profileName,
     priority: nextPriority,
     isMainProfile: !forceAdditional,
-    createOnUpdateWhenMissing,
     when: { expression: allCondition(conditions) },
     hostNaming: options.hostNaming ?? { host: defaultHostNamePattern },
     interfaces: [

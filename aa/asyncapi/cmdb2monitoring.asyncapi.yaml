@@ -164,6 +164,9 @@ components:
       description: >
         Ключ recalculationId. Первая корректная сводка фиксирует attemptId для пересчёта.
         Учитываются только ответы этой попытки с указанными requestIds, каждый один раз.
+        Полный список reasons различает штатные пропуски и ошибки. Техническая ошибка профиля
+        (например host_binding_lookup_failed или event_route_mismatch) означает failed даже при успешных
+        ответах других профилей. Повтор по КЕ выполняется оператором после завершения попытки.
       headers:
         type: object
         required: [recalculationId, correlationId]
@@ -403,13 +406,13 @@ components:
               description: SHA-256 идентификатора источника, класса, ID карточки и профиля. Обязателен для создания и восстановления по тегу cmdb2monitoring.identity.
             configuredHostNaming:
               type: boolean
-              description: Для профиля с конструктором имени запрещено создание при отсутствии цели update.
+              description: Применён конструктор имени профиля. Не ограничивает создание отсутствующего узла.
             fallbackForMethod:
               type: string
               enum: [host.update, host.delete]
             createOnUpdateWhenMissing:
               type: boolean
-              description: Если true, update fallback при пустом результате host.get может выполнить host.create по fallbackCreateParams.
+              description: Внутренний признак конвертера для update без ID, не настройка профиля. Создание возможно после проверки служебного тега, имён и fallbackCreateParams.
             fallbackCreateParams:
               type: object
               description: Параметры host.create для upsert-поведения при update, если host еще не существует.

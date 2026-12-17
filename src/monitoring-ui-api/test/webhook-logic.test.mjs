@@ -5,6 +5,7 @@ import {
   buildDependencyWebhookOperations,
   buildCmdbuildWebhookOperations as buildCmdbuildWebhookOperationsImpl,
   buildWebhookRequirements,
+  isDependencyWebhook,
   webhookDiffFields
 } from '../public/lib/webhook-logic.js';
 
@@ -117,6 +118,59 @@ test('dependency hooks never enter normal plans and require an explicit matching
   assert.deepEqual(plan(hooks), []);
   status.available = false;
   assert.throws(() => plan(hooks), /dependency_status_unavailable/);
+});
+
+test('related triggers with incompatible codes never become lifecycle hooks or duplicate subscriptions', () => {
+  const status = {
+    available: true, settings: { enabled: true }, index: { state: 'ready' },
+    candidates: [{ className: 'Class', status: 'enabled', enabled: true }]
+  };
+  const plan = items => buildDependencyWebhookOperations(status, items, { defaultUrl: defaultWebhookUrl });
+  const hooks = plan([]).map(op => op.desired);
+  const update = hooks.find(hook => hook.eventType === 'update');
+  for (const key of ['triggerType', 'TRIGGERTYPE', 'triggertype', 'TriGGerTYPE']) {
+    const body = { managedIdentifier, [key]: ' Related ', TriggerType: 'direct' };
+    const ordinary = currentUpdateWebhook(body);
+    assert.equal(isDependencyWebhook(ordinary), true);
+    const normal = buildCmdbuildWebhookOperations(baseRules(), catalog, [ordinary]);
+    assert.ok(normal.every(op => op.code !== ordinary.code));
+    assert.throws(() => plan([ordinary]), /dependency_code_conflict/);
+    const collision = currentNamespacedUpdateWebhook(body);
+    assert.throws(() => plan([collision]), /dependency_code_conflict/);
+    assert.throws(() => buildCmdbuildWebhookOperations(baseRules(), catalog, [collision]), /dependency_code_conflict/);
+  }
+  const serialized = currentUpdateWebhook({ managedIdentifier, triggerType: 'Related' });
+  serialized.body = JSON.stringify(serialized.body);
+  assert.equal(isDependencyWebhook(serialized), true);
+  assert.throws(() => plan([serialized]), /dependency_code_conflict/);
+  assert.equal(isDependencyWebhook(currentUpdateWebhook({ TriggerType: 'related' })), false);
+  assert.equal(isDependencyWebhook(currentUpdateWebhook({ triggerType: ' Direct ', TriggerType: 'related' })), false);
+  assert.throws(() => plan([...hooks, update]), /dependency_code_conflict/);
+  for (const incompatible of [
+    { ...update, code: 'cmdbwebhooks2kafka-dependency-other-update' },
+    { ...update, code: 'cmdbwebhooks2kafka-dependency-class-create' },
+    { ...update, body: { ...update.body, triggerType: 'direct' } },
+    { ...update, body: { ...update.body, TRIGGERTYPE: 'direct' } }
+  ]) assert.throws(() => plan([incompatible]), /dependency_code_conflict/);
+});
+
+test('dependency updates retain per-hook headers without copying Authorization into the desired payload', () => {
+  const status = {
+    available: true, settings: { enabled: true }, index: { state: 'ready' },
+    candidates: [{ className: 'Network', status: 'enabled', enabled: true }]
+  };
+  const plan = (items, defaultUrl = defaultWebhookUrl) => buildDependencyWebhookOperations(status, items, { defaultUrl });
+  const hooks = plan([]).map(op => op.desired);
+  const headers = { 'Content-Type': 'application/json', 'X-Route': 'monitoring' };
+  hooks[0].headers = { ...headers, aUtHoRiZaTiOn: 'Bearer fixture' };
+  assert.deepEqual(plan(hooks), []);
+  const updates = plan(hooks, 'https://receiver.example.test/webhooks/cmdbuild');
+  assert.equal(updates.length, 3);
+  for (const op of updates) {
+    assert.equal(op.action, 'update');
+    assert.deepEqual(op.diff, ['url']);
+    assert.deepEqual(op.desired.headers, op.code === hooks[0].code ? headers : {});
+  }
 });
 
 test('dependency deletion requires a ready index and an explicit matching removal decision', () => {

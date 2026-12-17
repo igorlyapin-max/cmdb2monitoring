@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { digest,edgeRevision } from './store.mjs';
+import { digest,edgeRevision,uuid } from './store.mjs';
 
 const iso = time => time ? new Date(time).toISOString() : null;
-const uuid = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
-const safeError = error => /^(?:cmdb_|rules_|kafka_|source_)[a-z0-9_]{1,64}$/.test(error?.message)
+const safeError = error => typeof error?.message==='string' &&
+  /^(?:(?:cmdb_|rules_|kafka_|source_)[a-z0-9_]{1,64}|pam_config_invalid|pam_unavailable)$/.test(error.message)
   ? error.message : 'index_sync_failed';
 
 export class Engine {
@@ -109,13 +109,14 @@ export class Engine {
     const db = this.store;
     const now = this.clock();
     if (kind==='summary' || kind==='result') {
-      if (uuid.test(value?.recalculationId)) db.outcome(value.recalculationId,value,kind==='summary',now);
+      if (uuid(value?.recalculationId)) db.outcome(value.recalculationId,value,kind==='summary',now);
       return;
     }
     this.counters.events++;
     const related = kind==='related';
     const className = related ? value?.className : value?.payload?.className ?? value?.entityType;
-    const cardId = String(related ? value?.id ?? '' : value?.entityId ?? value?.payload?.id ?? '');
+    const rawId = related ? value?.id : value?.entityId ?? value?.payload?.id;
+    const cardId = typeof rawId==='string' || Number.isSafeInteger(rawId) ? String(rawId) : '';
     if ((related ? value?.triggerType!=='related' : value?.triggerType && value.triggerType!=='direct')
         || typeof className!=='string' || className===this.bindingClass || !className || className.length>128
         || !/^\d{1,20}$/.test(cardId) || !['create','update','delete'].includes(value.eventType)) {
@@ -123,7 +124,7 @@ export class Engine {
       return;
     }
     const event = {kind,className,cardId,eventType:value.eventType,
-      correlationId:uuid.test(value.correlationId) && /[1-9a-f]/i.test(value.correlationId) ? value.correlationId : randomUUID()};
+      correlationId:uuid(value.correlationId) ? value.correlationId : randomUUID()};
     if (!db.run('INSERT OR IGNORE INTO inbox(k,time,event) VALUES(?,?,?)',key,now,JSON.stringify(event)).changes)
       this.counters.ignored++;
   }
@@ -190,8 +191,14 @@ export class Engine {
           if (result.merged) this.counters.merged++;
           this.log(result.edges>this.settings.bulkThreshold?'Warn':'Basic','related_event',
             {...result,correlationId:input.correlationId});
-        } else if (update!==undefined) db.replaceRoot(className,cardId,update);
-        else this.counters.ignored++;
+        } else if (update!==undefined) {
+          // Keep the old snapshot until sync can rebase or re-approve outstanding work.
+          if (update && db.needsReconciliation(className,cardId,edgeRevision(update))) {
+            this.request('sync');
+            return;
+          }
+          db.replaceRoot(className,cardId,update);
+        } else this.counters.ignored++;
         db.run('UPDATE inbox SET event=NULL WHERE k=?',k);
       });
       if (epoch!==this.epoch) return;
@@ -217,7 +224,7 @@ export class Engine {
       db.tx(()=>{
         for (const {op} of rows) {
           const cancelled = db.get('SELECT control FROM ops WHERE id=?',op).control==='cancelled';
-          db.run('UPDATE tasks SET status=?,run=NULL WHERE op=? AND run=?',cancelled?'cancelled':'queued',op,run);
+          db.run("UPDATE tasks SET status=?,run=NULL WHERE op=? AND run=? AND status='processing'",cancelled?'cancelled':'queued',op,run);
           if (cancelled) db.complete(op,this.clock());
         }
       });
@@ -261,13 +268,13 @@ export class Engine {
       db.tx(()=>{
         db.replaceRoot(c,id,projection);
         db.run(`UPDATE tasks SET status=CASE WHEN status='processing' THEN 'sent' ELSE status END,
-          reason=NULL,due=? WHERE run=? AND status IN ('processing','converted')`,this.clock(),run);
+          reason=NULL,due=? WHERE run=? AND status IN ('processing','sent','converted')`,this.clock(),run);
       });
       this.log('Verbose','recalculation_sent',{recalculationId:run,correlationId,merged:rows.length-1});
     } catch {
       if (stop()) return;
+      if (!db.failure(item,this.clock())) return;
       this.counters.retries++;
-      db.failure(item,this.clock());
       this.log('Error','recalculation_failed',{recalculationId:run});
     } finally {
       this.counters.runs++;
@@ -305,8 +312,7 @@ export class Engine {
       if (!cfg.enabled && !this.requested) return;
       if (cfg.enabled && this.transport.connected) this.flushDead();
       if (cfg.enabled && now>=this.nextCleanup) {
-        for (const {run} of db.all("SELECT DISTINCT run FROM tasks WHERE status IN ('sent','converted') AND due<?",now-3600000))
-          db.setRun(run,'failed','result_timeout',now);
+        db.expire(now);
         db.clean(now);
         this.nextCleanup=now+60000;
       }

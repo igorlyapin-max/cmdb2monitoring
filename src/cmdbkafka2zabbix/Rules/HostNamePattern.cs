@@ -25,9 +25,4 @@ internal static class HostNamePattern
         });
         return missing ? "" : value.Trim();
     }
-
-    public static bool IsValidTechnicalName(string value) =>
-        value.Length is > 0 and <= 128 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or ' ');
-
-    public static bool IsValidVisibleName(string value) => value.Length is > 0 and <= 128 && !value.Any(char.IsControl);
 }

@@ -194,10 +194,31 @@ await Check("name lookup error is not a mutation failure", async api =>
     Expect(api.Lookups.Count == 2 && failed.ErrorMessage!.Contains("host.get"), "Wrong lookup stage");
 });
 
-await Check("configured naming forbids create-on-update", async api =>
+await Check("configured naming creates on update once and recovers the binding on replay", async api =>
 {
-    Refused(api, await api.Process("fallback.update", createOnMissing: true, configured: true), "host_not_found");
     Refused(api, await api.Process("fallback.update"), "host_not_found");
+    var created = await api.Process("fallback.update", createOnMissing: true, configured: true);
+    Expect(created.Success && created.Method == "host.create" && created.ZabbixHostId == "42"
+        && ZabbixBindingEventPublisher.ShouldPublish(created), "New binding not published");
+    api.Rows = [Existing()];
+    var replay = await api.Process("fallback.update", createOnMissing: true, configured: true);
+    Expect(replay.Success && replay.Method == "host.update" && replay.ZabbixHostId == "42"
+        && ZabbixBindingEventPublisher.ShouldPublish(replay), "Update lost recovered binding");
+    Expect(api.Writes.Count(write => write.Method == "host.create") == 1, "Replay created a duplicate");
+});
+
+await Check("invalid calculated names forbid creation but allow identity recovery", async api =>
+{
+    static void Invalid(JsonNode payload, JsonObject metadata) => metadata["fallbackCreateParams"]!["host"] = "bad/name";
+    Refused(api, await api.Process("fallback.update", createOnMissing:true, configured:true, edit:Invalid), "invalid_host_name");
+    api.Rows = [Existing()];
+    var updated = await api.Process("fallback.update", createOnMissing:true, configured:true, edit:Invalid);
+    Expect(updated.Success && !api.Writes.Single().Params.TryGetProperty("host",out _), "Invalid name used on update");
+});
+
+await Check("an absent stored host ID never becomes a create", async api =>
+{
+    Refused(api, await api.Process("update", createOnMissing:true, configured:true), "host_binding_not_found");
 });
 
 foreach (var operation in new[] { "update", "fallback.update" })
@@ -236,7 +257,7 @@ foreach (var operation in new[] { "update", "delete" })
         Refused(api, await api.Process(operation), "host_identity_conflict");
         Refused(api, await api.Process(operation, identity: null), "host_identity_conflict");
         api.Rows = [Existing("77")];
-        Refused(api, await api.Process(operation), "host_not_found");
+        Refused(api, await api.Process(operation), operation == "update" ? "host_binding_not_found" : "host_not_found");
         api.Rows = [Existing(tags: [])];
         var result = await api.Process(operation, identity: null);
         Expect(result.Success && result.Host == "actual" && api.Writes.Count == 1, "Explicit ID rejected");
@@ -257,6 +278,17 @@ await Check("plain host.get still requires a bounded filter", async api =>
 {
     Refused(api, await api.Process("get", edit: (payload, _) => payload.AsObject().Remove("filter")), "missing_host_filter");
     Expect(api.Lookups.Count == 0, "Unbounded host.get");
+});
+
+await Check("eventless CMDB fallbacks cannot start an identity lookup", async api =>
+{
+    foreach (var operation in new[] { "fallback.update", "fallback.delete" })
+    {
+        var result = await api.Process(operation, createOnMissing: operation == "fallback.update",
+            edit: (_, metadata) => metadata.Remove("eventType"));
+        Refused(api, result, "event_route_mismatch");
+    }
+    Expect(api.Lookups.Count == 0, "Missing CMDB event triggered a lookup");
 });
 
 await Check("malformed or failed lookup cannot authorize create", async api =>
@@ -461,11 +493,47 @@ await Check("failed receipt at 10 stops the consumer before 11; restart uses Kaf
         && !new KafkaOutputOptions { Acks = "None" }.HasValidAcks(), "Unsafe offset or receipt configuration");
 });
 
+await Check("Writer rejects conflicting event metadata before a mutation", async _ =>
+{
+    using var pipeline = new WriterPipeline("Basic");
+    var response = await pipeline.Process("""
+        {"jsonrpc":"2.0","id":17,"method":"host.delete","params":["42"],"cmdb2monitoring":{"eventType":"update"}}
+        """, Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+    Expect(response["errorCode"]?.ToString() == "event_route_mismatch"
+        && !response["zabbixRequestSent"]!.GetValue<bool>() && pipeline.MutationCalls == 0 && !pipeline.Output.Sent.Any(item => item.Topic == "bindings"), "Mutation escaped route check");
+});
+
+await Check("writer rejects eventless create-on-miss but standalone host.get remains valid", async _ =>
+{
+    using var pipeline = new WriterPipeline("Basic");
+    var lookup = JsonNode.Parse("""
+        {"jsonrpc":"2.0","id":17,"method":"host.get","params":{"filter":{"host":["new"]}},
+         "cmdb2monitoring":{"identity":"v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+           "sourceClass":"CI","fallbackForMethod":"host.update","createOnUpdateWhenMissing":true,
+           "fallbackCreateParams":{"host":"new","name":"New","interfaces":[{}],
+             "groups":[{"groupid":"1"}],"templates":[{"templateid":"1"}]}}}
+        """)!.AsObject();
+    async Task<JsonObject> Send(bool dependency) =>
+        await pipeline.Process(lookup.ToJsonString(), Guid.NewGuid().ToString(), Guid.NewGuid().ToString(), dependency);
+    foreach (var dependency in new[] { true, false })
+    {
+        var denied = await Send(dependency);
+        Expect(denied["errorCode"]?.ToString() == "event_route_mismatch"
+            && !denied["zabbixRequestSent"]!.GetValue<bool>() && pipeline.MutationCalls == 0
+            && !pipeline.Output.Sent.Any(item => item.Topic == "bindings"), "Missing event authorized a mutation");
+    }
+    lookup.Remove("cmdb2monitoring");
+    var standalone = await Send(false);
+    Expect(standalone["success"]!.GetValue<bool>() && standalone["zabbixRequestSent"]!.GetValue<bool>()
+        && pipeline.MutationCalls == 0, "Plain JSON-RPC host.get was blocked");
+});
+
 await Check("DLQ protects malformed JSON, nested secrets and exception text while retaining coordinates", async _ =>
 {
     using var pipeline = new WriterPipeline("Verbose");
     foreach (var json in new[]
     {
+        null!,
         """{"password":"sensitive-invalid","unterminated":""",
         """{"jsonrpc":"2.0","id":17,"method":"proxy.get","params":{"tls_psk":"sensitive-psk","macros":[{"value":"sensitive-macro"}]}}"""
     })
@@ -479,7 +547,7 @@ await Check("DLQ protects malformed JSON, nested secrets and exception text whil
             && letter["inputOffset"]!.ToString() == receipt["input"]!["offset"]!.ToString()
             && letter["errorCode"]!.ToString() == receipt["errorCode"]!.ToString(), "Unsafe DLQ or lost metadata");
     }
-    Expect(pipeline.Letters.Count() == 2, "Missing DLQ message");
+    Expect(pipeline.Letters.Count() == 3, "Missing DLQ message");
 });
 
 Console.WriteLine($"{passed} writer scenarios passed.");
@@ -543,6 +611,7 @@ sealed class WriterFixture : IZabbixClient
         if (identity is null) metadata.Remove("identity");
         if (fallback)
         {
+            metadata["eventType"] = operation.Split('.')[1];
             metadata["fallbackForMethod"] = "host." + operation.Split('.')[1];
             metadata["createOnUpdateWhenMissing"] = createOnMissing;
             metadata["fallbackCreateParams"] = create;

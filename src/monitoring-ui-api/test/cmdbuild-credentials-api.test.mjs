@@ -335,6 +335,7 @@ test('webhook routing cannot switch kind, class or event even for admin; Trigger
   };
   const related = {
     ...direct, code: 'cmdbwebhooks2kafka-dependency-asset-update',
+    headers: { 'Content-Type': 'application/json', 'X-Route': 'monitoring' },
     body: { ...direct.body, triggerType: 'related', TriggerType: 'direct' }
   };
   const records = [];
@@ -385,7 +386,12 @@ test('webhook routing cannot switch kind, class or event even for admin; Trigger
         body: { ...direct.body, TriggerType: '{card:TriggerType}' } };
       assert.equal((await apply(editor, [{ action: 'create', desired: cardAttribute }])).status, 200);
       assert.equal(records[2].body.TriggerType, '{card:TriggerType}');
-      assert.equal((await apply(call, [update(current, { ...related, description: 'Changed' })])).status, 200);
+      assert.deepEqual(current.headers, related.headers);
+      assert.equal((await apply(call, [update(current, { ...related, headers: {}, description: 'Changed' })])).status, 200);
+      assert.deepEqual(records[1].headers, { ...related.headers, Authorization: 'Bearer test-token' });
+      const fresh = (await call('/api/cmdbuild/webhooks')).body.items[1];
+      assert.equal((await apply(call, [update(fresh, { ...related, headers: { 'x-route': 'new' } })])).status, 200);
+      assert.deepEqual(records[1].headers, { 'Content-Type': 'application/json', 'x-route': 'new', Authorization: 'Bearer test-token' });
     });
 });
 
@@ -445,6 +451,34 @@ test('related updates require fresh snapshots; deletes require ready worker deci
     assert.equal((await apply([{ action: 'delete', code: another.code, current: another }])).status, 200);
     assert.deepEqual(cmdbuild.webhookWrites, ['related', 'delete:related', 'delete:another']);
     assert.deepEqual(records, []);
+  });
+});
+
+test('related deletion stops mid-batch when the worker re-enables the class', async () => {
+  const receiver = 'https://webhooks.example.test/webhooks/cmdbuild';
+  const records = ['create', 'update'].map(eventType => ({
+    _id: eventType, code: 'cmdbwebhooks2kafka-dependency-asset-' + eventType,
+    url: receiver, target: 'Asset', event: 'card_' + eventType + '_after', active: true,
+    body: { managedIdentifier: 'cmdb2monitoring-zabbix-host-lifecycle', triggerType: 'related',
+      className: 'Asset', id: '{card:Id}', eventType }
+  }));
+  await withWebhookAuthorizationFixture({}, records, async ({ call, cmdbuild }) => {
+    await configureWebhookReceiver(call, receiver);
+    cmdbuild.setDependencyStatus(() => {
+      const enabled = records.length < 2;
+      return {
+        available: true, settings: { enabled: true }, index: { state: 'ready' },
+        candidates: [{ className: 'Asset', enabled, status: enabled ? 'enabled' : 'rejected' }]
+      };
+    });
+    const { items } = (await call('/api/cmdbuild/webhooks')).body;
+    const operations = items.map(current => ({ action: 'delete', code: current.code, current }));
+    const result = await call('/api/cmdbuild/webhooks/apply', { method: 'POST', body: { operations } });
+    assert.deepEqual(cmdbuild.webhookWrites, ['delete:create']);
+    assert.deepEqual(records.map(record => record._id), ['update']);
+    assert.equal(result.body.error, 'webhook_operations_partial');
+    assert.deepEqual(result.body.results, [{ action: 'delete', code: items[0].code, status: 'applied' }]);
+    assert.equal(result.body.remaining, 1);
   });
 });
 
@@ -539,7 +573,8 @@ async function startCmdbuildStub(webhooks = []) {
   const server = createServer(async (request, response) => {
     if (request.method === 'GET' && request.url === '/admin/status' && dependencyStatus
         && request.headers.authorization === 'Bearer worker-fixture-token') {
-      response.writeHead(dependencyStatus.code, { 'content-type': 'application/json' }).end(JSON.stringify(dependencyStatus.data));
+      const { code, data } = dependencyStatus;
+      response.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(typeof data === 'function' ? data() : data));
       return;
     }
     if (request.method === 'GET' && request.url === webhookPath + '?detailed=true') {

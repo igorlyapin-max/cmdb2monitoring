@@ -8,6 +8,7 @@ public sealed class ZabbixRequestReader
 
     public ZabbixRequestDocument Read(string? key, string messageValue, string? hostOverride = null)
     {
+        if (messageValue is null) throw new JsonException("Empty Kafka value.");
         using var document = JsonDocument.Parse(messageValue, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object)

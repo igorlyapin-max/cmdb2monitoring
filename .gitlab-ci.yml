@@ -59,8 +59,8 @@ production_compose_contract:
     DOCKER_TLS_VERIFY: "1"
     DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
   script:
-    - docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml config -q
-    - SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml -f deploy/compose.logging-syslog.yml config -q
+    - DEPENDENCIES_ADMIN_TOKEN=ci-render-only docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml config -q
+    - DEPENDENCIES_ADMIN_TOKEN=ci-render-only SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml -f deploy/compose.logging-syslog.yml config -q
     - apk add --no-cache nodejs
     - node scripts/validate-dependencies-runtime.mjs
 

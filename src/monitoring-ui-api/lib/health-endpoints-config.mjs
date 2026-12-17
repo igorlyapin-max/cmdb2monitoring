@@ -14,9 +14,18 @@ export function applyHealthEndpointsConfig(target, {
   environmentVariables = process.env
 } = {}) {
   const rawOverride = environmentVariables.MONITORING_UI_HEALTH_ENDPOINTS_JSON;
-  const endpoints = rawOverride === undefined
+  let endpoints = rawOverride === undefined
     ? target.Services?.HealthEndpoints
     : parseHealthEndpointsJson(rawOverride);
+
+  // A custom health list must not hide the worker provisioned alongside the BFF.
+  if (environmentVariables.DEPENDENCIES_URL && Array.isArray(endpoints) &&
+      !endpoints.some(item => String(item?.Name ?? item?.name).trim().toLowerCase() === dependencyServiceName)) {
+    endpoints = [...endpoints, {
+      Name: dependencyServiceName,
+      Url: new URL('/ready', environmentVariables.DEPENDENCIES_URL).href
+    }];
+  }
 
   target.Services ??= {};
   target.Services.HealthEndpoints = normalizeHealthEndpoints(endpoints, {

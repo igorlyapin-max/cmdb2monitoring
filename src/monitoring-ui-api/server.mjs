@@ -39,7 +39,7 @@ import {
   payloadAliases,
   validateRulesConditions
 } from './public/lib/condition-expression.js';
-import { ruleClassConditions } from './public/lib/mapping-logic.js';
+import { eventRouteErrors, removeObsoleteProfileOptions, ruleClassConditions } from './public/lib/mapping-logic.js';
 import { selectMatchingRules, strategyErrors, strategyTies, strategyWarnings } from './public/lib/selection-strategies.js';
 import { hostNameFields, renderHostNamePattern } from './public/lib/host-naming.js';
 
@@ -769,7 +769,8 @@ async function routeApi(request, response, url, path) {
       return;
     }
     const body = read ? undefined : JSON.stringify(await readJsonBody(request, config.Rules.MaxUploadBytes));
-    const { status, data } = await requestDependencyAdmin(route, request.method, body, url.searchParams);
+    const forward = () => requestDependencyAdmin(route, request.method, body, url.searchParams);
+    const { status, data } = await (request.method === 'PUT' ? runWebhookMutation(forward) : forward());
     if (route === 'status' && !session.roles.some(role => ['admin', 'editor'].includes(normalizeRoleKey(role)))) {
       sendJson(response, status, viewerDependencyStatus(data));
     } else sendJson(response, status, data);
@@ -3678,6 +3679,7 @@ async function publishActiveRules(payload) {
 
   const expectedRevision = requiredActiveRulesRevision(payload);
   const rules = normalizeRulesPayload(payload);
+  removeObsoleteProfileOptions(rules);
   const validation = await validateRulesObject(rules);
   if (!validation.valid) {
     throw httpError(422, 'rules_validation_failed', 'Conversion rules validation failed.', { validation });
@@ -3874,6 +3876,7 @@ function validateActiveProfileRoutes(rules) {
   const errors = [...duplicateEventTypes.values()]
     .filter(routes => routes.length > 1)
     .map(routes => `eventRoutingRules declares duplicate eventType '${routes[0].eventType}' at indexes ${routes.map(route => route.index).join(', ')}.`);
+  errors.push(...eventRouteErrors(rules));
   const profiles = (rules.hostProfiles ?? []).filter(profile => profile.enabled !== false);
   if (profiles.length === 0) {
     return errors;
@@ -3883,9 +3886,6 @@ function validateActiveProfileRoutes(rules) {
     .map(route => String(route.eventType ?? '').toLowerCase());
   if (!enabledRoutes.some(eventType => eventType === 'create' || eventType === 'update')) {
     errors.push('Active hostProfiles require a publish-enabled create or update event route.');
-  }
-  if (profiles.some(profile => profile.createOnUpdateWhenMissing) && !enabledRoutes.includes('update')) {
-    errors.push('A hostProfile with createOnUpdateWhenMissing requires a publish-enabled update event route.');
   }
   return errors;
 }
@@ -3942,18 +3942,20 @@ async function dryRunRules(payload) {
     const name = isBlank(profile.name) ? 'default' : profile.name;
     return buildDryRunModel(rules, { ...normalized, hostProfile: name, outputProfile: name }, route, profile);
   });
-  const create = equalsIgnoreCase(normalized.eventType, 'create');
-  const suppression = create && auditSuppressionForSource(rules, normalized);
-  const publishable = create ? models.filter(model => model.templates.length > 0) : models;
+  const needsTemplate = ['create', 'update'].includes(String(normalized.eventType).toLowerCase());
+  const suppression = needsTemplate && auditSuppressionForSource(rules, normalized);
+  const named = models.filter(model => !model.invalidHostName);
+  const publishable = needsTemplate ? named.filter(model => model.templates.length > 0) : named;
   const preview = publishable[0] ?? models[0] ?? buildDryRunModel(rules, normalized, route);
   let skipReason = null;
   if (!route) skipReason = `event type '${normalized.eventType || ''}' is not routed`;
   else if (route.publish === false) skipReason = `event type '${route.eventType}' is disabled for publishing`;
   else if (suppression) {
     skipReason = `monitoring_suppressed:${firstNonBlank(suppression.name, 'unnamed')}:${firstNonBlank(suppression.reason, 'matched')}`;
-  } else if (!models.length && (create || rules.hostProfiles?.length)) skipReason = 'no_host_profile_matched';
-  else if (create && !publishable.length) skipReason = 'no_template_rule_matched';
-  const results = skipReason ? [] : publishable.length ? publishable : [preview];
+  } else if (!models.length) skipReason = 'no_host_profile_matched';
+  else if (!named.length) skipReason = 'invalid_host_name';
+  else if (needsTemplate && !publishable.length) skipReason = 'no_template_rule_matched';
+  const results = skipReason ? [] : publishable;
 
   return {
     validation,
@@ -3963,7 +3965,7 @@ async function dryRunRules(payload) {
       method: route.method,
       requiresZabbixHostId: Boolean(route.requiresZabbixHostId),
       fallbackMethod: route.fallbackMethod || null,
-      fallbackForMethod: route.requiresZabbixHostId && !normalized.zabbixHostId ? route.method : null
+      fallbackForMethod: preview.fallbackForMethod
     } : null,
     summary: {
       resultCount: results.length,
@@ -5313,6 +5315,9 @@ async function applyCmdbuildWebhookOperations(session, payload) {
   const results = [];
   try {
     for (const { action, code, desired, existing } of prepared) {
+      if (results.length && action === 'delete' && isRelatedWebhook(existing)) {
+        await assertRelatedDeletionsAllowed([existing]);
+      }
       const path = existing ? `/etl/webhook/${encodeURIComponent(existing._id)}/` : '/etl/webhook/';
       await cmdbuildRequest(baseUrl, path, credentials, {
         method: action === 'create' ? 'POST' : action === 'update' ? 'PUT' : 'DELETE',
@@ -5322,8 +5327,8 @@ async function applyCmdbuildWebhookOperations(session, payload) {
       });
       results.push({ action, code, status: 'applied' });
     }
-  } catch {
-    throw httpError(502, 'webhook_operations_partial', 'Webhook operation outcome may be incomplete; reload the list before retrying.', { results, uncertain: true, remaining: operations.length - results.length });
+  } catch (error) {
+    throw httpError(error.statusCode === 409 ? 409 : 502, 'webhook_operations_partial', 'Webhook operation outcome may be incomplete; reload the list before retrying.', { results, uncertain: error.statusCode !== 409, remaining: operations.length - results.length });
   }
 
   return {
@@ -5506,9 +5511,14 @@ function cmdbuildWebhookManagedIdentifier(webhook) {
 
 function preserveExistingCmdbuildWebhookAuthorization(desired, existing) {
   const currentAuthorization = cmdbuildWebhookAuthorization(existing?.headers);
+  const headers = new Map();
+  if (isRelatedWebhook(existing)) {
+    for (const [key, value] of Object.entries(existing.headers)) headers.set(key.toLowerCase(), [key, value]);
+  }
+  for (const [key, value] of Object.entries(desired.headers)) headers.set(key.toLowerCase(), [key, value]);
   return {
     ...desired,
-    headers: setCmdbuildWebhookAuthorization(desired.headers, currentAuthorization)
+    headers: setCmdbuildWebhookAuthorization(Object.fromEntries(headers.values()), currentAuthorization)
   };
 }
 
@@ -6153,9 +6163,7 @@ function auditRuleMatches(rule = {}, source = {}, emptyMatches = true) {
   return matchesCondition(when, source);
 }
 
-function buildQuickAuditExpectation({ rules, card, source, profile, profileName, isMainProfile, bindingMap }) {
-  const interfaces = selectProfileInterfaces(rules, profile, source);
-  const model = quickAuditTemplateModel(rules, source, profileName, interfaces[0]);
+function profileHostNames(rules, source, profile, model) {
   const readNameField = field => equalsIgnoreCase(field, 'Code') ? source.code : readSourceField(source, field);
   const host = profile.hostNaming ? renderHostNamePattern(profile.hostNaming.host, readNameField) : stringOrDefault(
     profile.hostNameTemplate ? renderSimple(profile.hostNameTemplate, model) : '',
@@ -6167,6 +6175,13 @@ function buildQuickAuditExpectation({ rules, card, source, profile, profileName,
     profile.visibleNameTemplate ? renderSimple(profile.visibleNameTemplate, { ...model, Host: host }) : '',
     `${source.className} ${source.code || source.entityId || source.id || ''}`.trim()
   );
+  return { host, visibleName };
+}
+
+function buildQuickAuditExpectation({ rules, card, source, profile, profileName, isMainProfile, bindingMap }) {
+  const interfaces = selectProfileInterfaces(rules, profile, source);
+  const model = quickAuditTemplateModel(rules, source, profileName, interfaces[0]);
+  const { host, visibleName } = profileHostNames(rules, source, profile, model);
   const bindingCard = isMainProfile
     ? null
     : bindingMap.get(auditBindingKey(source.className, source.entityId || source.id, profileName));
@@ -8293,33 +8308,27 @@ function normalizeEventTopics(topics) {
     .filter(topic => !isBlank(topic.name));
 }
 
-function buildDryRunModel(rules, source, route, profile) {
-  const className = source.className || source.entityType || 'unknown';
-  const hostInput = source.code || source.id || source.entityId || 'unknown';
-  const host = normalizeHostName(rules, className, hostInput, source);
-  const fallbackForMethod = route?.requiresZabbixHostId && !source.zabbixHostId ? route.method : null;
-  const model = {
-    HostProfileName: source.hostProfile,
-    OutputProfileName: source.outputProfile ?? source.hostProfile,
-    ClassName: className,
-    EntityId: source.entityId || source.id,
-    Code: source.code,
-    IpAddress: source.ipAddress || source.ip_address,
-    DnsName: source.dnsName || source.dns_name,
-    OperatingSystem: source.os,
-    ZabbixTag: source.zabbixTag,
-    EventType: source.eventType,
-    Host: host,
-    VisibleName: `${className} ${source.code || source.id || source.entityId || ''}`.trim(),
-    Fields: source
-  };
+function buildDryRunModel(rules, source, route, profile = {}) {
+  const firstInterface = selectProfileInterfaces(rules, profile, source)[0] ?? { ip: '', dns: '' };
+  const model = quickAuditTemplateModel(rules, source, source.hostProfile, firstInterface);
+  const { host, visibleName } = profileHostNames(rules, source, profile, model);
+  model.Host = host;
+  model.VisibleName = visibleName;
+  const binding = !isBlank(profile.zabbixHostIdField) ? readSourceField(source, profile.zabbixHostIdField)
+    : auditHostProfileIsMain(profile, -1) ? source.zabbixHostId : null;
+  const fallbackForMethod = route?.requiresZabbixHostId && isBlank(binding) ? route.method : null;
+  // Dry-run never reads live bindings or queries Zabbix.
+  const validNames = /^[a-zA-Z0-9_. -]{1,128}$/.test(host) && !isBlank(host)
+    && !isBlank(visibleName) && visibleName.length <= 128 && !/\p{Cc}/u.test(visibleName);
+  const invalidHostName = route?.method === 'host.create' && !validNames;
+  const possibleMethods = route && route.publish !== false && !invalidHostName ? [route.method] : [];
+  if (fallbackForMethod === 'host.update' && validNames && possibleMethods.length) possibleMethods.push('host.create');
   const hostStatus = selectedOutputs(rules, source, 'hostStatuses', 'hostStatusSelectionRules')[0]
     ?? rules.defaults?.hostStatus;
   const proxy = selectedOutputs(rules, source, 'proxies', 'proxySelectionRules')[0] ?? rules.defaults?.proxy ?? null;
   const proxyGroup = selectedOutputs(rules, source, 'proxyGroups', 'proxyGroupSelectionRules')[0] ?? rules.defaults?.proxyGroup ?? null;
   const tlsPsk = selectedOutputs(rules, source, 'tlsPskModes', 'tlsPskSelectionRules')[0]
     ?? rules.defaults?.tlsPsk;
-  model.Interface = selectProfileInterfaces(rules, profile, source)[0] ?? { ip: '', dns: '' };
 
   return {
     host,
@@ -8327,6 +8336,8 @@ function buildDryRunModel(rules, source, route, profile) {
     method: fallbackForMethod ? route.fallbackMethod : route?.method,
     fallbackForMethod,
     status: hostStatus?.status ?? rules.defaults?.host?.status ?? 0,
+    invalidHostName,
+    possibleMethods,
     proxy,
     proxyGroup,
     tlsPsk,
@@ -8368,7 +8379,7 @@ function selectedOutputs(rules, source, key, collection, model = {}) {
 
 function dryRunTemplates(rules, source, model) {
   const templates = selectLookupItems(rules, source, 'templates', 'templateSelectionRules', model);
-  if (!equalsIgnoreCase(source.eventType, 'create') || !rules.templateConflictRules?.length) return templates;
+  if (equalsIgnoreCase(source.eventType, 'delete') || !rules.templateConflictRules?.length) return templates;
   const id = item => String(item.templateid ?? item.templateId).toLowerCase();
   const selected = new Set(templates.map(id));
   const removed = new Set();

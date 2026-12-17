@@ -12,6 +12,7 @@ const limits = {
   rebuildHours: 8760, attempts: 50, retrySeconds: 3600, lagThreshold: 10000000
 };
 export function invalid(message) { throw Object.assign(new Error(message), { status: 400 }); }
+function stale(message) { throw Object.assign(new Error(message), { status: 409 }); }
 export const digest = x => createHash('sha256').update(JSON.stringify(x)).digest('hex');
 // Root fields (for example Code) travel in the latest payload but do not
 // invalidate a pending dependency change. Edge hashes include domain order.
@@ -19,7 +20,15 @@ export const edgeRevision = projection => digest(projection.edges.map(
   e=>JSON.stringify([e.className,String(e.id),e.path,e.hash])).sort());
 const iso = t => t ? new Date(t).toISOString() : null;
 const terminal = ['applied','skipped','failed','cancelled'];
-const uuid = value => typeof value==='string' && /^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[a-f\d]{32}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i.test(value);
+// An outstanding delivery may still fail and need a manual retry.
+const rebasableStatuses = "('queued','sent','converted','failed')";
+export const uuid = value => typeof value==='string' && /^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[a-f\d]{32}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i.test(value);
+// Only deliberate routing and selection decisions are ordinary skips.
+const businessSkips = new Set(['monitoring_suppressed','event_type_not_configured',
+  'no_host_profile_matched','no_template_rule_matched']);
+const reasonCode = code => typeof code==='string' && /^[a-z_]{1,64}$/.test(code);
+// Pending manifests written before the upgrade used no_output for an empty list.
+const manifestReasons = value => value?.reasons ?? (value?.reason && value.reason!=='no_output' ? [value.reason] : []);
 
 // A move links all old and new initiators via their shared roots. Apply the
 // approval threshold to each connected component, not to each end of a move.
@@ -86,7 +95,13 @@ export class Store {
         this.db.exec('ALTER TABLE tasks ADD COLUMN version TEXT; ALTER TABLE tasks ADD COLUMN causes TEXT');
         this.run("UPDATE tasks SET reason='unverified_attempt' WHERE status IN ('sent','converted')");
       }
+      if (!this.get("SELECT 1 FROM pragma_table_info('tasks') WHERE name='partial'")) {
+        this.db.exec(`ALTER TABLE tasks ADD COLUMN partial INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE tasks ADD COLUMN manualRetries INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE receipts ADD COLUMN errorCode TEXT`);
+      }
       this.run("UPDATE tasks SET status='queued',run=NULL WHERE status='processing'");
+      this.run("UPDATE ops SET control='queued' WHERE control='paused' AND finished IS NOT NULL");
     });
     this.settings = this.meta('settings', defaults);
   }
@@ -135,11 +150,18 @@ export class Store {
     const values = new Map(this.meta('decisions',[]).map(d => [d.className,d]));
     for (const item of entries) {
       const candidate = candidates.find(c => c.className === item?.className && c.status !== 'unused');
-      if (!candidate || candidate.signature !== item.signature || typeof item.enabled !== 'boolean')
-        invalid('Состав зависимостей изменён. Обновите список классов.');
+      if (typeof item?.className!=='string' || !item.className || typeof item.signature!=='string' ||
+          !item.signature || typeof item.enabled!=='boolean') invalid('Некорректное решение по классу');
+      if (!candidate || candidate.signature !== item.signature)
+        stale('Состав зависимостей изменён. Обновите список классов.');
       values.set(item.className, {className:item.className,signature:item.signature,enabled:item.enabled});
     }
     this.put('decisions',[...values.values()]);
+  }
+  needsReconciliation(c,id,revision) {
+    return this.get(`SELECT 1 FROM tasks t JOIN roots r USING(c,id)
+      WHERE t.c=? AND t.id=? AND t.status IN ${rebasableStatuses} AND t.version=r.hash AND r.hash<>?`,
+      c,id,revision);
   }
   replaceRoot(c,id,projection,stage = false) {
     const roots = stage ? 'stagedRoots' : 'roots';
@@ -201,7 +223,21 @@ export class Store {
           SELECT c,id,related,rid,path,r.hash version FROM
             (SELECT c,id,related,rid,path FROM added UNION SELECT c,id,related,rid,path FROM removed)
           LEFT JOIN stagedRoots r USING (c,id) ORDER BY related,rid`);
-        for (const rows of changeGroups(diff.filter(edge=>enabled.has(edge.related)))) this.schedule({
+        const activeDiff = diff.filter(edge=>enabled.has(edge.related));
+        // Rebase only tasks that still match the previous snapshot. An enabled
+        // change must go through schedule/approval, even on the same root.
+        if (activeDiff.length!==diff.length) {
+          const changed = new Set(activeDiff.map(row=>JSON.stringify([row.c,row.id])));
+          const rebase = this.db.prepare(`UPDATE tasks SET version=? WHERE c=? AND id=? AND status IN ${rebasableStatuses}
+            AND version=(SELECT hash FROM roots WHERE c=? AND id=?)`);
+          for (const {c,id,version} of diff) {
+            const key=JSON.stringify([c,id]);
+            if (!version || changed.has(key)) continue;
+            rebase.run(version,c,id,c,id);
+            changed.add(key);
+          }
+        }
+        for (const rows of changeGroups(activeDiff)) this.schedule({
           className:rows[0].related, cardId:rows[0].rid, eventType:'sync', reason:'relation_changed'
         },rows,now);
       }
@@ -250,14 +286,21 @@ export class Store {
     return op;
   }
   action(id,action,now) {
-    const op = this.get('SELECT * FROM ops WHERE id=?',id);
-    if (!op) invalid('Операция не найдена');
+    if (!uuid(id)) invalid('Некорректный идентификатор операции');
     const rules = { start:['pending'], pause:['queued'], resume:['paused'], cancel:['queued','paused','pending'], retry:['queued'] };
-    if (!rules[action]?.includes(op.control)) invalid('Недопустимое действие для текущего состояния');
+    if (!Object.hasOwn(rules,action)) invalid('Неизвестное действие');
+    const op = this.get('SELECT * FROM ops WHERE id=?',id);
+    if (!op) stale('Операция не найдена');
+    if (!rules[action].includes(op.control) || (action==='retry' ? op.finished===null : op.finished!==null))
+      stale('Недопустимое действие для текущего состояния');
     this.tx(() => {
       if (action === 'retry') {
-        const result = this.run("UPDATE tasks SET status='queued',reason='manual_retry',run=NULL,attempt=0,merged=0,due=?,first=? WHERE op=? AND status='failed'",now,now,id);
-        if (!result.changes) invalid('Нет ошибок для повтора');
+        // Never erase a partial failure for a revision superseded by another operation.
+        const result = this.run(`UPDATE tasks AS t SET status='queued',reason='manual_retry',run=NULL,attempt=0,
+          partial=0,manualRetries=manualRetries+1,merged=0,due=?,first=? WHERE op=? AND status='failed'
+          AND (version IS NULL OR version=(SELECT hash FROM roots WHERE c=t.c AND id=t.id))`,now,now,id);
+        if (!result.changes) stale('Нет актуальных ошибок для повтора');
+        this.put('manualRetries',this.meta('manualRetries',0)+result.changes);
       }
       if (action === 'cancel') this.run("UPDATE tasks SET status='cancelled' WHERE op=? AND status='queued'",id);
       const next = action === 'pause' ? 'paused' : action === 'cancel' ? 'cancelled' : 'queued';
@@ -266,7 +309,8 @@ export class Store {
     });
   }
   complete(id,now) {
-    this.run(`UPDATE ops SET finished=? WHERE id=? AND NOT EXISTS
+    this.run(`UPDATE ops SET finished=?,control=CASE WHEN control='paused' THEN 'queued' ELSE control END
+      WHERE id=? AND NOT EXISTS
       (SELECT 1 FROM tasks WHERE op=? AND status NOT IN ('skipped','applied','failed','cancelled'))`,now,id,id);
   }
   // Coalesce only approved tasks. A change arriving after the claim belongs to a new run.
@@ -287,15 +331,17 @@ export class Store {
       return {...root,run,rows};
     }));
   }
-  setRun(run,status,reason,now) {
-    this.run('UPDATE tasks SET status=?,reason=?,due=? WHERE run=?',status,reason,now,run);
+  setRun(run,status,reason,now,partial=false) {
+    this.run('UPDATE tasks SET status=?,reason=?,due=?,partial=? WHERE run=?',status,reason,now,Number(partial),run);
     if (terminal.includes(status)) {
       const ops = this.all('SELECT DISTINCT op FROM tasks WHERE run=?',run);
       for (const {op} of ops) this.complete(op,now);
     }
   }
   failure(item,now) {
-    this.tx(() => {
+    return this.tx(() => {
+      // The producer can time out after the consumer has already confirmed delivery.
+      if (!this.get("SELECT 1 FROM tasks WHERE run=? AND status='processing'",item.run)) return false;
       const attempt = Math.max(...item.rows.map(r=>r.attempt))+1;
       if (attempt >= this.settings.attempts) {
         this.setRun(item.run,'failed','dispatch_failed',now);
@@ -304,51 +350,90 @@ export class Store {
         const due = now + Math.min(3600000, this.settings.retrySeconds * 1000 * 2 ** (attempt-1));
         this.run("UPDATE tasks SET attempt=?,due=?,status='queued',reason=coalesce(reason,'retry'),run=NULL WHERE run=?",attempt,due,item.run);
       }
+      return true;
     });
   }
   outcome(run,result,summary,now) {
-    const {attemptId,requestId,requestIds,published,skipped} = result;
-    if (!uuid(attemptId) || !this.get("SELECT 1 FROM tasks WHERE run=? AND status IN ('processing','sent','converted')",run)) return;
+    if (!uuid(run) || !uuid(result?.attemptId)) return;
+    const {attemptId,requestId,requestIds,published,skipped,reasons} = result;
     if (summary) {
       if (!Array.isArray(requestIds) || published!==requestIds.length || !requestIds.every(uuid) ||
-          new Set(requestIds).size!==published || !Number.isSafeInteger(skipped) || skipped<0) return;
+          new Set(requestIds).size!==published || !Number.isSafeInteger(skipped) || skipped<0 ||
+          !Array.isArray(reasons) || !reasons.every(reasonCode) || new Set(reasons).size!==reasons.length ||
+          reasons.length>skipped || (skipped>0 && !reasons.length)) return;
     } else if (!uuid(requestId) || typeof result.success!=='boolean') return;
-    const reason = result.reasons?.[0];
+    if (!this.get("SELECT 1 FROM tasks WHERE run=? AND status IN ('processing','sent','converted')",run)) return;
     this.tx(() => {
       // The first complete manifest binds the run. Orphan receipts from a
       // publication interrupted before its manifest must never count.
       if (summary) {
-        this.run('INSERT OR IGNORE INTO manifests VALUES(?,?,?)',run,attemptId,JSON.stringify({
-          requestIds,skipped,reason:typeof reason==='string' && /^[a-z_]{1,64}$/.test(reason) ? reason : 'no_output'
-        }));
-      } else if (!this.run('INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)',
-        run,attemptId,requestId,Number(result.success)).changes) return;
-      const info=this.get('SELECT summary FROM manifests WHERE run=? AND attemptId=?',run,attemptId);
-      if (!info) return;
-      const expected=JSON.parse(info.summary);
-      const results=new Map(this.all('SELECT requestId,success FROM receipts WHERE run=? AND attemptId=?',
-        run,attemptId).map(r=>[r.requestId,r.success]));
-      if (!expected.requestIds.length) this.setRun(run,'skipped',expected.reason,now);
-      else if (!expected.requestIds.every(id=>results.has(id))) {
-        this.run("UPDATE tasks SET status='converted',reason=NULL WHERE run=?",run);
-      } else if (expected.requestIds.some(id=>!results.get(id))) this.setRun(run,'failed','writer_error',now);
-      else this.setRun(run,'applied',expected.skipped ? 'partial_skip' : null,now);
+        if (!this.run('INSERT OR IGNORE INTO manifests VALUES(?,?,?)',run,attemptId,
+          JSON.stringify({requestIds,skipped,reasons})).changes) return;
+      } else {
+        const error = reasonCode(result.errorCode) ? result.errorCode : 'writer_error';
+        if (!this.run('INSERT OR IGNORE INTO receipts(run,attemptId,requestId,success,errorCode) VALUES(?,?,?,?,?)',
+          run,attemptId,requestId,Number(result.success),result.success?null:error).changes) return;
+        // An early receipt proves publication, not application. Await the manifest
+        // instead of dispatching a new run if the producer times out meanwhile.
+        this.run("UPDATE tasks SET status='sent',reason=NULL,due=? WHERE run=? AND status='processing'",now,run);
+      }
+      this.resolveOutcome(run,now,attemptId);
+    });
+  }
+  resolveOutcome(run,now,attemptId) {
+    const expired = attemptId===undefined;
+    const info=this.get('SELECT attemptId,summary FROM manifests WHERE run=?',run);
+    if (!info) {
+      if (expired) this.setRun(run,'failed','result_timeout',now);
+      return;
+    }
+    if (!expired && info.attemptId!==attemptId) return;
+    const expected=JSON.parse(info.summary);
+    const reasons=manifestReasons(expected);
+    const results=new Map(this.all('SELECT requestId,success,errorCode FROM receipts WHERE run=? AND attemptId=?',
+      run,info.attemptId).map(row=>[row.requestId,row]));
+    const replies=expected.requestIds.map(id=>results.get(id));
+    const applied=replies.some(reply=>reply?.success);
+    if (replies.includes(undefined)) {
+      if (expired) this.setRun(run,'failed','result_timeout',now,applied);
+      else this.run(`UPDATE tasks SET status='converted',reason=NULL,
+        due=CASE WHEN status='processing' THEN ? ELSE due END WHERE run=?`,now,run);
+      return;
+    }
+    const rejected=replies.find(reply=>!reply.success);
+    const error=reasons.find(reason=>!businessSkips.has(reason)) ||
+      (rejected && (rejected.errorCode || 'writer_error'));
+    if (error) this.setRun(run,'failed',error,now,applied);
+    else if (!replies.length) this.setRun(run,'skipped',reasons[0] || 'no_output',now);
+    else this.setRun(run,'applied',expected.skipped ? 'partial_skip' : null,now);
+  }
+  expire(now) {
+    const overdue=this.all("SELECT DISTINCT run FROM tasks WHERE status IN ('sent','converted') AND due<?",now-3600000);
+    if (overdue.length) this.tx(()=>{
+      for (const {run} of overdue) this.resolveOutcome(run,now);
     });
   }
   journal(id,limit,offset,now) {
-    if (id) {
-      return {items:this.all(`SELECT t.c className,t.id cardId,t.path,t.status,t.reason,t.run recalculationId,o.correlationId,m.attemptId
+    if (id!=null) {
+      if (!uuid(id)) invalid('Некорректный идентификатор операции');
+      if (!this.get('SELECT 1 FROM ops WHERE id=?',id)) stale('Операция не найдена');
+      return {items:this.all(`SELECT t.c className,t.id cardId,t.path,t.status,t.reason,t.run recalculationId,
+        o.correlationId,m.attemptId,t.partial,t.manualRetries,m.summary
         FROM tasks t JOIN ops o ON t.op=o.id LEFT JOIN manifests m ON t.run=m.run
-        WHERE t.op=? ORDER BY t.c,t.id LIMIT ? OFFSET ?`,id,limit,offset),
+        WHERE t.op=? ORDER BY t.c,t.id LIMIT ? OFFSET ?`,id,limit,offset).map(({summary,partial,...task})=>{
+          const manifest=summary && JSON.parse(summary);
+          return {...task,partial:Boolean(partial),reasons:manifestReasons(manifest)};
+        }),
       total:this.get('SELECT count(*) n FROM tasks WHERE op=?',id).n};
     }
     const items = this.all(`SELECT * FROM ops ORDER BY time DESC,rowid DESC LIMIT ? OFFSET ?`,limit,offset).map(op=>{
       const counts = this.get(`SELECT count(*) found,coalesce(sum(status IN ('skipped','applied','failed')),0) processed,
         coalesce(sum(status='failed'),0) failed,coalesce(sum(merged),0) merged,coalesce(sum(status='skipped'),0) ignored,
+        coalesce(sum(partial),0) partial,coalesce(sum(manualRetries),0) manualRetries,
         max(status='processing') processing,max(status='sent') sent,max(status='converted') converted FROM tasks WHERE op=?`,op.id);
-      const status = op.control !== 'queued' ? op.control : op.finished ? counts.failed?'failed':'completed'
+      const status = op.control !== 'queued' ? op.control : op.finished!==null ? counts.failed?'failed':'completed'
         : counts.processing?'processing':counts.sent?'sent':counts.converted?'converted':'queued';
-      return {...op,...counts,createdAt:iso(op.time),status,durationMs:(op.finished||now)-op.time,
+      return {...op,...counts,createdAt:iso(op.time),status,durationMs:(op.finished??now)-op.time,
         bulk:counts.found>this.settings.bulkThreshold};
     });
     return {items,total:this.get('SELECT count(*) n FROM ops').n};
@@ -365,6 +450,7 @@ export class Store {
       (SELECT count(*) FROM active WHERE control='pending') waiting,
       (SELECT count(*) FROM active WHERE control='paused') paused,
       (SELECT count(*) FROM dead) dead,
+      (SELECT count(*) FROM tasks WHERE partial=1) partial,
       (SELECT count(*) FROM tasks WHERE status='failed') failed,(SELECT count(*) FROM ops WHERE control='pending') pending`);
   }
   clean(now) {

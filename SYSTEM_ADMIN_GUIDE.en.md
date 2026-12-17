@@ -4,15 +4,19 @@ This guide describes how to prepare and operate `cmdb2monitoring` from the syste
 
 ## Responsibilities
 
-Before starting the dependencies profile, validate the effective deployment. Do not log rendered Compose JSON: it contains secrets.
+Standard Compose starts `cmdbdependencies2kafka` even when recalculation is off. Supply a separate mandatory `DEPENDENCIES_ADMIN_TOKEN` to the BFF and worker before deployment. On upgrade migrate overrides from `dependencies.env` to `production.env` without the profile selector. Validate the effective deployment. Do not log rendered Compose JSON: it contains secrets.
 
 ```bash
-docker compose --env-file deploy/production.env --env-file deploy/dependencies.env \
+docker compose --env-file deploy/production.env \
   -f deploy/compose.production.yml config --format json |
   ./scripts/validate-production-runtime.sh --production
 ```
 
 Configure Kafka (`LOGS_ENABLED=true` and a dedicated writable topic), syslog (insert `-f deploy/compose.logging-syslog.yml` before `config`) or Vector (append `--collector-config /path/to/vector.json`, direct service-labelled docker_logs to HTTP). No arguments validate templates only. Confirm actual receipt of `service_started`. See [upgrade and reconciliation](PROJECT_DOCUMENTATION.en.md#upgrade-and-reconcile-results).
+
+Assign `cmdbdependencies2kafka` a distinct `DEPENDENCIES_GROUP_ID`. Production rejects `Plaintext` and `SaslPlaintext` unless `ALLOW_PLAINTEXT_KAFKA=true`. Use `SECRETS_PROVIDER=None` for literal values. For references, set `SECRETS_PROVIDER=IndeedPamAapm`, HTTPS `PAMURL`, and `PAMTOKEN` or `PAMUSERNAME` and `PAMPASSWORD`. `KAFKA_PASSWORD`, `CMDBUILD_TOKEN` and `CMDBUILD_PASSWORD` accept `secret://path.name` and `aapm://name` (with `PAMDEFAULTACCOUNTPATH`). Precedence: `KAFKA_PASSWORD`, `SASLPASSWORD`, `SASLPASSWORDSECRET` (also accepts a bare ID); a CMDBuild token overrides the password. Supply a dedicated literal `DEPENDENCIES_ADMIN_TOKEN`.
+
+With `LOGS_ENABLED=true`, SASL access is needed at startup even while processing is off. Otherwise Kafka connects on activation. CMDBuild credentials are needed when reading the catalog or cards. Restart the worker after rotating resolved values. `pam_config_invalid` indicates invalid application settings or reference; `pam_unavailable` indicates a failed request or invalid response. Preflight does not prove resolution or Kafka write access. Check test message delivery and increases in `dependency_pam_failures_total` and `dependency_log_failures_total`.
 
 The system administrator is responsible for:
 - microservice, Kafka topic, CMDBuild, and Zabbix availability;
@@ -232,7 +236,12 @@ Zabbix host identification during update/delete:
 2. CMDBuild binding:
    - main host: `zabbix_main_hostid`;
    - additional hostProfile: `ZabbixHostBinding`;
-3. fallback `host.get` by technical host name.
+3. When the ID is absent: `host.get` by exact `cmdb2monitoring.identity` tag. A matching name does not prove ownership.
+
+The `update` route handles card changes independently of `create`, including dependency recalculation. No tag matches can allow creation under a matching rule. With `HostBindingLookupEnabled` off, only event IDs and the identity tag are available.
+For `host_binding_not_found`, check the stored ID and the service account's access to the Zabbix host. For `host_binding_lookup_failed`, check converter access to the source card or `ZabbixHostBinding`. Update the card again after fixing the issue.
+
+**Partial failure.** For `host_binding_lookup_failed`, check CMDBuild binding read access before taking any action in Zabbix. The worker waits for all declared replies or timeout, then marks the CI `failed`. `partial=true` indicates at least one confirmed success. After fixing the issue, retry from the journal. Only failed CIs are repeated, with **all profiles** evaluated again for each. No automatic retry for this failure. On HTTP 409 (`stale_operation`), review available actions in the refreshed journal.
 
 Merge with manual Zabbix changes:
 - `groups[]`, `templates[]`, `tags[]`, `macros[]`, and `inventory` are applied as a merge with the current host state;
@@ -254,12 +263,12 @@ Practical consequences:
 | Zabbix template/group was added but catalog was not resynced | UI cannot select it or logical control shows it missing | Sync Zabbix catalog and metadata |
 | Rules were saved in the browser but not published to the microservice source | Dashboard shows different versions, converter keeps old rules | Check Dashboard versions and reload after publishing |
 | Rule needs a new webhook field but webhook was not updated | Converter receives no value, mapping does not fire | Analyze and load webhooks after rules changes |
-| Only the referenced card or relation changed | No source-card webhook | By default, update the source card. For automatic recalculation deploy the `dependencies` profile, enable recalculation under General, approve the related class and apply its dependency webhooks. For removals without a webhook wait for reconciliation or sync the index. See [instructions](PROJECT_DOCUMENTATION.en.md#related-card-recalculation). |
+| Only the referenced card or relation changed | No source-card webhook | By default, update the source card. For automatic recalculation prepare Kafka topics and ACLs, approve the related class, enable recalculation under General and apply its dependency webhooks. For removals without a webhook wait for reconciliation or sync the index. See [instructions](PROJECT_DOCUMENTATION.en.md#related-card-recalculation). |
 | A domain returns several related objects and the rule writes to a scalar Zabbix field | UI should block the mapping; manual JSON can be ambiguous | Use Zabbix multi-value structures or separate hostProfiles |
 | Dynamic host group is enabled without value control | Many Zabbix groups can be created | Analyze values first, normalize lookup values, restrict with regex |
 | `zabbixbindings2cmdbuild` is stopped or lacks permissions | Host is created, but `zabbix_main_hostid`/binding is not written; update uses fallback | Check health 5083, logs, and CMDBuild permissions |
 | `hostProfile` is renamed | Computed additional Zabbix host name changes; old host is not deleted automatically | Treat rename as a migration: rules, cleanup, binding check |
-| Technical host is manually renamed in Zabbix before a binding exists | fallback `host.get` may not find it | Do not rename technical hosts manually, or ensure binding exists first |
+| Old host without a binding or identity tag | Ownership cannot be confirmed by name | Verify ownership and record the correct Host ID in CMDBuild before enabling `update` |
 | A superclass is selected in rules | UI should replace it with the nearest concrete class or block selection | Use only concrete CMDBuild classes |
 | Template conflict was missed because metadata was stale | Runtime still blocks `host.create/update` | Sync metadata and fix `templateConflictRules` |
 

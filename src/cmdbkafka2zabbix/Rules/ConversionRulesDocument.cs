@@ -123,8 +123,6 @@ public sealed class HostProfileRule
 
     public string ValueField { get; init; } = string.Empty;
 
-    public bool CreateOnUpdateWhenMissing { get; init; }
-
     public HostProfileInterfaceRule[] Interfaces { get; init; } = [];
 }
 

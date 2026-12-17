@@ -14,7 +14,7 @@ static class ConverterRulesChecks
           } },
           "eventRoutingRules": [{
             "eventType": "update", "method": "host.update", "templateName": "hostUpdateJsonRpcRequestLines",
-            "fallbackMethod": "host.get", "fallbackTemplateName": "hostGetByHostJsonRpcRequestLines"
+            "requiresZabbixHostId": true, "fallbackMethod": "host.get", "fallbackTemplateName": "hostGetByHostJsonRpcRequestLines"
           }],
           "hostProfiles": [
             { "name": "main", "enabled": true, "hostNaming": { "host": "same" },
@@ -137,6 +137,33 @@ static class ConverterRulesChecks
                 await webhook.Post(body.ToJsonString(), 400);
             }
         }
+    }
+
+    public static Task RenderedRoutes()
+    {
+        static bool Matches(JsonObject request, string method = "host.get") =>
+            CmdbToZabbixConverter.MatchesRenderedRoute(request, "update", method);
+
+        var lookup = JsonNode.Parse("""
+            {"method":"host.get","cmdb2monitoring":{"fallbackForMethod":"host.update","createOnUpdateWhenMissing":true}}
+            """)!.AsObject();
+        var direct = JsonNode.Parse("""{"method":"host.update","cmdb2monitoring":{}}""")!.AsObject();
+        if (!Matches(lookup) || !Matches(direct, "host.update") || Matches(direct))
+            throw new Exception("Valid route rejected or substituted method accepted");
+
+        foreach (var field in new[] { "method", "fallbackForMethod", "createOnUpdateWhenMissing" })
+        {
+            foreach (var json in new[] { "null", "42", "{}", "[]", "\"true\"" })
+            {
+                var broken = lookup.DeepClone().AsObject();
+                var parent = field == "method" ? broken : broken["cmdb2monitoring"]!.AsObject();
+                parent[field] = JsonNode.Parse(json);
+                if (Matches(broken)) throw new Exception($"Accepted {field}={json}");
+            }
+        }
+        direct["cmdb2monitoring"]!["createOnUpdateWhenMissing"] = "false";
+        if (Matches(direct, "host.update")) throw new Exception("Malformed flag treated as absent");
+        return Task.CompletedTask;
     }
 
     public static async Task MutationNames()

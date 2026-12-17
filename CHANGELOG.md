@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 00.00.00.21 - 2026-12-17
+
+### Changed
+
+- Standard Compose now includes `cmdbdependencies2kafka` (Node.js >=22.13 with `node:sqlite`). Set a dedicated `DEPENDENCIES_ADMIN_TOKEN` and move any worker overrides into `production.env`; remove the second env file and profile selector from the command. Keep the existing SQLite volume. Recalculation starts disabled on fresh installs and can be toggled in the UI without restarting services.
+- Show an idle Kafka consumer as disabled, and identify missing or inaccessible Kafka routes on activation.
+- An eligible CMDBuild `update` can create a missing Zabbix host even with `create` disabled or a name pattern set. Review profiles before upgrading the UI, converter and writer together: the old `createOnUpdateWhenMissing` setting is ignored. A stored but inaccessible Host ID blocks creation.
+- Enforce the event, JSON-RPC method, template and fallback contract at publication and execution. Preview update suppression and eligible outcomes.
+- Report partial CI failures, reject stale actions and retry failed CIs across all profiles. Recheck related webhook cleanup decisions, preserve headers and track effective dependency values.
+- Dependency worker: support Indeed PAM references, require distinct consumer groups and explicit production plaintext opt-in. Check the new failure counters after deployment.
+
 ## 00.00.00.20 - 2026-12-12
 
 ### Fixed

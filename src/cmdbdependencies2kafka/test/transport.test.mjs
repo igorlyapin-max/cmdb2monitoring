@@ -5,7 +5,7 @@ import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { kafkaConfig, Transport } from '../transport.mjs';
 
-function fixture(t, run = consumer => consumer.join(), offsets = {}) {
+function fixture(t, run = consumer => consumer.join(), offsets = {}, metadata) {
   t.mock.timers.enable({apis:['Date'],now:100000});
   const attempts = [];
   class Client {
@@ -13,6 +13,7 @@ function fixture(t, run = consumer => consumer.join(), offsets = {}) {
     admin() {
       return {
         connect:async()=>{}, disconnect:async()=>{ this.adminClosed=true; },
+        fetchTopicMetadata:metadata ?? (async ({topics})=>({topics:topics.map(name=>({name,partitions:[{}]}))})),
         fetchOffsets:async query=>{
           this.query=query;
           return query.topics.map(topic=>({topic,partitions:[0,1,2].map(partition=>({
@@ -56,8 +57,110 @@ function fixture(t, run = consumer => consumer.join(), offsets = {}) {
       return consumer;
     }
   }
-  const transport = new Transport({KAFKA_BOOTSTRAP_SERVERS:'stub:9092',KAFKA_SECURITY_PROTOCOL:'Plaintext'},Client);
+  const transport = new Transport({NODE_ENV:'production',KAFKA_BOOTSTRAP_SERVERS:'stub:9092',
+    KAFKA_SECURITY_PROTOCOL:'Plaintext',ALLOW_PLAINTEXT_KAFKA:'true'},Client);
   return {transport,attempts};
+}
+
+test('worker logging and DLQ cannot use default or customized Zabbix request and binding topics',async t=>{
+  const {transport,attempts}=fixture(t);
+  for (const topics of [{}, {ZABBIX_REQUESTS_TOPIC:'test.requests',ZABBIX_BINDINGS_TOPIC:'test.bindings'}]) {
+    for (const topic of [topics.ZABBIX_REQUESTS_TOPIC ?? 'zabbix.host.requests', topics.ZABBIX_BINDINGS_TOPIC ?? 'zabbix.host.bindings']) {
+      for (const field of ['LOGS_KAFKA_TOPIC','DEPENDENCIES_DLQ_TOPIC']) {
+        const worker = new Transport({...transport.env,...topics,LOGS_ENABLED:'true',[field]:topic},transport.KafkaClient);
+        await assert.rejects(worker.log('worker',{message:'service_started'}),/log_publish_failed/);
+        await worker.connect();
+        assert.equal(worker.error,'kafka_topic_collision');
+        assert.equal(attempts.length,0);
+      }
+    }
+  }
+});
+
+test('reserved consumer groups cannot join or commit; independent logging still works',async t=>{
+  const {transport,attempts}=fixture(t);
+  for (const group of ['cmdbkafka2zabbix','zabbixrequests2api','zabbixbindings2cmdbuild',' ','']) {
+    transport.env.DEPENDENCIES_GROUP_ID=group;
+    await transport.connect();
+    assert.equal(transport.error,group.trim()?'kafka_group_collision':'kafka_group_invalid');
+    assert.equal(transport.connected,false);
+    assert.equal(attempts.length,0);
+    t.mock.timers.tick(15000);
+  }
+  transport.env.LOGS_ENABLED='true';
+  await transport.log('worker',{message:'service_started'});
+  assert.equal(attempts[0].sent.topic,transport.logs);
+  assert.equal(attempts[0].options,undefined);
+  await transport.closeLogs();
+  transport.env.DEPENDENCIES_GROUP_ID='custom.worker';
+  await transport.connect();
+  assert.equal(attempts[1].query.groupId,'custom.worker');
+});
+
+for (const protocol of ['Plaintext','SaslPlaintext','SASL_PLAINTEXT']) {
+  test('production blocks '+protocol+' for startup logs and consumer unless explicitly allowed',async t=>{
+    const {transport,attempts}=fixture(t);
+    Object.assign(transport.env,{NODE_ENV:'Production',LOGS_ENABLED:'true',
+      KAFKA_SECURITY_PROTOCOL:protocol,KAFKA_USERNAME:'test',KAFKA_PASSWORD:'test'});
+    delete transport.env.ALLOW_PLAINTEXT_KAFKA;
+    await assert.rejects(transport.log('worker',{message:'service_started'}),/log_publish_failed/);
+    transport.env.ALLOW_PLAINTEXT_KAFKA='false';
+    await transport.connect();
+    assert.equal(transport.error,'kafka_plaintext_forbidden');
+    assert.equal(attempts.length,0);
+    t.mock.timers.tick(15000);
+    transport.env.ALLOW_PLAINTEXT_KAFKA='true';
+    assert.equal(kafkaConfig(transport.env).ssl,false);
+    await transport.log('worker',{message:'service_started'});
+    assert.equal(attempts[0].sent.topic,transport.logs);
+    await transport.closeLogs();
+    await transport.connect();
+    assert.equal(transport.connected,true);
+  });
+}
+
+test('unresolved PAM references never reach KafkaJS, even in a startup log producer',async t=>{
+  const {transport,attempts}=fixture(t);
+  Object.assign(transport.env,{KAFKA_SECURITY_PROTOCOL:'SaslSsl',LOGS_ENABLED:'true',
+    KAFKA_USERNAME:'test',SASLPASSWORDSECRET:'account.name'});
+  for (const password of ['secret://account.name','  AAPM://account.name','secret://','  ','']) {
+    transport.env.KAFKA_PASSWORD=password;
+    await assert.rejects(transport.log('worker',{message:'service_started'}),/log_publish_failed/);
+    await transport.connect();
+    assert.equal(transport.error,'kafka_credentials_invalid');
+    assert.equal(attempts.length,0);
+    t.mock.timers.tick(15000);
+  }
+  transport.env.KAFKA_PASSWORD='resolved';
+  assert.throws(()=>kafkaConfig({...transport.env,KAFKA_USERNAME:'aapm://user'}),/kafka_credentials_invalid/);
+  assert.equal(kafkaConfig(transport.env).sasl.password,'resolved');
+  await transport.connect();
+  assert.equal(transport.connected,true);
+});
+
+for (const [type,role,reason] of [
+  ['UNKNOWN_TOPIC_OR_PARTITION','related','missing'],
+  ['TOPIC_AUTHORIZATION_FAILED','summary','denied'],
+  [null,'dlq','unavailable']
+]) {
+  test('activation identifies '+reason+' '+role+' route before joining the group',async t=>{
+    const {transport,attempts}=fixture(t,undefined,{},async ({topics:[name]})=>{
+      if (attempts.length===1 && name===(transport.topics[role] ?? transport.dlq)) {
+        if (!type) return {topics:[]};
+        throw Object.assign(Error('sensitive broker response'),{type});
+      }
+      return {topics:[{name,partitions:[{}]}]};
+    });
+    await transport.connect();
+    assert.equal(transport.error,'kafka_topic_'+reason+'_'+role);
+    assert.equal(transport.connected,false);
+    assert.equal(attempts[0].options,undefined);
+    assert.equal(attempts[0].adminClosed,true);
+    t.mock.timers.tick(15000);
+    await transport.connect();
+    assert.equal(transport.connected,true);
+    assert.equal(transport.error,null);
+  });
 }
 
 test('KafkaJS accepts DNS and IPv4 only, including every broker in a list',()=>{

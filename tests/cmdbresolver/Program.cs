@@ -13,6 +13,7 @@ using Microsoft.Extensions.Options;
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("update rereads lookup values when ttl disabled", UpdateRereadsLookupValuesWhenTtlDisabled),
+    ("failed binding lookup is not an absent ID", FailedBindingLookup),
     ("lookup values cache honors ttl", LookupValuesCacheHonorsTtl),
     ("update rereads reference leaf cards", UpdateRereadsReferenceLeafCards),
     ("update skips foreign class-prefixed cmdb paths", UpdateSkipsForeignClassPrefixedCmdbPaths),
@@ -981,6 +982,27 @@ static CmdbSourceFieldResolver CreateResolver(FakeCmdbuild cmdb, int lookupCache
         NullLogger<CmdbSourceFieldResolver>.Instance);
 }
 
+static async Task FailedBindingLookup()
+{
+    var options = Options.Create(new ConversionRulesOptions { SourceId = "test-cmdb" });
+    using var client = new HttpClient(new FakeCmdbuild());
+    var resolver = new CmdbZabbixHostBindingResolver(client, Options.Create(new CmdbuildOptions
+    {
+        BaseUrl = "https://fixture.invalid", Username = "test", Password = "test"
+    }), NullLogger<CmdbZabbixHostBindingResolver>.Instance);
+    var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(options), options, resolver);
+    var rules = ProfileSelectionFixture();
+    rules.EventRoutingRules[0] = new EventRoutingRule
+    {
+        EventType = "update", Method = "host.update", Publish = true,
+        FallbackMethod = "host.get", FallbackTemplateName = "hostGetByHostJsonRpcRequestLines"
+    };
+    var source = UpdateEvent(new() { ["id"] = "server-1", ["className"] = "Server" });
+    var result = (await converter.ConvertAsync(source, rules, CancellationToken.None)).Single();
+    AssertEqual("host_binding_lookup_failed", result.SkipReason, "Binding lookup failure");
+    AssertEqual(false, result.ShouldPublish, "Binding lookup must not cause a create");
+}
+
 static CmdbToZabbixConverter CreateConverter()
 {
     return new CmdbToZabbixConverter(
@@ -1169,6 +1191,7 @@ sealed class FakeCmdbuild : HttpMessageHandler
         RequestPaths.Add(path);
         var json = path switch
         {
+            "/classes/Server/cards/server-1" => """{"success":false,"data":{}}""",
             "/classes/Server/attributes" => DataArray(
                 new { name = "addressRef", type = "reference", targetClass = "Address" }),
             "/classes/Address/attributes" => DataArray(

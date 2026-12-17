@@ -34,12 +34,13 @@
 | AAPI8 | cmdbdependencies2kafka `:5084/:8080` | Kafka `:9092/:9093` | `cmdbuild.dependencies.dlq` | Исчерпание попыток отправки: ID пересчёта и причина |
 | OAPI11 | monitoring-ui-api `:5090` | cmdbdependencies2kafka `:5084/:8080` | HTTP `/admin/*` с Bearer через BFF `/api/dependencies/*` | Статус, решения, параметры и журнал операций |
 | OAPI12 | cmdbdependencies2kafka `:5084/:8080` | CMDBuild REST v4 `:8090/:443` | GET классов, атрибутов, доменов, карточек, связей и справочников | Чтение индекса и проекции без записи |
+| OAPI13 | cmdbdependencies2kafka `:5084/:8080` | Indeed PAM AAPM `:443` | HTTPS GET `/sc_aapm_ui/rest/aapm/password` | Только при ссылке для активного подключения Kafka, L1 или CMDBuild. Значение остаётся в памяти процесса |
 | IF5 | cmdbdependencies2kafka | Общий файл правил и отдельный локальный том | `RULES_PATH` (ro), `STATE_DIR/dependencies.sqlite` (rw, WAL) | План зависимостей, решения, индекс, очередь, результаты и журнал |
 | H1 | BFF `:5090`, платформа | cmdbdependencies2kafka `:5084/:8080` | HTTP GET `/health`, `/ready` | Жизнеспособность процесса и готовность пересчёта |
 | M1 | Prometheus | cmdbdependencies2kafka `:5084/:8080` | HTTP GET `/metrics` | Метрики `dependency_*` |
 | L1 | cmdbdependencies2kafka `:5084/:8080` | stdout/stderr, опционально Kafka `:9092/:9093` | `cmdbdependencies2kafka.logs` | Структурированные события индекса, очереди и ошибок |
 
-Worker также читает AAPI0 и AAPI2 отдельной группой `cmdbdependencies2kafka`. AAPI0 актуализирует связи прямых событий. AAPI7 фиксирует `attemptId` и точный список `requestIds` для `recalculationId`. AAPI2 подтверждает каждый запрос этой попытки, включая пришедшие до сводки ответы. Для прямых событий идентификатор JSON-RPC не меняется. Собственные сообщения AAPI6 не запускают новый пересчёт. AAPI3 включает чтение дополнительных тем только в профиле `dependencies`. Имена тем в таблице без суффикса соответствуют production, для dev применяются отдельные имена `.dev`.
+При включённом пересчёте worker также читает AAPI0 и AAPI2 отдельной группой `cmdbdependencies2kafka`. AAPI0 актуализирует связи прямых событий. AAPI7 фиксирует `attemptId` и точный список `requestIds` для `recalculationId`. AAPI2 подтверждает каждый запрос этой попытки, включая пришедшие до сводки ответы. Для прямых событий идентификатор JSON-RPC не меняется. Собственные сообщения AAPI6 не запускают новый пересчёт. Список тем AAPI3 всегда включает темы пересчёта. Для их просмотра UI нужны права Kafka. Имена тем в таблице без суффикса соответствуют production, для dev применяются отдельные имена `.dev`.
 
 ## Срез бизнес-описания
 

@@ -1,4 +1,4 @@
-# Merge this scrape job into Prometheus only when deploying the dependencies profile.
+# Include this job even when recalculation is disabled in the UI.
 scrape_configs:
   - job_name: cmdbdependencies2kafka
     metrics_path: /metrics

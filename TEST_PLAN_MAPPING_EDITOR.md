@@ -268,8 +268,16 @@ node scripts/cmdbuild-demo-e2e.mjs --apply --cleanup-zabbix --code C2M-DEMO-013-
 1. Создать host с исходным `PrimaryIp`.
 2. Изменить `PrimaryIp` у карточки CMDBuild.
 3. Выполнить update-событие.
-4. Проверить, что host найден по technical host name, а не по IP.
+4. Проверить, что host найден по Host ID или по единственному точному совпадению служебного тега, а не по IP или имени.
 5. Проверить, что первый существующий `interfaceid` использован для update и Zabbix host не задублирован.
+
+Сценарий `UPDATE-CREATE-001`: включён только `update`.
+
+1. Создать профиль с конструктором имени и правилом назначения шаблона. Проверить отсутствие флажка создания при update.
+2. Изменить КЕ без Host ID и без совпадений по служебному тегу. Проверить создание одного узла и запись привязки.
+3. Повторить событие без ID. Проверить обновление того же узла по тегу без повторного создания.
+4. Подставить недоступный Host ID. Проверить `host_binding_not_found`, отсутствие записи и сохранение привязки.
+5. Выключить `update`, оставив `create`. Изменение КЕ не должно отправить запрос в Zabbix.
 
 ## Проверка webhooks через UI
 
@@ -412,7 +420,8 @@ node scripts/cmdbuild-demo-e2e.mjs --apply --cleanup-zabbix --code C2M-DEMO-013-
 - `ZabbixBindingEventReader` разбирает create/update/delete события, применяет defaults и отклоняет сообщения без обязательных полей;
 - `zabbixbindings2cmdbuild` для основного profile пишет или очищает `zabbix_main_hostid`;
 - `zabbixbindings2cmdbuild` для дополнительных `hostProfiles[]` создает или обновляет карточку `ZabbixHostBinding` по ключу `OwnerClass + OwnerCardId + HostProfile`;
-- `cmdbkafka2zabbix` resolver читает `zabbix_main_hostid` и активные `ZabbixHostBinding`, игнорирует `BindingStatus=deleted` и возвращает `null` при ошибке CMDBuild, чтобы converter мог перейти к fallback `host.get`;
+- `cmdbkafka2zabbix` resolver читает `zabbix_main_hostid` и активные `ZabbixHostBinding`, игнорирует `BindingStatus=deleted` и при ошибке чтения блокирует `update` (`host_binding_lookup_failed`), сохраняя поиск по тегу для `delete`;
+- При включённом `update` и выключенном `create` проверьте профиль без ID и профиль с ошибкой чтения ID. Подтвердите `failed`, `partial=true` после одного успешного ответа, сохранение причин после рестарта и повтор всех профилей только ошибочной КЕ. Смена решения по связанному классу во время пакетного удаления должна остановить последующие удаления. При `409` журнал и детали обновляются.
 - `zabbixrequests2api` contract tests проверяют извлечение `hostid` из успешного create/update результата и payload/header contract binding publisher-а;
 - общий запуск выполняется через `./scripts/test-configs.sh`, где `tests/zabbixbindings` стоит после `tests/cmdbresolver`.
 

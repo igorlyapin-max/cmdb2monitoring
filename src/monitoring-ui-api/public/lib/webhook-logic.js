@@ -7,6 +7,7 @@ import {
 import { hostNameFields } from './host-naming.js';
 import {
   conditionFields,
+  isWebhookTriggerKey,
   requiredHostProfileName,
   ruleMayApplyToClass
 } from './condition-expression.js';
@@ -15,10 +16,27 @@ const defaultManagedPrefix = 'cmdbwebhooks2kafka-';
 const defaultManagedIdentifier = 'cmdb2monitoring-zabbix-host-lifecycle';
 const defaultManagedCodeSegment = 'zabbix-host';
 const dependencyPrefix = 'cmdbwebhooks2kafka-dependency-';
+const dependencyEvents = ['create', 'update', 'delete'];
+
+function webhookBodyObject(value) {
+  if (typeof value !== 'string') return plainObjectOrEmpty(value);
+  try {
+    return plainObjectOrEmpty(JSON.parse(value));
+  } catch {
+    return {};
+  }
+}
+
+function webhookTriggerType(body) {
+  const triggers = Object.entries(webhookBodyObject(body)).filter(([key]) => isWebhookTriggerKey(key));
+  if (!triggers.length) return 'direct';
+  if (triggers.length !== 1 || typeof triggers[0][1] !== 'string') return null;
+  return triggers[0][1].trim().toLowerCase();
+}
 
 export function isDependencyWebhook(hook) {
-  return String(hook?.code ?? hook?._id ?? hook?.id ?? '').toLowerCase().startsWith(dependencyPrefix)
-    || hook?.body?.triggerType === 'related';
+  return [hook?.code, hook?._id, hook?.id, hook?.name].some(code => normalizeWebhookCode(code).startsWith(dependencyPrefix))
+    || webhookTriggerType(hook?.body) !== 'direct';
 }
 
 const ruleCollections = [
@@ -62,12 +80,12 @@ export function buildDesiredCmdbuildWebhooks(rules = {}, cmdbuildCatalog = {}, c
   const currentByCode = new Map(currentItems
     .filter(hook => isManagedWebhook(hook, options))
     .map(hook => [normalizeWebhookCode(hook.code), hook]));
-  const allCurrentByCode = new Map(currentItems.map(hook => [normalizeWebhookCode(hook.code), hook]));
+  const relatedCodes = new Set(currentItems.filter(isDependencyWebhook).map(hook => normalizeWebhookCode(hook.code)));
   const desired = [];
 
   for (const classRequirements of requirements) {
     for (const event of events) {
-      const code = desiredWebhookCode(classRequirements.className, event.eventType, allCurrentByCode, currentByCode, options);
+      const code = desiredWebhookCode(classRequirements.className, event.eventType, relatedCodes, options);
       const current = currentByCode.get(normalizeWebhookCode(code));
       const prefix = webhookPlaceholderPrefixForClass(
         currentWebhookPlaceholderPrefix(current),
@@ -106,12 +124,24 @@ export function buildDependencyWebhookOperations(status, currentHooks, options =
     throw new Error('dependency_status_unavailable');
   }
   const url = requiredWebhookUrl(options);
-  const current = currentHooks.map(normalizeWebhookItem)
-    .filter(hook => hook.code.toLowerCase().startsWith(dependencyPrefix));
-  const owned = current.filter(hook => hook.code.startsWith(dependencyPrefix)
-    && hook.body.managedIdentifier === defaultManagedIdentifier);
-  const currentByCode = new Map(owned.map(hook => [hook.code.toLowerCase(), hook]));
-  const occupied = new Set(current.map(hook => hook.code.toLowerCase()));
+  const currentByCode = new Map();
+  const occupied = new Set();
+  for (const hook of currentHooks.map(normalizeWebhookItem).filter(isDependencyWebhook)) {
+    const code = normalizeWebhookCode(hook.code);
+    if (occupied.has(code)) throw new Error('dependency_code_conflict');
+    occupied.add(code);
+    const { className, eventType } = hook.body;
+    const owner = firstText([hook.body.managedIdentifier, hook.body.ManagedIdentifier]);
+    if (String(owner).trim() !== defaultManagedIdentifier) continue;
+    // An owned related subscription under another code would receive the same event twice.
+    if (webhookTriggerType(hook.body) !== 'related' || !dependencyEvents.includes(eventType)
+        || typeof className !== 'string' || !className.trim() || hook.target !== className
+        || hook.event !== cmdbuildWebhookEventName(eventType)
+        || hook.code !== `${dependencyPrefix}${normalizeRuleName(className)}-${eventType}`) {
+      throw new Error('dependency_code_conflict');
+    }
+    currentByCode.set(code, hook);
+  }
   const desired = [];
   const seen = new Set();
   const removableClasses = new Set();
@@ -124,21 +154,22 @@ export function buildDependencyWebhookOperations(status, currentHooks, options =
     // Missing classes are not evidence of a removal decision, even after a successful sync.
     if (canDelete && ['rejected', 'unused'].includes(candidate.status)) removableClasses.add(className.toLowerCase());
     if (!status.settings.enabled || candidate.status !== 'enabled' || enabled !== true) continue;
-    for (const eventType of ['create', 'update', 'delete']) {
+    for (const eventType of dependencyEvents) {
       const code = `${dependencyPrefix}${slug}-${eventType}`;
       const existing = currentByCode.get(code);
-      if ((!existing && occupied.has(code)) || (existing && !equalsIgnoreCase(existing.target, className))) {
+      if ((!existing && occupied.has(code)) || (existing && existing.target !== className)) {
         throw new Error('dependency_code_conflict');
       }
       desired.push(normalizeWebhookItem({
         code, target: className, eventType, event: cmdbuildWebhookEventName(eventType),
         description: existing?.description || `cmdb2monitoring dependency ${className} ${eventType}`,
         method: 'post', url, active: true, language: existing?.language,
+        headers: webhookComparableHeaders(existing?.headers),
         body: { managedIdentifier: defaultManagedIdentifier, triggerType: 'related', className, id: '{card:Id}', eventType }
       }));
     }
   }
-  const removable = owned.filter(hook => removableClasses.has(hook.target.toLowerCase()));
+  const removable = [...currentByCode.values()].filter(hook => removableClasses.has(hook.target.toLowerCase()));
   return planOperations(desired, removable, currentByCode);
 }
 
@@ -701,11 +732,13 @@ function webhookPlaceholderPrefixForClass(currentPrefix, defaultPrefix, classNam
   return 'card';
 }
 
-function desiredWebhookCode(className, eventType, allCurrentByCode, ownedCurrentByCode, options) {
-  return cmdbuildWebhookCode(className, eventType, {
+function desiredWebhookCode(className, eventType, relatedCodes, options) {
+  const code = cmdbuildWebhookCode(className, eventType, {
     ...options,
     managedCodeSegment: options.managedCodeSegment ?? defaultManagedCodeSegment
   });
+  if (relatedCodes.has(normalizeWebhookCode(code))) throw new Error('dependency_code_conflict');
+  return code;
 }
 
 function cmdbuildWebhookCode(className, eventType, options) {
@@ -730,7 +763,7 @@ function normalizeWebhookItem(item = {}) {
     method: String(item.method ?? 'post').toLowerCase(),
     url: item.url ?? '',
     headers: plainObjectOrEmpty(item.headers),
-    body: plainObjectOrEmpty(item.body),
+    body: webhookBodyObject(item.body),
     requirements: Array.isArray(item.requirements) ? item.requirements : [],
     language: item.language ?? '',
     active: item.active !== false,

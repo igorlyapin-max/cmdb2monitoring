@@ -84,7 +84,8 @@
           ]
         },
         "createOnUpdateWhenMissing": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Internal flag set by the converter for update without a host ID, not a profile option."
         }
       }
     }

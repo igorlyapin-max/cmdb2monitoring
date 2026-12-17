@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Cmdb2Monitoring.Kafka;
 using Microsoft.Extensions.Options;
 
 namespace ZabbixRequests2Api.Zabbix;
@@ -179,8 +180,18 @@ public sealed class ZabbixRequestValidator(
             return;
         }
 
-        // Fallback envelopes are never sent to Zabbix. The worker builds a bounded identity query.
-        if (request.IsUpdateFallback || request.IsDeleteFallback) return;
+        // A fallback can mutate a host. Unlike a standalone lookup it must carry
+        // its originating CMDB event in the envelope, even without Kafka headers.
+        if (request.IsUpdateFallback || request.IsDeleteFallback)
+        {
+            if (!request.Root.TryGetProperty("cmdb2monitoring", out var metadata)
+                || metadata.ValueKind != JsonValueKind.Object
+                || !metadata.TryGetProperty("eventType", out var eventType)
+                || eventType.ValueKind != JsonValueKind.String
+                || ZabbixEventRoute.Method(eventType.GetString()) != request.FallbackForMethod)
+                result.AddError("event_route_mismatch", "Fallback requires a matching CMDB event type.");
+            return;
+        }
 
         var hasHostFilter = request.Params.TryGetProperty("filter", out var filter)
             && filter.ValueKind == JsonValueKind.Object

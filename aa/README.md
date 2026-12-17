@@ -16,6 +16,7 @@
 - `openapi/health.openapi.yaml` - health endpoints микросервисов.
 - `openapi/cmdbdependencies2kafka.openapi.yaml` - H1, M1, OAPI11: состояние, метрики и управление пересчётом через BFF.
 - `openapi/cmdbuild-dependencies.consumed.openapi.yaml` - OAPI12: потребляемый поднабор CMDBuild REST v4.
+- `openapi/indeed-pam-dependencies.consumed.openapi.yaml` - OAPI13: чтение секретов пересчёта при использовании Indeed PAM.
 - `openapi/monitoring-ui-api.openapi.yaml` - HTTP API frontend/BFF.
 - `maps/healthcheck-map.md` - карта healthcheck.
 - `maps/kafka-access-map.md` - карта доступов Kafka.

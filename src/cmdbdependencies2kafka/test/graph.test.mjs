@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createGraph } from '../graph.mjs';
+import { Store } from '../store.mjs';
 
 const baseUrl = 'https://cmdb.example.invalid/cmdbuild/services/rest/v4';
 const config = { baseUrl, username: 'reader', password: 'private-password', timeoutMs: 2000, maxDepth: 4 };
@@ -149,6 +150,123 @@ test('resolver aliases work in both directions, sourceField, conditions, naming 
     cards.Ip[0].Address += '1';
     assert.equal((await graph.project(plan, 'Server', 1, { excludedFields: [alias, 'profile_ip'] })).hash, before.hash);
   }
+});
+
+test('sourceField reads an earlier resolved reference, not its raw payload ID', async t => {
+  const attributes = { Server: [ref('Asset', 'Asset'), ref('Site', 'Site')],
+    Asset: [{ name: 'SiteId' }], Site: [{ name: 'Name' }] };
+  const cards = { Server: [{ _id: 1, Asset: 10, Site: 45 }], Asset: [{ _id: 10, SiteId: 42 }],
+    Site: [{ _id: 42, Name: 'A' }, { _id: 43, Name: 'B' }] };
+  const { calls } = mockCmdb(t, { attributes, cards });
+  const rules = rulesFor({
+    pointer: field('Asset', 'Server.Asset.SiteId'),
+    label: { ...field('Site', 'Server.Site.Name'), resolve: { mode: 'cmdbPath', sourceField: 'POINTER' } }
+  }, ['label']);
+  const graph = createGraph(config);
+  const plan = await graph.discover(rules);
+  const [before] = await Array.fromAsync(graph.scan(plan, settings));
+  assert.deepEqual(before.payload, { id: '1', className: 'Server', Asset: '10', Site: '45' });
+  assert.deepEqual(before.edges.map(e => [e.className, e.id]), [['Asset', '10'], ['Site', '42']]);
+  const excluded = await graph.project(plan, 'Server', 1, { excludedFields: ['pointer'] });
+  assert.deepEqual(excluded.edges[1], before.edges[1]);
+  cards.Site[0].Name = 'changed';
+  const [after] = await Array.fromAsync(graph.projectMany(plan, [{ c: 'Server', id: 1 }], settings));
+  assert.deepEqual(after.edges[0], before.edges[0]);
+  assert.notEqual(after.edges[1].hash, before.edges[1].hash);
+  cards.Asset[0].SiteId = 43;
+  assert.equal((await graph.project(plan, 'Server', 1)).edges[1].id, '43');
+  assert.ok(!calls.some(c => /Site\/cards\/(10|45)$/.test(c.path)));
+});
+
+test('sourceField alone does not resolve a raw intermediate field or expand its unused paths', async t => {
+  const attributes = { Server: [ref('Asset', 'Asset'), { name: 'Pointer' }, ref('Site', 'Site')],
+    Asset: [{ name: 'SiteId' }], Site: [{ name: 'Name' }] };
+  const cards = { Server: [{ _id: 1, Asset: 10, Pointer: 42, Site: 45 }], Asset: [{ _id: 10, SiteId: 43 }],
+    Site: [{ _id: 42, Name: 'A' }, { _id: 43, Name: 'B' }] };
+  const { calls } = mockCmdb(t, { attributes, cards });
+  const rules = rulesFor({
+    alternate: field('Asset', 'Server.Asset.SiteId'),
+    pointer: { source: 'Pointer', resolve: { sourceField: 'alternate' } },
+    label: { ...field('Site', 'Server.Site.Name'), resolve: { sourceField: 'pointer' } }
+  }, ['label']);
+  const graph = createGraph(config);
+  const plan = await graph.discover(rules);
+  const projection = await graph.project(plan, 'Server', 1);
+  assert.deepEqual(projection.edges.map(e => [e.className, e.id]), [['Site', '42']]);
+  assert.deepEqual(plan.candidates.map(c => c.className), ['Site']);
+  assert.equal(projection.payload.Pointer, '42');
+  assert.ok(!calls.some(c => c.path.includes('/Asset/cards/')));
+
+  // An explicit mode passes ShouldResolve, even when the mode returns its input unchanged.
+  rules.source.fields.pointer.resolve.mode = 'none';
+  const resolved = await graph.project(await graph.discover(rules), 'Server', 1);
+  assert.deepEqual(resolved.edges.map(e => [e.className, e.id]), [['Asset', '10'], ['Site', '43']]);
+});
+
+test('terminal reference exclusions suppress hashes without redirecting the next sourceField', async t => {
+  const attributes = { Server: [ref('Asset', 'Asset'), ref('Site', 'Site')],
+    Asset: [{ name: 'Code' }, { name: 'Description' }], Site: [{ name: 'Name' }] };
+  const asset = { _id: 10, Code: '42', Description: '43' };
+  const cards = { Server: [{ _id: 1, Asset: 10, Site: 45 }], Asset: [asset],
+    Site: [10, 42, 43, 44].map(_id => ({ _id, Name: 'site' + _id })) };
+  mockCmdb(t, { attributes, cards });
+  const graph = createGraph(config);
+  const plan = await graph.discover(rulesFor({
+    pointer: field('Asset', 'Server.Asset'),
+    label: { ...field('Site', 'Server.Site.Name'), resolve: { sourceField: 'pointer' } }
+  }, ['label']));
+  const project = excludedFields => graph.project(plan, 'Server', 1, { excludedFields });
+  const before = await project(['Code']);
+  assert.deepEqual(before.edges.map(e => [e.className, e.id]), [['Asset', '10'], ['Site', '42']]);
+  asset.Description = '44';
+  assert.deepEqual(await project(['Code']), before);
+  asset.Code = '43';
+  const after = await project(['Code']);
+  assert.deepEqual(after.edges[0], before.edges[0]);
+  assert.equal(after.edges[1].id, '43');
+  asset.Code = null;
+  assert.equal((await project(['Description'])).edges[1].id, '44');
+  asset.Description = null;
+  assert.equal((await project(['Code', 'Description'])).edges[1].id, '10');
+});
+
+test('mutual sourceFields resolve once in declaration order, with raw forward references', async t => {
+  const attributes = { Server: [ref('Asset', 'Asset'), ref('Site', 'Site')],
+    Asset: [{ name: 'SiteId' }], Site: [{ name: 'Name' }] };
+  const cards = { Server: [{ _id: 1, Asset: 8, Site: 10 }], Asset: [{ _id: 10, SiteId: 42 }],
+    Site: [{ _id: 42, Name: 'A' }] };
+  const { calls } = mockCmdb(t, { attributes, cards });
+  const rules = rulesFor({
+    pointer: { ...field('Asset', 'Server.Asset.SiteId'), resolve: { mode: 'cmdbPath', sourceField: 'label' } },
+    label: { ...field('Site', 'Server.Site.Name'), resolve: { mode: 'cmdbPath', sourceField: 'pointer' } }
+  }, ['label']);
+  const graph = createGraph(config);
+  const plan = await graph.discover(rules);
+  const result = await graph.project(plan, 'Server', 1, { concurrency: 1 });
+  assert.deepEqual(result.edges.map(e => [e.className, e.id]), [['Asset', '10'], ['Site', '42']]);
+  assert.equal(calls.filter(c => c.path.includes('/cards/')).length, 3);
+});
+
+test('sourceField follows a domain first value and falls back to its own input for an empty domain', async t => {
+  const attributes = { Server: [ref('Site', 'Site')], Asset: [{ name: 'SiteId' }], Site: [{ name: 'Name' }] };
+  const cards = { Server: [{ _id: 1, Site: 44 }], Asset: [{ _id: 10, SiteId: 42 }, { _id: 11, SiteId: 43 }],
+    Site: [42, 43, 44].map(_id => ({ _id, Name: 'site' + _id })) };
+  const relations = { 'Server:1': [10, 11].map(dstId => ({ srcType: 'Server', srcId: 1, dstType: 'Asset', dstId })) };
+  mockCmdb(t, { attributes, cards, relations });
+  const rules = rulesFor({
+    pointer: { ...field('id', 'Server.{domain:Asset}.SiteId'), resolve: { mode: 'cmdbPath', collectionMode: 'first' } },
+    label: { ...field('Site', 'Server.Site.Name'), resolve: { mode: 'cmdbPath', sourceField: 'pointer' } }
+  }, ['label']);
+  const graph = createGraph(config);
+  const plan = await graph.discover(rules);
+  const site = async () => (await graph.project(plan, 'Server', 1)).edges.find(e => e.className === 'Site')?.id;
+  assert.equal(await site(), '42');
+  const excluded = await graph.project(plan, 'Server', 1, { excludedFields: ['SiteId'] });
+  assert.equal(excluded.edges.find(e => e.className === 'Site')?.id, '42');
+  relations['Server:1'].reverse();
+  assert.equal(await site(), '43');
+  relations['Server:1'] = [];
+  assert.equal(await site(), '44');
 });
 
 test('condition RHS and nested references reach all root cards; refresh changes only significant hashes', async t => {
@@ -437,6 +555,34 @@ test('identifier-only card lists are hydrated without rounding CMDBuild long ids
   await assert.rejects(Array.fromAsync(graph.scan(plan)), /cmdb_http_403/);
 });
 
+test('a partial list cannot erase the new owner of a moved reference during reconciliation', async t => {
+  const attributes = { Server: [ref('Site', 'Site')], Site: [{ name: 'Name' }] };
+  const cards = { Server: [{ _id: 1, Code: 'A', Site: 42 }, { _id: 2, Code: 'B', Site: null }],
+    Site: [{ _id: 42, Name: 'office' }] };
+  const extra = {};
+  const { calls } = mockCmdb(t, { attributes, cards, extra });
+  const graph = createGraph(config);
+  const plan = await graph.discover(rulesFor({ site: field('Site', 'Server.Site.Name') }, ['site']));
+  const store = new Store(':memory:');
+  t.after(() => store.db.close());
+  async function sync(now) {
+    store.beginScan();
+    for await (const projection of graph.scan(plan, settings)) {
+      store.replaceRoot(projection.className, projection.id, projection, true);
+    }
+    store.finishScan(new Set(['Site']), 'rules', false, now);
+  }
+  await sync(1);
+  assert.ok(!calls.some(c => c.path.startsWith('/classes/Server/cards/')));
+  cards.Server[0].Site = null;
+  cards.Server[1].Site = 42;
+  extra['/classes/Server/cards'] = cards.Server.map(({ _id, Code }) => ({ _id, Code }));
+  await sync(2);
+  await sync(3);
+  assert.deepEqual(store.all('SELECT id FROM tasks ORDER BY id').map(row => row.id), ['1', '2']);
+  assert.deepEqual(store.all('SELECT id,rid FROM edges').map(row => [row.id, row.rid]), [['2', '42']]);
+});
+
 test('binding class and unrelated condition branches never become dependencies; disabled profiles do not scan', async t => {
   const attributes = { Server: [ref('Link', 'Binding'), ref('Location', 'Office'), ref('Other', 'Unrelated')],
     Binding: [], Office: [], Unrelated: [] };
@@ -457,6 +603,32 @@ test('binding class and unrelated condition branches never become dependencies; 
   const disabled = await graph.discover(rules);
   assert.deepEqual(disabled.roots, []);
   assert.deepEqual(disabled.candidates, []);
+});
+
+test('first ignores tail values but tracks the first non-empty value in REST order', async t => {
+  const rules = rulesFor({ site: field('id', 'Server.{domain:Office}.Name') }, ['site']);
+  rules.source.fields.site.resolve.collectionMode = 'first';
+  const relations = { 'Server:1': [2, 3, 4].map(dstId => ({ srcType: 'Server', srcId: 1, dstType: 'Office', dstId })) };
+  const cards = { Server: [{ _id: 1 }], Office: [{ _id: 2, Name: ' ' }, { _id: 3, Name: 'A' }, { _id: 4, Name: 'B' }] };
+  mockCmdb(t, { attributes: { Server: [], Office: [{ name: 'Name' }] }, relations, cards, size: 1 });
+  const graph = createGraph(config);
+  const plan = await graph.discover(rules);
+  const project = () => graph.project(plan, 'Server', 1, settings);
+  const before = await project();
+  assert.equal(before.edges.length, 3);
+  for (const value of ['C', 'A', null]) {
+    cards.Office[2].Name = value;
+    assert.deepEqual(await project(), before);
+  }
+  cards.Office[1].Name = 'changed';
+  assert.notDeepEqual((await project()).edges, before.edges);
+  cards.Office[0].Name = 'winner';
+  const selected = await project();
+  assert.notDeepEqual(selected.edges, before.edges);
+  cards.Office[1].Name = 'ignored';
+  assert.deepEqual(await project(), selected);
+  cards.Office[0].Name = null;
+  assert.notDeepEqual((await project()).edges, selected.edges);
 });
 
 test('first domain member changes are reflected in the edge set used by synchronization', async t => {
@@ -542,7 +714,18 @@ for (const mode of ['first', 'join', 'json', '']) {
     const after = await project();
     assert.notEqual(before.hash, after.hash);
     assert.notDeepEqual(before.edges.filter(e => e.className === 'Service'), after.edges.filter(e => e.className === 'Service'));
-    assert.deepEqual(before.edges.filter(e => e.className === 'Team'), after.edges.filter(e => e.className === 'Team'));
+    // For first the significant leaf moves from 8 to 9. Other modes only change member ranks.
+    assert.deepEqual(after.edges.filter((e, i) => e.className === 'Team' && e.hash !== before.edges[i].hash)
+      .map(e => e.id), mode === 'first' ? ['8', '9'] : []);
+    if (mode === 'first') {
+      cards.Team[1].Label = 'ignored';
+      assert.deepEqual(await project(), after);
+      cards.Team[2].Label = 'selected';
+      assert.deepEqual((await project()).edges.filter((e, i) => e.hash !== after.edges[i].hash)
+        .map(e => [e.className, e.id]), [['Team', '9']]);
+      cards.Team[1].Label = 'A';
+      cards.Team[2].Label = 'B';
+    }
     order(1, 6, 3, 4, 5, 2);
     assert.notEqual((await project()).hash, before.hash);
   });

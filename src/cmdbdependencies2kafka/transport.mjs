@@ -12,6 +12,10 @@ function createPartitioner() {
   };
 }
 
+function resolvedCredential(value) {
+  return typeof value==='string' && value.trim()!=='' && !/^\s*(?:secret|aapm):\/\//i.test(value);
+}
+
 export function kafkaConfig(env) {
   const brokers = (env.KAFKA_BOOTSTRAP_SERVERS || '').split(',').map(s=>s.trim());
   const protocol = (env.KAFKA_SECURITY_PROTOCOL || 'SaslSsl').toLowerCase().replace(/[-_]/g,'');
@@ -23,16 +27,39 @@ export function kafkaConfig(env) {
   if (!validBrokers || !['plaintext','ssl','saslplaintext','saslssl'].includes(protocol)) {
     throw Error('kafka_config_invalid');
   }
+  if (protocol.endsWith('plaintext') && env.NODE_ENV?.trim().toLowerCase()==='production' &&
+      env.ALLOW_PLAINTEXT_KAFKA!=='true') throw Error('kafka_plaintext_forbidden');
   const ssl = protocol.endsWith('ssl') && (env.KAFKA_SSL_CA_LOCATION
     ? {ca:[readFileSync(env.KAFKA_SSL_CA_LOCATION,'utf8')]} : true);
   let sasl;
   if (protocol.startsWith('sasl')) {
     const mechanism = {plain:'plain',scramsha256:'scram-sha-256',scramsha512:'scram-sha-512'}[
       (env.KAFKA_SASL_MECHANISM || 'Plain').toLowerCase().replace(/[-_]/g,'')];
-    if (typeof mechanism!=='string' || !env.KAFKA_USERNAME || !env.KAFKA_PASSWORD) throw Error('kafka_credentials_invalid');
+    if (typeof mechanism!=='string' || !resolvedCredential(env.KAFKA_USERNAME) || !resolvedCredential(env.KAFKA_PASSWORD))
+      throw Error('kafka_credentials_invalid');
     sasl = {mechanism,username:env.KAFKA_USERNAME,password:env.KAFKA_PASSWORD};
   }
   return {brokers,ssl,sasl,clientId:'cmdbdependencies2kafka',logLevel:logLevel.NOTHING,retry:{retries:3}};
+}
+
+// Check only the worker's routes on activation. KafkaJS admin metadata never
+// creates topics; no business records or probe messages are written.
+async function checkRoutes(kafka,routes) {
+  const admin=kafka.admin();
+  try {
+    await admin.connect();
+    for (const [role,topic] of Object.entries(routes)) {
+      try {
+        const metadata=await admin.fetchTopicMetadata({topics:[topic]});
+        if (!metadata.topics.some(item=>item.name===topic && item.partitions.length))
+          throw Error('kafka_topic_unavailable_'+role);
+      } catch (error) {
+        if (error.type==='UNKNOWN_TOPIC_OR_PARTITION') throw Error('kafka_topic_missing_'+role);
+        if (error.type==='TOPIC_AUTHORIZATION_FAILED') throw Error('kafka_topic_denied_'+role);
+        throw error;
+      }
+    }
+  } finally { await admin.disconnect(); }
 }
 
 async function initialOffsets(kafka,groupId,assignment) {
@@ -82,7 +109,11 @@ export class Transport {
     this.logWrites = new Set();
   }
   assertTopics() {
-    if (new Set([...Object.values(this.topics),this.dlq,this.logs]).size!==6) throw Error('kafka_topic_collision');
+    // Reserve the other business routes without subscribing to them or requesting metadata.
+    const topics = [...Object.values(this.topics),this.dlq,this.logs,
+      this.env.ZABBIX_REQUESTS_TOPIC || 'zabbix.host.requests',
+      this.env.ZABBIX_BINDINGS_TOPIC || 'zabbix.host.bindings'];
+    if (new Set(topics).size!==topics.length) throw Error('kafka_topic_collision');
   }
   // Logs must not depend on consumer membership or activate processing when
   // dependencies are disabled. Bound in-flight records during a broker outage.
@@ -121,9 +152,14 @@ export class Transport {
     try {
       await this.disconnect();
       this.assertTopics();
+      // Never commit offsets on behalf of another production consumer.
+      const groupId=this.env.DEPENDENCIES_GROUP_ID ?? 'cmdbdependencies2kafka';
+      if (!groupId.trim() || groupId!==groupId.trim()) throw Error('kafka_group_invalid');
+      if (['cmdbkafka2zabbix','zabbixrequests2api','zabbixbindings2cmdbuild'].includes(groupId))
+        throw Error('kafka_group_collision');
       const kafka = new this.KafkaClient(kafkaConfig(this.env));
+      await checkRoutes(kafka,{...this.topics,dlq:this.dlq});
       const producer = kafka.producer({allowAutoTopicCreation:false,createPartitioner});
-      const groupId=this.env.DEPENDENCIES_GROUP_ID || 'cmdbdependencies2kafka';
       const consumer = kafka.consumer({groupId,
         allowAutoTopicCreation:false,retry:{restartOnFailure:async()=>false}});
       Object.assign(this,{producer,consumer});

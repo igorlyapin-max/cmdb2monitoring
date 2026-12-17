@@ -114,12 +114,8 @@ function projectionReader(reader, concurrency) {
   };
 }
 
-async function leafValue(node, leaf, loaded, ignore, input, related) {
+async function leafValue(node, leaf, loaded, input, related) {
   const { card } = node;
-  if (!leaf) {
-    return (!ignore('Code') && read(card, 'Code')) || (!ignore('Description') && read(card, 'Description')) || node.id;
-  }
-  if (ignore(leaf.name)) return null;
   const value = input ?? read(card, leaf.name);
   if (!leaf.lookup || leaf.valueMode === 'id') return value;
   const suffix = leaf.valueMode === 'translation' ? 'description_translation'
@@ -152,7 +148,7 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
   }
   const hostId = read(card, mainHostIdAttribute);
   if (hostId) payload[mainHostIdAttribute] = hostId;
-  const sourceValues = new Map();
+  const sourceValues = new Map([['entityid', id], ['classname', className]]);
   for (const field of mapping.fields) {
     const start = field.steps[0] ?? field.leaf;
     let value = start.domain ? id : read(card, start.name);
@@ -197,9 +193,17 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
       node = { className: step.className, id: reference, card: child };
       input = undefined;
     }
-    const local = ignore(field.key) ? null : await leafValue(node, field.leaf, loaded, ignore, input, index > 0);
-    record(node, field, index, local);
-    return Array.isArray(local) ? local[1] : local;
+    // Exclusions affect hashes, not the value consumed by a later sourceField.
+    if (!field.leaf) {
+      const code = read(node.card, 'Code');
+      const description = code == null ? read(node.card, 'Description') : null;
+      const value = code ?? description ?? node.id;
+      const excluded = ignore(field.key) || (code != null && ignore('Code')) || (description != null && ignore('Description'));
+      return { node, local: excluded ? null : value, value };
+    }
+    const excluded = ignore(field.key) || ignore(field.leaf.name) || (!index && ignore(field.payloadKey));
+    const local = excluded && !field.usedAsSource ? null : await leafValue(node, field.leaf, loaded, input, index > 0);
+    return { node, local: excluded ? null : local, value: Array.isArray(local) ? local[1] : local };
   }
 
   async function walkDomain(field, target) {
@@ -208,34 +212,61 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
     // FormatCollectionValues uses distinct non-empty values in REST order,
     // not completion order or sorted IDs. Mark ranks on the initiating edges.
     const ranks = new Map();
+    let first;
     for (let offset = 0; offset < ids.length; offset += concurrency) {
       const members = await Promise.all(ids.slice(offset, offset + concurrency).map(async childId => {
         const child = await loaded.card(target, childId);
         if (!child) return null;
         const member = { className: target, id: childId, card: child };
-        return { member, value: await walk(member, field, 1) };
+        const leaf = await walk(member, field, 1);
+        return leaf && { member, ...leaf };
       }));
       for (const item of members) {
-        if (!item?.value) continue;
+        if (!item) continue;
+        if (field.collectionMode === 'first') {
+          if (!first && item.value) first = item;
+          // Keep every reverse link, including empty members. Multiple members
+          // can reach the same winning leaf through intermediate references.
+          const selected = item.local != null && first?.node.id === item.node.id;
+          record(item.node, field, field.steps.length, selected ? item.value : null);
+          if (selected) record(item.member, field, 1, 0, true);
+          continue;
+        }
+        record(item.node, field, field.steps.length, item.local);
+        if (!item.value) continue;
         const key = item.value.toLowerCase();
-        if (!ranks.has(key) && (!field.first || !ranks.size)) {
+        if (!ranks.has(key)) {
           ranks.set(key, { value: item.value, rank: ranks.size });
         }
         const selected = ranks.get(key);
-        if (selected?.value === item.value) record(item.member, field, 1, selected.rank, true);
+        if (item.local != null && selected.value === item.value) record(item.member, field, 1, selected.rank, true);
       }
     }
+    if (field.collectionMode === 'first') return first?.value ?? null;
+    const values = [...ranks.values()].map(item => item.value);
+    if (values.length < 2) return values[0] ?? null;
+    return field.collectionMode === 'json' ? JSON.stringify(values) : values.join(field.collectionSeparator);
   }
 
-  await Promise.all(mapping.fields.map(async field => {
+  async function resolveField(field, raw, source) {
     const start = field.steps[0] ?? field.leaf;
-    if (field.technical) return;
-    // Excluding a leaf suppresses value changes, not relationship changes.
-    if (!field.steps.length && (ignore(field.key) || ignore(field.payloadKey) || ignore(start.name))) return;
+    if (field.technical) return raw;
     if (start.domain) return walkDomain(field, start.className);
-    const input = sourceValues.get(lower(field.sourceField)) ?? sourceValues.get(lower(field.key));
-    await walk(root, field, 0, input);
-  }));
+    const input = (await source) ?? raw;
+    const leaf = await walk(root, field, 0, input);
+    if (leaf) record(leaf.node, field, field.steps.length, leaf.local);
+    return leaf?.value ?? raw;
+  }
+
+  // Capture only earlier resolutions. Self/forward references use the raw
+  // payload, so even mutual sourceFields cannot form a promise cycle.
+  const resolved = new Map();
+  for (const field of mapping.fields) {
+    const key = lower(field.key);
+    const source = lower(field.sourceField);
+    resolved.set(key, resolveField(field, sourceValues.get(key), resolved.get(source) ?? sourceValues.get(source)));
+  }
+  await Promise.all(resolved.values());
 
   const edges = [...edgeValues.keys()].sort().map(key => {
     const { values, ...edge } = edgeValues.get(key);
@@ -246,10 +277,10 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
 }
 
 export function createGraph({
-  baseUrl, username, password, token, timeoutMs, maxDepth = 5,
+  baseUrl, credentials, username, password, token, timeoutMs, maxDepth = 5,
   bindingClass = 'ZabbixHostBinding', mainHostIdAttribute = 'zabbix_main_hostid'
 }) {
-  const reader = createReader({ baseUrl, username, password, token, timeoutMs });
+  const reader = createReader({ baseUrl, credentials, username, password, token, timeoutMs });
 
   async function loadProjection(mapping, id, loaded, settings) {
     if (!mapping) throw new Error('cmdb_unknown_root');
@@ -289,8 +320,9 @@ export function createGraph({
         for await (const page of reader.pages(cardsPath(mapping.className))) {
           const loaded = projectionReader(reader, settings.concurrency);
           for (const card of page) {
-            // A list restricted to identifiers is not a projection of the actual card.
-            if (Object.keys(card).some(key => !key.startsWith('_') && lower(key) !== 'id')) {
+            // A missing key may be a partial list response. An explicit null is a known empty link.
+            const keys = new Set(Object.keys(card).map(lower));
+            if (mapping.listFields.length && mapping.listFields.every(name => keys.has(name))) {
               loaded.seed(mapping.className, cardId(card), card);
             }
           }

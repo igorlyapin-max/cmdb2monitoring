@@ -52,7 +52,8 @@ require_pattern "driver: syslog" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must use
 require_pattern "syslog-address: \\$\\{SYSLOG_ADDRESS:\\?set SYSLOG_ADDRESS" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must require an explicit syslog address."
 require_pattern "tag: \"cmdb2monitoring.\\{\\{.Name\\}\\}\"" "$SYSLOG_COMPOSE_FILE" "Syslog overlay must tag service logs."
 [[ "$(grep -Ec '^[[:space:]]+logging: \*syslog_logging$' "$SYSLOG_COMPOSE_FILE")" -eq 7 ]] || fail "Syslog overlay must configure every production service and init job."
-require_file "deploy/dependencies.env.example"
+require_pattern "DEPENDENCIES_ADMIN_TOKEN:\\?" "$COMPOSE_FILE" "Compose must require a dedicated dependency admin token."
+require_pattern "^DEPENDENCIES_ADMIN_TOKEN=$" "$ENV_EXAMPLE_FILE" "Do not ship a usable dependency admin token."
 require_file "deploy/dockerfiles/cmdbdependencies2kafka.Dockerfile"
 require_file "scripts/validate-dependencies-runtime.mjs"
 node --test scripts/dependencies-log-sink.test.mjs
@@ -65,7 +66,7 @@ for ci in .github/workflows/ci.yml .gitlab-ci.yml; do
   require_pattern "npm ci --prefix src/cmdbdependencies2kafka" "$ci" "$ci must install the worker before running tests."
   require_pattern "node:sqlite" "$ci" "$ci must check the Node SQLite runtime."
   require_pattern "scripts/test-configs.sh" "$ci" "$ci must run repository tests."
-  require_pattern "scripts/validate-dependencies-runtime.mjs" "$ci" "$ci must validate dependency Compose profiles."
+  require_pattern "scripts/validate-dependencies-runtime.mjs" "$ci" "$ci must validate standard dependency deployment."
   require_pattern "SERVICE=cmdbdependencies2kafka .*scripts/smoke-service-image.sh" "$ci" "$ci must smoke the dependency image."
 done
 require_pattern "/ready" "$COMPOSE_FILE" "Production compose healthchecks must call /ready."
@@ -118,7 +119,9 @@ require_pattern "^CMDB_WEBHOOK_BEARER_TOKEN=REPLACE_" "$ENV_EXAMPLE_FILE" "Produ
 require_pattern "^ZABBIX_API_TOKEN=REPLACE_" "$ENV_EXAMPLE_FILE" "Production env example must use a safe Zabbix-token placeholder."
 require_pattern "^MONITORING_UI_OUTBOUND_ALLOWED_HOSTS=cmdbuild\.example\.local,zabbix\.example\.local,idp\.example\.local,webhooks\.example\.local$" "$ENV_EXAMPLE_FILE" "Production env example must document the outbound host allowlist and webhook receiver."
 require_pattern "^MONITORING_UI_REDIS_URL=$" "$ENV_EXAMPLE_FILE" "Production env example must not configure an unencrypted Redis URL."
-reject_pattern "(secret|aapm)://" "$ENV_EXAMPLE_FILE" "Production env example must not contain PAM/AAPM secret references in no-PAM mode."
+if ! awk '/^[[:space:]]*#/ { next } tolower($0) ~ /(secret|aapm):\/\// { exit 1 }' "$ENV_EXAMPLE_FILE"; then
+  fail "Production env example must not contain PAM/AAPM secret references in no-PAM mode."
+fi
 
 node - "$PRODUCTION_RULES_STARTER" <<'NODE'
 const { readFileSync } = require('node:fs');

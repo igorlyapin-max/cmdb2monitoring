@@ -32,7 +32,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("host binding resolver reads active additional profile binding", HostBindingResolverReadsAdditionalBinding),
     ("host binding resolver ignores deleted additional profile binding", HostBindingResolverIgnoresDeletedAdditionalBinding),
     ("host binding resolver disabled makes no CMDB call", HostBindingResolverDisabledMakesNoCall),
-    ("host binding resolver falls back on CMDB error", HostBindingResolverFallsBackOnCmdbError),
+    ("CMDB failure blocks update but preserves delete lookup", HostBindingResolverFailsClosedOnUpdate),
+    ("unconfigured or malformed binding lookup blocks creation", HostBindingResolverRejectsUnknownId),
     ("zabbix processing result extracts create hostid", ZabbixProcessingResultExtractsCreateHostId),
     ("zabbix processing result keeps update hostid from request", ZabbixProcessingResultKeepsUpdateHostId),
     ("binding publisher contract renders delete payload", BindingPublisherContractRendersDeletePayload),
@@ -429,9 +430,10 @@ static async Task HostBindingResolverDisabledMakesNoCall()
     AssertEqual(0, handler.Requests.Count, "HTTP call count");
 }
 
-static async Task HostBindingResolverFallsBackOnCmdbError()
+static async Task HostBindingResolverFailsClosedOnUpdate()
 {
     var handler = new FakeHttpMessageHandler();
+    handler.ExpectJson(HttpMethod.Get, "/classes/CIClass/cards/101", _ => { }, "{}", HttpStatusCode.InternalServerError);
     handler.ExpectJson(
         HttpMethod.Get,
         "/classes/CIClass/cards/101",
@@ -440,9 +442,36 @@ static async Task HostBindingResolverFallsBackOnCmdbError()
         HttpStatusCode.InternalServerError);
 
     var resolver = CreateHostBindingResolver(handler);
-    var hostId = await resolver.ResolveHostIdAsync(SourceEvent(), "main", isMainProfile: true, CancellationToken.None);
-
+    try
+    {
+        await resolver.ResolveHostIdAsync(SourceEvent(), "main", true, CancellationToken.None);
+        throw new InvalidOperationException("A failed update lookup must not look like an absent ID.");
+    }
+    catch (HostBindingLookupException ex) when (ex.InnerException is HttpRequestException) { }
+    var hostId = await resolver.ResolveHostIdAsync(SourceEvent() with { EventType = "delete" }, "main", true, CancellationToken.None);
     AssertNull(hostId, "hostId");
+    handler.AssertAllRequestsConsumed();
+}
+
+static async Task HostBindingResolverRejectsUnknownId()
+{
+    var handler = new FakeHttpMessageHandler();
+    var unconfigured = CreateHostBindingResolver(handler, new ConverterCmdbuildOptions());
+    try
+    {
+        await unconfigured.ResolveHostIdAsync(SourceEvent(), "main", true, CancellationToken.None);
+        throw new Exception("Missing CMDBuild configuration was treated as an absent ID.");
+    }
+    catch (HostBindingLookupException ex) when (ex.InnerException is InvalidOperationException) { }
+
+    handler.ExpectJson(HttpMethod.Get, "/classes/CIClass/cards/101", AssertCmdbHeaders,
+        """{"data":{"zabbix_main_hostid":{"id":"701"}}}""");
+    try
+    {
+        await CreateHostBindingResolver(handler).ResolveHostIdAsync(SourceEvent(), "main", true, CancellationToken.None);
+        throw new Exception("An unreadable host ID was treated as absent.");
+    }
+    catch (HostBindingLookupException ex) when (ex.InnerException is JsonException) { }
     handler.AssertAllRequestsConsumed();
 }
 

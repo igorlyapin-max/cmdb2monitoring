@@ -57,8 +57,8 @@ jobs:
 
       - name: Validate production Compose contracts
         run: |
-          docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml config -q
-          SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml -f deploy/compose.logging-syslog.yml config -q
+          DEPENDENCIES_ADMIN_TOKEN=ci-render-only docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml config -q
+          DEPENDENCIES_ADMIN_TOKEN=ci-render-only SYSLOG_ADDRESS=udp://127.0.0.1:514 docker compose --env-file deploy/production.env.example -f deploy/compose.production.yml -f deploy/compose.logging-syslog.yml config -q
           node scripts/validate-dependencies-runtime.mjs
 
       - name: Dependency worker image smoke (isolated, no registry push)

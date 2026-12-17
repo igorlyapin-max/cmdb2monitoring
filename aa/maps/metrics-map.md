@@ -16,7 +16,7 @@ Prometheus выполняет pull-сбор с `GET /metrics` всех backend-�
 
 ### MC-006. Пересчёт зависимостей (M1)
 
-Только для профиля `dependencies` добавить job из `deploy/observability/prometheus/dependencies-scrape.yml`. Prometheus читает `GET http://cmdbdependencies2kafka:8080/metrics` (dev `http://127.0.0.1:5084/metrics`). Ответ HTTP 200, Prometheus text 0.0.4. Период и retention: Требует согласования. Через 3 минуты недоступности цели или отсутствия любой из четырёх серий состояния (M-023, M-042, M-043, M-045) срабатывает `Cmdb2MonitoringDependencyMetricsMissing`. Без scrape target опционального профиля тревоги нет.
+Для штатного сервиса добавить job из `deploy/observability/prometheus/dependencies-scrape.yml`. Prometheus читает `GET http://cmdbdependencies2kafka:8080/metrics` (dev `http://127.0.0.1:5084/metrics`). Ответ HTTP 200, Prometheus text 0.0.4. Период и retention: Требует согласования. Через 3 минуты недоступности цели или отсутствия любой из четырёх серий состояния (M-023, M-042, M-043, M-045) срабатывает `Cmdb2MonitoringDependencyMetricsMissing`. Без настроенной цели сбора тревоги нет. Выключение пересчёта не отключает сбор метрик.
 
 При `dependency_processing_enabled=1` проверяются отсутствие членства в группе 3 минуты, неготовность индекса при активном consumer 5 минут, ошибка отправки в DLQ 1 минуту и возраст активной очереди свыше 300 секунд в течение 5 минут. Согласование и пауза не увеличивают возраст активной очереди. Рост числа неуспешных задач проверяется как изменение gauge за 5 минут. `correlationId`, `recalculationId`, `attemptId`, `requestId` не являются метками.
 
@@ -82,3 +82,7 @@ Prometheus alert rules находятся в `deploy/observability/prometheus/cm
 | M-045 | M1 | cmdbdependencies2kafka | `dependency_dlq_error`, gauge, 0/1 | Нет | Ошибка записи в DLQ сохраняется до успешной публикации | Cmdb2MonitoringDependencyDlqUnavailable | Реализовано |
 | M-046 | M1 | cmdbdependencies2kafka | `dependency_dlq_failures_total`, counter, ошибки | Нет | Неудачные попытки публикации в DLQ | Dependency activity, 5m | Реализовано |
 | M-047 | M1 | cmdbdependencies2kafka | `dependency_retries_total`, counter, попытки | Нет | Повторы чтения входящих событий и ошибки отправки пересчётов | Dependency activity, 5m | Реализовано |
+| M-048 | M1 | cmdbdependencies2kafka | `dependency_manual_retries_total`, counter, задачи | Нет | Ручные повторы ошибочных КЕ, хранится в SQLite | Журнал пересчётов | Реализовано |
+| M-049 | M1 | cmdbdependencies2kafka | `dependency_recalculations_partial`, gauge, задачи | Нет | Ошибки с подтверждённым частичным применением | Журнал пересчётов | Реализовано |
+| M-050 | M1 | cmdbdependencies2kafka | `dependency_pam_failures_total`, counter, запросы | Нет | Ошибки настройки и получения секрета без идентификаторов | Доступ к PAM | Реализовано |
+| M-051 | M1 | cmdbdependencies2kafka | `dependency_log_failures_total`, counter, записи | Нет | Ошибки доставки и пропуски логов Kafka при перегрузке и паузе | Доставка логов | Реализовано |

@@ -8,6 +8,9 @@ public sealed class KafkaInputOptions : KafkaClientOptions
 
     public string GroupId { get; init; } = string.Empty;
 
+    public string MethodHeaderName { get; init; } = "zabbix-method";
+    public string EventTypeHeaderName { get; init; } = "eventType";
+
     public string AutoOffsetReset { get; init; } = "Earliest";
 
     public bool EnableAutoCommit { get; init; }

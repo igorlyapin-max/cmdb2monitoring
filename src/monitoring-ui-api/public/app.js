@@ -10,6 +10,8 @@ import {
   interfaceAddressCompatibilityIssue,
   interfaceAddressTargetForForm,
   isDynamicFromLeafTarget,
+  eventRouteErrors,
+  removeObsoleteProfileOptions,
   nextRulesVersion,
   normalizeRuleName,
   normalizeToken,
@@ -584,7 +586,11 @@ const translations = {
     'eventRoutes.savedNotApplied': 'Правила сохранены, но применение не подтверждено. {details}',
     'eventRoutes.enabled': 'Включено',
     'eventRoutes.deleteConfirm': 'Удаление включается глобально. Событие удаления карточки может удалить соответствующий host в Zabbix. Включить delete?',
-    'eventRoutes.updateRequired': 'Активному профилю с createOnUpdateWhenMissing необходим маршрут update.',
+    'eventRoutes.helpTitle': 'Как события CMDBuild влияют на узлы Zabbix',
+    'eventRoutes.scope': 'Маршруты выбирают входящие события CMDBuild: создание (create), изменение (update) и удаление (delete) карточки. Отключение create не запрещает создание узла при update.',
+    'eventRoutes.onUpdate': 'При update без Host ID система ищет узел по служебному тегу источника, класса, КЕ и профиля. Если совпадений нет, правило назначило шаблон, а имена корректны и свободны, узел создаётся. Переименование существующих узлов регулируется отдельно.',
+    'eventRoutes.binding': 'При одном совпадении узел обновляется и привязка восстанавливается. Если записанный Host ID не найден, поиск завершился ошибкой или совпадений несколько, новый узел не создаётся.',
+    'eventRoutes.example': 'Пример: КЕ уже была в CMDBuild до подключения мониторинга. После добавления IP-адреса изменение карточки может впервые поставить её на мониторинг. Это относится и к пересчёту зависимостей.',
     'eventRoutes.routeRequired': 'Активным профилям нужен хотя бы один маршрут create или update.',
     'eventRoutes.missing': 'Маршрут отсутствует или задан неоднократно. Исправьте JSON правил.',
     'eventRoutes.draftChanged': 'В общем черновике правил есть несохранённые изменения.',
@@ -853,7 +859,6 @@ const translations = {
     'mapping.profileAddressModeIp': 'IP',
     'mapping.profileAddressModeDns': 'DNS',
     'mapping.profileInterfaceProfile': 'Профиль interfaces[]',
-    'mapping.profileCreateOnUpdate': 'Создавать host при update, если он отсутствует',
     'mapping.profileCreate': 'Создать профиль',
     'mapping.profileSave': 'Сохранить профиль',
     'mapping.profileDelete': 'Удалить профиль',
@@ -894,7 +899,6 @@ const translations = {
     'mapping.publish.validationBlocked': 'Правила не применены. Исправьте ошибки и повторите сохранение.',
     'mapping.publish.warningTitle': 'Обнаружены предупреждения. Продолжить публикацию?',
     'mapping.publish.routeRequired': 'Активным профилям нужен включённый маршрут create или update.',
-    'mapping.publish.updateRequired': 'Профилю с createOnUpdateWhenMissing нужен включённый маршрут update.',
     'mapping.confirm.saveIpDnsTitle': 'В rules найдены проблемы связи IP/DNS class attribute field с Zabbix interface structure.',
     'mapping.confirm.saveIpDnsMore': '... еще {count}',
     'mapping.confirm.saveAnyway': 'Сохранить файлы несмотря на ошибки?',
@@ -1187,7 +1191,6 @@ const translations = {
     'tooltip.mappingProfileRecognizedOnly': 'Когда включено, список адресного leaf показывает только поля, распознанные как IP или DNS. Когда выключено, доступны все совместимые leaf/source fields класса; выбранный режим IP/DNS применяется вручную.',
     'tooltip.mappingProfileMode': 'Определяет, будет ли leaf записан как IP с useip=1 или DNS с useip=0.',
     'tooltip.mappingProfileInterfaceProfile': 'Локальный профиль Zabbix interfaces[]: agent, SNMP, IPMI или JMX параметры.',
-    'tooltip.mappingProfileCreateOnUpdate': 'Если объект уже существует в CMDBuild, но Zabbix host для profile еще не создан, update-событие выполнит fallback host.get -> host.create.',
     'tooltip.mappingProfileCreate': 'Создает hostProfiles[] в draft JSON. Zabbix host появится только после публикации rules, reload микросервиса и события CMDBuild.',
     'tooltip.mappingProfileSave': 'Сохраняет изменения выбранного hostProfile и переименовывает точные условия hostProfile в связанных правилах.',
     'tooltip.mappingProfileDelete': 'Удаляет hostProfile из draft JSON вместе с правилами, которые явно ограничены этим hostProfile.',
@@ -1512,7 +1515,11 @@ const translations = {
     'eventRoutes.savedNotApplied': 'Rules were saved, but application was not confirmed. {details}',
     'eventRoutes.enabled': 'Enabled',
     'eventRoutes.deleteConfirm': 'Delete is enabled globally. A card deletion event may delete the corresponding Zabbix host. Enable delete?',
-    'eventRoutes.updateRequired': 'An active profile with createOnUpdateWhenMissing requires the update route.',
+    'eventRoutes.helpTitle': 'How CMDBuild events affect Zabbix hosts',
+    'eventRoutes.scope': 'Routes select incoming CMDBuild card events: create, update and delete. Disabling create does not prevent host creation on update.',
+    'eventRoutes.onUpdate': 'On update without a Host ID, the system looks up the source, class, CI and profile identity tag. If there is no match, a template rule matches and both names are valid and available, it creates a host. Renaming existing hosts is a separate setting.',
+    'eventRoutes.binding': 'One match updates the host and restores the binding. A missing stored Host ID target, a lookup error or multiple matches prevent creation.',
+    'eventRoutes.example': 'Example: a CI already existed before monitoring started. Adding an IP address can enroll it on its first update. This also applies to dependency recalculations.',
     'eventRoutes.routeRequired': 'Active profiles require at least one create or update route.',
     'eventRoutes.missing': 'The route is missing or duplicated. Correct the rules JSON.',
     'eventRoutes.draftChanged': 'The shared rules draft contains unsaved changes.',
@@ -1780,7 +1787,6 @@ const translations = {
     'mapping.profileAddressModeIp': 'IP',
     'mapping.profileAddressModeDns': 'DNS',
     'mapping.profileInterfaceProfile': 'interfaces[] profile',
-    'mapping.profileCreateOnUpdate': 'Create host on update when it is missing',
     'mapping.profileCreate': 'Create profile',
     'mapping.profileSave': 'Save profile',
     'mapping.profileDelete': 'Delete profile',
@@ -1821,7 +1827,6 @@ const translations = {
     'mapping.publish.validationBlocked': 'Rules were not applied. Fix the errors and retry saving.',
     'mapping.publish.warningTitle': 'Warnings were found. Continue publication?',
     'mapping.publish.routeRequired': 'Active profiles require an enabled create or update route.',
-    'mapping.publish.updateRequired': 'A profile with createOnUpdateWhenMissing requires an enabled update route.',
     'mapping.confirm.saveIpDnsTitle': 'Rules contain IP/DNS class attribute field links with Zabbix interface structure problems.',
     'mapping.confirm.saveIpDnsMore': '... {count} more',
     'mapping.confirm.saveAnyway': 'Save files despite the errors?',
@@ -2114,7 +2119,6 @@ const translations = {
     'tooltip.mappingProfileRecognizedOnly': 'When enabled, the address leaf list shows only fields recognized as IP or DNS. When disabled, all compatible class leaf/source fields are available; the selected IP/DNS mode is applied manually.',
     'tooltip.mappingProfileMode': 'Defines whether the leaf is sent as IP with useip=1 or DNS with useip=0.',
     'tooltip.mappingProfileInterfaceProfile': 'Local Zabbix interfaces[] profile: agent, SNMP, IPMI, or JMX parameters.',
-    'tooltip.mappingProfileCreateOnUpdate': 'If the CMDBuild object already exists but the Zabbix host for this profile is missing, update events run fallback host.get -> host.create.',
     'tooltip.mappingProfileCreate': 'Creates hostProfiles[] in draft JSON. The Zabbix host appears only after rules publication, microservice reload, and a CMDBuild event.',
     'tooltip.mappingProfileSave': 'Saves the selected hostProfile and renames exact hostProfile conditions in scoped rules.',
     'tooltip.mappingProfileDelete': 'Deletes the hostProfile from draft JSON together with rules explicitly scoped to that hostProfile.',
@@ -2859,7 +2863,6 @@ function bindForms() {
     updateMappingProfilesPanel();
   });
   $('#mappingProfileInterfaceProfile')?.addEventListener('change', updateMappingProfilesPanel);
-  $('#mappingProfileCreateOnUpdate')?.addEventListener('change', updateMappingProfilesPanel);
   for (const id of ['mappingHostNamingEnabled', 'mappingHostNamingSame', 'mappingHostNamingHost', 'mappingHostNamingVisible']) {
     $(`#${id}`).addEventListener('input', updateMappingProfileControls);
   }
@@ -3677,6 +3680,7 @@ function rulesSourceModeLabel(rulesDocument) {
 
 function rulesWithNextRulesVersionForSave(rules) {
   const next = cloneJson(rules);
+  removeObsoleteProfileOptions(next);
   next.rulesVersion = nextRulesVersion(next.rulesVersion, next.name);
   return next;
 }
@@ -4820,7 +4824,8 @@ function renderEventRoutes() {
     const methodCell = document.createElement('td');
     const controlCell = document.createElement('td');
     eventCell.textContent = t(`eventRoutes.${route.eventType}`);
-    methodCell.textContent = route.method || '-';
+    methodCell.textContent = route.eventType === 'update' && route.method === 'host.update'
+      ? 'host.update / host.create' : route.method || '-';
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
     checkbox.checked = route.enabled;
@@ -4866,8 +4871,7 @@ function changeEventRoute(eventType, enabled) {
   const activeProfiles = (rules.hostProfiles ?? []).filter(profile => profile.enabled !== false);
   const routeEnabled = name => (rules.eventRoutingRules ?? []).some(route => String(route.eventType ?? '').toLowerCase() === name && route.publish !== false);
   let error = '';
-  if (activeProfiles.some(profile => profile.createOnUpdateWhenMissing) && !routeEnabled('update')) error = t('eventRoutes.updateRequired');
-  else if (activeProfiles.length && !routeEnabled('create') && !routeEnabled('update')) error = t('eventRoutes.routeRequired');
+  if (activeProfiles.length && !routeEnabled('create') && !routeEnabled('update')) error = t('eventRoutes.routeRequired');
   if (error) {
     setActionStatus($('#eventRoutesStatus'), error, 'warning');
     renderEventRoutes();
@@ -4910,17 +4914,24 @@ async function publishSharedRules(statusSelector) {
   return result;
 }
 
-async function loadCmdbuildWebhooks() {
+async function readCmdbuildWebhookSnapshot() {
   const result = await api('/api/cmdbuild/webhooks');
-  state.webhooksCurrent = (result.items ?? []).filter(hook => !isDependencyWebhook(hook));
+  // Planning needs all occupied codes, but lifecycle rows must never expose related hooks.
+  state.webhooksSnapshot = result.items ?? [];
+  state.webhooksCurrent = state.webhooksSnapshot.filter(hook => !isDependencyWebhook(hook));
+  state.webhooksLoaded = true;
+  setSessionIndicator('webhooks', 'loaded', 'sessionTraffic.loaded');
+  return result;
+}
+
+async function loadCmdbuildWebhooks() {
+  const result = await readCmdbuildWebhookSnapshot();
   state.webhooksOperations = [];
   state.webhooksRequirements = [];
   state.webhooksHistory = [];
   state.webhooksHistoryIndex = -1;
   state.webhooksSelectedIndex = -1;
   state.webhooksDetailRow = { kind: '', index: -1 };
-  state.webhooksLoaded = true;
-  setSessionIndicator('webhooks', 'loaded', 'sessionTraffic.loaded');
   renderWebhooks(tf('webhooks.statusLoaded', { count: state.webhooksCurrent.length }));
   return result;
 }
@@ -4934,23 +4945,26 @@ async function analyzeCmdbuildWebhooks() {
     saved.source === 'active' ? 'sessionTraffic.readActive' : saved.source === 'git' ? 'sessionTraffic.readGit' : 'sessionTraffic.readDisk',
     rulesVersionLabel(saved)
   );
-  if (!state.webhooksLoaded) {
-    const result = await api('/api/cmdbuild/webhooks');
-    state.webhooksCurrent = (result.items ?? []).filter(hook => !isDependencyWebhook(hook));
-    state.webhooksLoaded = true;
-    setSessionIndicator('webhooks', 'loaded', 'sessionTraffic.loaded');
-  }
+  if (!state.webhooksLoaded) await readCmdbuildWebhookSnapshot();
   state.webhooksCmdbuildCatalog = await api('/api/cmdbuild/catalog');
 
   state.webhooksRequirements = buildWebhookRequirements(
     saved.content ?? {},
     state.webhooksCmdbuildCatalog ?? {}
   );
-  const operations = buildCmdbuildWebhookOperations(
-    saved.content ?? {},
-    state.webhooksCmdbuildCatalog ?? {},
-    state.webhooksCurrent
-  );
+  let operations;
+  try {
+    operations = buildCmdbuildWebhookOperations(
+      saved.content ?? {},
+      state.webhooksCmdbuildCatalog ?? {},
+      state.webhooksSnapshot
+    );
+  } catch (error) {
+    if (error.message !== 'dependency_code_conflict') throw error;
+    clearCmdbuildWebhookPlan();
+    state.webhooksLoaded = false;
+    throw new Error(t('dep.collision'));
+  }
   initializeWebhooksHistory(operations);
   renderWebhooks(tf('webhooks.statusAnalyzed', { count: operations.length }));
   return operations;
@@ -8301,8 +8315,7 @@ function mappingProfileFormValues() {
     suggestedName,
     profileName,
     mode,
-    interfaceProfileRef,
-    createOnUpdateWhenMissing: !$('#mappingHostNamingEnabled').checked && $('#mappingProfileCreateOnUpdate')?.checked !== false
+    interfaceProfileRef
   };
 }
 
@@ -8316,8 +8329,6 @@ function mappingHostNamingAttributes(className) {
 function renderMappingHostNaming() {
   const enabled = $('#mappingHostNamingEnabled');
   enabled.disabled = !selectedMappingHostProfile() || Boolean(selectedMappingHostProfile()?.hostNaming);
-  $('#mappingProfileCreateOnUpdate').disabled = enabled.checked;
-  if (enabled.checked) $('#mappingProfileCreateOnUpdate').checked = false;
   $('#mappingHostNamingFields').classList.toggle('hidden', !enabled.checked);
   $('#mappingHostNamingVisibleField').classList.toggle('hidden', $('#mappingHostNamingSame').checked);
 }
@@ -8688,9 +8699,6 @@ function loadMappingHostProfileIntoForm(profileName) {
     $('#mappingProfileMode').dataset.userTouched = '1';
   }
   populateMappingProfileInterfaceProfiles({ selectedValue: item.interfaceProfileRef || item.interfaceRef || profile.interfaceProfileRef || profile.interfaceRef || 'agent' });
-  if ($('#mappingProfileCreateOnUpdate')) {
-    $('#mappingProfileCreateOnUpdate').checked = profile.createOnUpdateWhenMissing !== false;
-  }
   state.mappingProfileSelectedName = profile.name || '';
   renderProfileStrategies(true);
   renderMappingProfilesList();
@@ -8709,7 +8717,7 @@ function createMappingHostProfile() {
 
   const rules = cloneJson(state.mappingDraftRules);
   const values = validation.values;
-  if (!ensureProfileEventRoutes(rules, values.createOnUpdateWhenMissing)) {
+  if (!ensureProfileEventRoutes(rules)) {
     return;
   }
   ensureMappingEditorClass(rules, values.className);
@@ -8727,8 +8735,7 @@ function createMappingHostProfile() {
       forceAdditional: values.kind === 'additional',
       profileName: values.profileName,
       hostNaming,
-      interfaceProfileRef: values.interfaceProfileRef,
-      createOnUpdateWhenMissing: values.createOnUpdateWhenMissing
+      interfaceProfileRef: values.interfaceProfileRef
     });
   if (!result.created) {
     setMappingProfileStatus(t('mapping.status.profileNotCreated'), 'warning');
@@ -8759,7 +8766,7 @@ function saveMappingHostProfile() {
   }
 
   const values = validation.values;
-  if (rules.hostProfiles[index].enabled !== false && !ensureProfileEventRoutes(rules, values.createOnUpdateWhenMissing)) {
+  if (rules.hostProfiles[index].enabled !== false && !ensureProfileEventRoutes(rules)) {
     return;
   }
   ensureMappingEditorClass(rules, values.className);
@@ -8782,12 +8789,12 @@ function saveMappingHostProfile() {
   loadMappingHostProfileIntoForm(values.profileName);
 }
 
-function ensureProfileEventRoutes(rules, requiresUpdate) {
+function ensureProfileEventRoutes(rules) {
   const routes = rules.eventRoutingRules ?? [];
   const create = routes.find(route => String(route.eventType ?? '').toLowerCase() === 'create');
   const update = routes.find(route => String(route.eventType ?? '').toLowerCase() === 'update');
   const enabled = route => Boolean(route && route.publish !== false);
-  if ((enabled(create) || enabled(update)) && (!requiresUpdate || enabled(update))) return true;
+  if (enabled(create) || enabled(update)) return true;
   if (!create || !update) {
     setMappingProfileStatus(t('mapping.routes.missing'), 'warning');
     return false;
@@ -8854,9 +8861,6 @@ function resetMappingProfileForm(options = {}) {
   if ($('#mappingProfileInterfaceProfile')) {
     $('#mappingProfileInterfaceProfile').value = 'agent';
   }
-  if ($('#mappingProfileCreateOnUpdate')) {
-    $('#mappingProfileCreateOnUpdate').checked = true;
-  }
   syncMappingProfileKindDefault();
   updateMappingProfilesPanel();
   updateMappingEditorFormState();
@@ -8891,7 +8895,6 @@ function buildUpdatedHostProfile(existing, values) {
   if (values.hostNaming) profile.hostNaming = values.hostNaming;
   profile.name = values.profileName;
   profile.isMainProfile = values.kind !== 'additional';
-  profile.createOnUpdateWhenMissing = values.createOnUpdateWhenMissing;
   const currentInterfaces = Array.isArray(profile.interfaces) ? profile.interfaces : [];
   const first = cloneJson(currentInterfaces[0] ?? {});
   const previousField = first.valueField || profile.valueField || '';
@@ -10933,10 +10936,11 @@ function shortSha256(value) {
 function showRulesPublicationErrors(validation) {
   const translations = {
     'Active hostProfiles require a publish-enabled create or update event route.': t('mapping.publish.routeRequired'),
-    'A hostProfile with createOnUpdateWhenMissing requires a publish-enabled update event route.': t('mapping.publish.updateRequired')
   };
   const errors = Array.isArray(validation?.errors) ? validation.errors : [];
-  const details = errors.map(error => translations[error] ?? String(error));
+  const english = eventRouteErrors(state.mappingDraftRules ?? {});
+  const localized = eventRouteErrors(state.mappingDraftRules ?? {}, state.language);
+  const details = errors.map(error => translations[error] ?? localized[english.indexOf(error)] ?? String(error));
   const message = [t('mapping.publish.validationBlocked'), ...details.map(error => `- ${error}`)].join('\n');
   setActionStatus($('#mappingActionStatus'), message, 'error');
   setMappingEditorStatusForDraft(message);
@@ -11167,13 +11171,10 @@ function validateMappingDraftBeforeSave(rules, cmdbuildCatalog) {
   const createUpdateRoutes = (rules.eventRoutingRules ?? [])
     .filter(route => route.publish !== false)
     .filter(route => ['create', 'update'].includes(String(route.eventType ?? '').toLowerCase()));
-  if ((rules.hostProfiles ?? []).length > 0 && createUpdateRoutes.length === 0) {
+  if ((rules.hostProfiles ?? []).some(profile => profile.enabled !== false) && createUpdateRoutes.length === 0) {
     issues.push('Активные hostProfiles не имеют publish-enabled маршрута create или update; события будут пропущены с event_type_not_configured.');
   }
-  if ((rules.hostProfiles ?? []).some(profile => profile.createOnUpdateWhenMissing)
-    && !createUpdateRoutes.some(route => String(route.eventType ?? '').toLowerCase() === 'update')) {
-    issues.push('hostProfile с createOnUpdateWhenMissing требует publish-enabled маршрута update.');
-  }
+  issues.push(...eventRouteErrors(rules, state.language));
   for (const route of createUpdateRoutes) {
     const required = route.requiredFields ?? [];
     if (!required.some(field => ['interfaceaddress', 'ipaddress', 'dnsname'].includes(normalizeToken(field)))) {
@@ -12781,7 +12782,7 @@ function eventRoutingHelp(rule) {
 }
 
 function hostProfileHelp(profile) {
-  return `Host profile "${profile.name || 'default'}" задает один выходной Zabbix host для подходящего CMDB object. Несколько profiles создают несколько Kafka messages и несколько Zabbix hosts. Profile с условием по пустому адресу на create/update не публикуется. Если адрес появился только на update и profile включает createOnUpdateWhenMissing, поток делает host.get, затем host.update для найденного host или host.create для отсутствующего host. Очистка поля не удаляет Zabbix host автоматически: по объекту мониторинга нужно принять отдельное решение. Поля hostNameTemplate/visibleNameTemplate можно менять в rules; сами CMDB attributes должны уже приходить в webhook.`;
+  return `Host profile "${profile.name || 'default'}" задает один выходной Zabbix host для подходящего CMDB object. Несколько profiles создают несколько Kafka messages и несколько Zabbix hosts. Profile с условием по пустому адресу на create/update не публикуется. Если адрес появился только на update, поток делает host.get, затем host.update для найденного host или host.create при отсутствии привязки и совпадений по служебному тегу, если имена свободны. Очистка поля не удаляет Zabbix host автоматически: по объекту мониторинга нужно принять отдельное решение. Поля hostNameTemplate/visibleNameTemplate можно менять в rules; сами CMDB attributes должны уже приходить в webhook.`;
 }
 
 function hostProfileInterfaceHelp(profile, item) {
@@ -14706,22 +14707,17 @@ async function buildWebhookArtifactForGitExport(rules) {
     state.webhooksCmdbuildCatalog = await api('/api/cmdbuild/catalog');
     setSessionIndicator('cmdbuildCatalog', 'loaded', 'sessionTraffic.loaded');
   }
-  if (!state.webhooksLoaded) {
-    const result = await api('/api/cmdbuild/webhooks');
-    state.webhooksCurrent = (result.items ?? []).filter(hook => !isDependencyWebhook(hook));
-    state.webhooksLoaded = true;
-    setSessionIndicator('webhooks', 'loaded', 'sessionTraffic.loaded');
-  }
+  if (!state.webhooksLoaded) await readCmdbuildWebhookSnapshot();
 
   const desired = buildDesiredCmdbuildWebhooks(
     rules,
     state.webhooksCmdbuildCatalog ?? {},
-    state.webhooksCurrent ?? []
+    state.webhooksSnapshot
   );
   const operations = buildCmdbuildWebhookOperations(
     rules,
     state.webhooksCmdbuildCatalog ?? {},
-    state.webhooksCurrent ?? []
+    state.webhooksSnapshot
   ).map(operation => ({
     action: operation.action,
     selected: operation.selected,
@@ -15256,7 +15252,6 @@ function applyHelpText() {
     '#mappingProfileRecognizedOnly': 'tooltip.mappingProfileRecognizedOnly',
     '#mappingProfileMode': 'tooltip.mappingProfileMode',
     '#mappingProfileInterfaceProfile': 'tooltip.mappingProfileInterfaceProfile',
-    '#mappingProfileCreateOnUpdate': 'tooltip.mappingProfileCreateOnUpdate',
     '#mappingProfileCreate': 'tooltip.mappingProfileCreate',
     '#mappingProfileSave': 'tooltip.mappingProfileSave',
     '#mappingProfileDelete': 'tooltip.mappingProfileDelete',

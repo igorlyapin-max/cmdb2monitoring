@@ -1,0 +1,36 @@
+openapi: 3.0.3
+info:
+  title: Indeed PAM AAPM, поднабор клиента cmdbdependencies2kafka
+  version: 1.0.0
+  description: HTTPS относительно PAMURL. Тайм-аут 10 секунд. Редиректы запрещены. Не журналировать URL, заголовки и тело.
+paths:
+  /sc_aapm_ui/rest/aapm/password:
+    get:
+      summary: Получить значение для активного подключения
+      x-information-flow: OAPI13
+      security:
+        - applicationToken: []
+        - applicationBasic: []
+      parameters:
+        - { in: query, name: sapmaccountpath, required: true, schema: { type: string } }
+        - { in: query, name: sapmaccountname, required: true, schema: { type: string } }
+        - { in: query, name: responsetype, required: true, schema: { type: string, enum: [json] } }
+      responses:
+        '200':
+          description: Секрет только в памяти приложения.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  password: { type: string, minLength: 1 }
+                  Password: { type: string, minLength: 1 }
+                anyOf:
+                  - required: [password]
+                  - required: [Password]
+        default:
+          description: Клиент возвращает безопасный код pam_unavailable.
+components:
+  securitySchemes:
+    applicationToken: { type: apiKey, in: query, name: token }
+    applicationBasic: { type: http, scheme: basic }

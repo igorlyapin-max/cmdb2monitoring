@@ -26,6 +26,8 @@ export function metrics(engine) {
     queue_paused:index.paused,queue_waiting:index.waiting,dlq_depth:index.dead,
     consumer_ready:Number(index.consumerReady),processing_enabled:Number(engine.settings.enabled),
     dlq_error:Number(Boolean(index.dlqError)),dlq_failures_total:c.dlqFailures,retries_total:c.retries,
+    manual_retries_total:engine.store.meta('manualRetries',0),recalculations_partial:index.partial,
+    pam_failures_total:engine.deliveryCounters?.pamFailures ?? 0,log_failures_total:engine.deliveryCounters?.logFailures ?? 0,
     queue_oldest_age_seconds:age(index.oldest),recalculations_total:c.runs,
     recalculation_duration_seconds_sum:c.duration,recalculation_duration_seconds_count:c.runs,
     bulk_pending:index.pending,recalculations_failed:index.failed,inbox_depth:index.inbox,kafka_lag:index.lag
@@ -58,7 +60,7 @@ export function createApi(engine,env) {
       if (!token || !timingSafeEqual(hash(req.headers.authorization || ''),hash('Bearer '+token)))
         return json(401,{error:'unauthorized'});
       if (req.method==='GET' && path==='/admin/status') return json(200,engine.status());
-      const journal = path.match(/^\/admin\/operations(?:\/([a-f0-9-]{36}))?$/);
+      const journal = path.match(/^\/admin\/operations(?:\/([^/]*))?$/);
       if (req.method==='GET' && journal) {
         const limit = Number(searchParams.get('limit') ?? 50);
         const offset = Number(searchParams.get('offset') ?? 0);
@@ -66,16 +68,18 @@ export function createApi(engine,env) {
           invalid('Некорректные параметры страницы');
         return json(200,engine.store.journal(journal[1],limit,offset,engine.clock()));
       }
-      const action = path.match(/^\/admin\/operations\/([a-f0-9-]{36})\/(start|pause|resume|cancel|retry)$/);
+      const action = path.match(/^\/admin\/operations\/([^/]*)\/([^/]*)$/);
       if (req.method==='PUT' && path==='/admin/settings') engine.configure(await body(req));
       else if (req.method==='PUT' && path==='/admin/decisions') engine.decide((await body(req))?.decisions);
       else if (req.method==='POST' && ['/admin/sync','/admin/rebuild'].includes(path)) engine.request(path.split('/').pop());
       else if (req.method==='POST' && action) engine.store.action(action[1],action[2],engine.clock());
+      else if (req.method==='POST' && journal) invalid('Не указано действие операции');
       else return json(404,{error:'not_found'});
       engine.log('Info','admin_operation',{operation:action?.[2] || path.split('/').pop(),operationId:action?.[1]});
       json(200,{ok:true});
     } catch (error) {
       if (error.status===400) return json(400,{error:'invalid_request',message:error.message});
+      if (error.status===409) return json(409,{error:'stale_operation',message:error.message});
       engine.log('Error','admin_operation_failed');
       json(500,{error:'operation_failed'});
     }

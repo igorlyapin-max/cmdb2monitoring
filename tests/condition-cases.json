@@ -61,7 +61,7 @@
   {"expression":{"operator":"ipv4In","field":"Left","value":"${Base}.0/2${Digit}"},"fields":{"Left":"10.0.0.1","Base":"10.0.0","Digit":"4"},"expected":true},
   {"expression":{"operator":"ipv4In","field":"Left","value":"${List}"},"fields":{"Left":"10.0.0.1","List":"10.0.0.1,10.0.0.2"},"expected":true},
   {
-    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Server.Net"}}},
+    "rules":{"eventRoutingRules":[{"eventType":"create","publish":true,"method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],"t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},"source":{"fields":{"net":{"cmdbPath":"Server.Net"}}},
       "hostProfiles":[{"name":"main","when":{"expression":{"operator":"any","items":[
         {"operator":"equals","field":"className","value":"Server"},
         {"operator":"ipv4In","field":"ip","value":"${net}"}
@@ -69,7 +69,7 @@
     "error":"cannot derive exactly one CMDBuild class"
   },
   {
-    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Server.Net"}}},
+    "rules":{"eventRoutingRules":[{"eventType":"create","publish":true,"method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],"t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},"source":{"fields":{"net":{"cmdbPath":"Server.Net"}}},
       "hostProfiles":[{"name":"main","when":{"expression":{"operator":" all ","items":[
         {"operator":" regex ","field":"className","pattern":"(?i)^Server$"},
         {"operator":" ipv4In ","field":"ip","value":"${net|Code}"}
@@ -77,7 +77,7 @@
     "error":null
   },
   {
-    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],
+    "rules":{"eventRoutingRules":[{"eventType":"create","publish":true,"method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],"t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},
       "hostProfiles":[{"name":"main","when":{"expression":{"operator":"all","items":[
         {"operator":"equals","field":"className","value":"Server"},
         {"operator":"not","items":[{"operator":" regex ","field":"label","pattern":"^${Code|Typo}$"}]}
@@ -85,7 +85,7 @@
     "error":"unknown source field 'Typo'"
   },
   {
-    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
+    "rules":{"eventRoutingRules":[{"eventType":"create","publish":true,"method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],"t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
       "hostProfiles":[{"name":"main","when":{"expression":{"operator":"all","items":[
         {"operator":"equals","field":"className","value":"Server"},
         {"operator":" ipv4In ","field":"ip","value":"${net}"}
@@ -93,13 +93,13 @@
     "error":"field 'net' belongs to CMDBuild class 'Router'"
   },
   {
-    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
+    "rules":{"eventRoutingRules":[{"eventType":"create","publish":true,"method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],"t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
       "hostProfiles":[{"name":"main","when":{"expression":{"operator":"equals","field":"className","value":"Server"}},
         "interfaces":[{"when":{"expression":{"operator":"equals","field":"label","value":"${net}"}}}]}]},
     "error":"hostProfiles[0].interfaces[0] field 'net' belongs to CMDBuild class 'Router'"
   },
   {
-    "rules":{"eventRoutingRules":[{"eventType":"update","publish":true}],"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
+    "rules":{"eventRoutingRules":[{"eventType":"create","publish":true,"method":"host.create","templateName":"hostCreateJsonRpcRequestLines"}],"t4Templates":{"hostCreateJsonRpcRequestLines":["standard"]},"source":{"fields":{"net":{"cmdbPath":"Router.Net"}}},
       "hostProfiles":[{"name":"main","when":{"expression":{"operator":"equals","field":"className","value":"Server"}}}],
       "templateSelectionRules":[{"when":{"expression":{"operator":"all","items":[
         {"operator":" equals ","field":"hostProfile","value":"main"},

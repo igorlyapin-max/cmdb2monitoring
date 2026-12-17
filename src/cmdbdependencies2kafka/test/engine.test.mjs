@@ -15,6 +15,14 @@ const related = {className:'IP',id:'44',eventType:'update',triggerType:'related'
 const projection = (id='1',hash='a',linked=true)=>({className:'CI',id,hash,payload:{code:'host'+id},
   edges:linked?[{className:'IP',id:'44',path:'CI.IP.Code',hash}]:[]});
 
+function manifest({recalculationId},published,reasons=[]) {
+  return {recalculationId,attemptId:randomUUID(),requestIds:Array.from({length:published},()=>randomUUID()),
+    published,skipped:reasons.length,reasons};
+}
+function receipt({recalculationId,attemptId,requestIds},index,success=true) {
+  return {recalculationId,attemptId,requestId:requestIds[index],success};
+}
+
 function fixture(t) {
   let now=1700000000000;
   const db = new Store(':memory:');
@@ -60,7 +68,8 @@ test('default off, discovery only, changed paths require explicit new decision, 
   engine.request('rebuild');
   await advance();
   assert.equal(db.candidates()[0].status,'changed');
-  assert.throws(()=>engine.decide([old]));
+  assert.throws(()=>engine.decide([old]),{status:409});
+  assert.throws(()=>engine.decide([{...old,enabled:1}]),{status:400});
   assert.match(metrics(engine),/dependency_cycles_total 1/);
   plan.candidates=[];
   engine.request('sync');
@@ -91,7 +100,7 @@ test('stable Kafka handoff, debounce, no recursive triggers, multi-profile resul
   const attemptId=randomUUID(), requestIds=[randomUUID(),randomUUID()];
   const a={recalculationId,attemptId,requestId:requestIds[0],success:true,hostProfile:'A'};
   engine.receive('result','r1',a);
-  engine.receive('summary','s',{recalculationId,attemptId,requestIds,published:2,skipped:0});
+  engine.receive('summary','s',{recalculationId,attemptId,requestIds,published:2,skipped:0,reasons:[]});
   engine.receive('result','r1',a);
   assert.equal(operations()[0].status,'converted');
   engine.receive('result','r2',{...a,requestId:requestIds[1],hostProfile:'B'});
@@ -179,7 +188,7 @@ test('manual retry after writer failure must bypass the already published hash',
   await advance(5000);
   const {recalculationId} = sent[0];
   const attemptId=randomUUID(), requestId=randomUUID();
-  engine.receive('summary','1',{recalculationId,attemptId,requestIds:[requestId],published:1,skipped:0});
+  engine.receive('summary','1',{recalculationId,attemptId,requestIds:[requestId],published:1,skipped:0,reasons:[]});
   engine.receive('result','2',{recalculationId,attemptId,requestId,success:false});
   const op=operations()[0];
   assert.equal(op.status,'failed');
@@ -194,6 +203,7 @@ test('upgrade retains paused tasks and decisions without treating old receipts a
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const file=join(dir,'old.sqlite');
   const old=new DatabaseSync(file);
+  const op=randomUUID(),run=randomUUID();
   old.exec(`PRAGMA journal_mode=WAL;
     CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
     CREATE TABLE ops(id TEXT PRIMARY KEY,time INTEGER,className TEXT,cardId TEXT,eventType TEXT,
@@ -204,19 +214,19 @@ test('upgrade retains paused tasks and decisions without treating old receipts a
     CREATE TABLE outcomes(run TEXT,profile TEXT,result TEXT,PRIMARY KEY(run,profile));
     INSERT INTO meta VALUES('candidates','[{"className":"IP","signature":"key"}]');
     INSERT INTO meta VALUES('decisions','[{"className":"IP","signature":"key","enabled":true}]');
-    INSERT INTO ops VALUES('op',1,'IP','44','update','corr','related_card','paused',NULL);
-    INSERT INTO tasks VALUES('op','CI','1','CI.IP.Code',2,1,'queued',NULL,0,NULL,0);
-    INSERT INTO tasks VALUES('op','CI','2','CI.IP.Code',2,1,'sent',NULL,0,'run',0);
-    INSERT INTO outcomes VALUES('run','profile','{"success":true}');`);
+    INSERT INTO ops VALUES('${op}',1,'IP','44','update','corr','related_card','paused',NULL);
+    INSERT INTO tasks VALUES('${op}','CI','1','CI.IP.Code',2,1,'queued',NULL,0,NULL,0);
+    INSERT INTO tasks VALUES('${op}','CI','2','CI.IP.Code',2,1,'sent',NULL,0,'${run}',0);
+    INSERT INTO outcomes VALUES('${run}','profile','{"success":true}');`);
   old.close();
   const db=new Store(file);
   t.after(()=>db.db.close());
   assert.equal(db.stats().paused,1);
   assert.equal(db.candidates()[0].enabled,true);
   assert.equal(db.claim(50000,1).length,0);
-  db.outcome('run',{published:1,skipped:0,attemptId:randomUUID(),requestIds:[randomUUID()]},true,30000);
-  assert.equal(db.get("SELECT status FROM tasks WHERE run='run'").status,'converted');
-  db.action('op','resume',50000);
+  db.outcome(run,manifest({recalculationId:run},1),true,30000);
+  assert.equal(db.get('SELECT status FROM tasks WHERE run=?',run).status,'converted');
+  db.action(op,'resume',50000);
   assert.equal(db.claim(50000,1)[0].id,'1');
 });
 
@@ -236,6 +246,40 @@ test('interrupted queue and decisions survive reopening WAL database',t=>{
   assert.equal(db.candidates()[0].enabled,true);
   assert.equal(db.claim(30000,1).length,1);
   db.db.close();
+});
+
+test('WAL preserves a partial conversion, failed receipts and the manual retry counter',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'dependency-receipts-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'index.sqlite');
+  let db=new Store(file);
+  t.after(()=>db.db.close());
+  const id=db.schedule({...related,cardId:'44'},[{c:'CI',id:'1',path:'CI.IP.Code'}],10000);
+  const {run}=db.claim(20000,1)[0];
+  const summary=manifest({recalculationId:run},2,['no_host_profile_matched','event_route_mismatch']);
+  db.outcome(run,summary,true,21000);
+  db.outcome(run,receipt(summary,0),false,22000);
+  db.db.close();
+  db=new Store(file);
+  assert.equal(db.claim(30000,1).length,0);
+  db.outcome(run,receipt(summary,1,false),false,31000);
+  // A previous worker could finish the last delivery without releasing pause.
+  db.run("UPDATE ops SET control='paused' WHERE id=?",id);
+  db.db.close();
+  db=new Store(file);
+  assert.equal(db.journal(null,1,0,32000).items[0].status,'failed');
+  assert.equal(db.get('SELECT finished FROM ops WHERE id=?',id).finished,31000);
+  const task=db.journal(id,1,0,32000).items[0];
+  assert.equal(task.status,'failed');
+  assert.equal(task.partial,true);
+  assert.equal(task.reason,'event_route_mismatch');
+  assert.deepEqual(task.reasons,summary.reasons);
+  db.action(id,'retry',33000);
+  db.db.close();
+  db=new Store(file);
+  assert.equal(db.meta('manualRetries'),1);
+  assert.equal(db.journal(id,1,0,34000).items[0].manualRetries,1);
+  assert.notEqual(db.claim(34000,1)[0].run,run);
 });
 
 test('a continuous series of updates is bounded by maxDelay; a late update gets a new run',async t=>{
@@ -313,7 +357,7 @@ test('manifest rejects orphan successes, unexpected IDs, duplicate IDs and late 
   const {recalculationId}=sent[0];
   const attemptId=randomUUID(),requestId=randomUUID();
   const reply={recalculationId,attemptId,requestId,success:true};
-  const summary={recalculationId,attemptId,requestIds:[requestId],published:1,skipped:0};
+  const summary={recalculationId,attemptId,requestIds:[requestId],published:1,skipped:0,reasons:[]};
   engine.receive('result','a',{...reply,attemptId:randomUUID()});
   engine.receive('result','b',{...reply,requestId:randomUUID()});
   engine.receive('summary','invalid',{...summary,requestIds:[requestId,requestId],published:2});
@@ -326,6 +370,159 @@ test('manifest rejects orphan successes, unexpected IDs, duplicate IDs and late 
   engine.receive('result','late',reply);
   assert.equal(operations()[0].status,'failed');
   assert.equal(db.journal(operations()[0].id,1,0,engine.clock()).items[0].attemptId,attemptId);
+});
+
+test('incomplete or inconsistent reasons cannot bind a manifest before a corrected partial failure',async t=>{
+  const {engine,start,cards,db,advance,sent,operations}=fixture(t);
+  await start();
+  cards.set('1',projection('1','b'));
+  engine.receive('related','ip',related);
+  await advance();
+  await advance(5000);
+  const summary=manifest(sent[0],1,['host_binding_lookup_failed']);
+  const {reasons,...missing}=summary;
+  engine.receive('result','early',receipt(summary,0));
+  for (const invalid of [missing,{...missing,skipped:0},{...summary,reasons:null},{...summary,reasons:[]},
+    {...summary,skipped:0},{...summary,reasons:[...reasons,'no_template_rule_matched']},
+    {...summary,skipped:2,reasons:[...reasons,...reasons]}]) {
+    engine.receive('summary','invalid',invalid);
+    assert.equal(db.get('SELECT count(*) n FROM manifests').n,0);
+    assert.equal(operations()[0].status,'sent');
+  }
+  // The converter de-duplicates equal reasons across skipped profiles.
+  engine.receive('summary','corrected',{...summary,skipped:2});
+  const task=db.journal(operations()[0].id,1,0,engine.clock()).items[0];
+  assert.equal(task.status,'failed');
+  assert.equal(task.partial,true);
+  assert.deepEqual(task.reasons,reasons);
+});
+
+test('malformed UUIDs cannot break handoff or bind a manifest or receipt',async t=>{
+  const {engine,start,cards,db,advance,sent,operations}=fixture(t);
+  await start();
+  cards.set('1',projection('1','b'));
+  engine.receive('related','ip',{...related,correlationId:[randomUUID()]});
+  await advance();
+  await advance(5000);
+  assert.equal(typeof sent[0].correlationId,'string');
+  const summary=manifest(sent[0],1);
+  const reply=receipt(summary,0);
+  for (const value of [[summary.recalculationId],{},'0'.repeat(32),null,123]) {
+    engine.receive('result','r',{...reply,recalculationId:value});
+    engine.receive('summary','s',{...summary,recalculationId:value});
+    engine.receive('summary','s',{...summary,attemptId:value});
+    engine.receive('summary','s',{...summary,requestIds:[value]});
+    engine.receive('result','r',{...reply,requestId:value});
+    engine.receive('result','r',{...reply,attemptId:value});
+  }
+  engine.receive('summary','bad',{...summary,reasons:['unsafe payload']});
+  assert.equal(db.get('SELECT count(*) n FROM receipts').n,0);
+  assert.equal(db.get('SELECT count(*) n FROM manifests').n,0);
+  engine.receive('summary','s',summary);
+  engine.receive('result','r',reply);
+  assert.equal(operations()[0].status,'completed');
+});
+
+test('technical conversion failures are not business skips, including with zero publications',async t=>{
+  const {engine,start,cards,db,advance,sent,operations}=fixture(t);
+  await start();
+  for (const code of ['host_binding_lookup_failed','invalid_host_name','host_name_profile_conflict',
+    'invalid_interface_ip','missing_required_field','event_route_mismatch','monitoring_suppressed',
+    'no_host_profile_matched','no_template_rule_matched','event_type_not_configured']) {
+    cards.set('1',projection('1',code));
+    engine.receive('related',code,related);
+    await advance();
+    await advance(5000);
+    const summary=manifest(sent.at(-1),0,[code]);
+    engine.receive('summary','s',summary);
+    const op=operations()[0];
+    const task=db.journal(op.id,1,0,engine.clock()).items[0];
+    const business=['monitoring_suppressed','no_host_profile_matched','no_template_rule_matched','event_type_not_configured'].includes(code);
+    assert.equal(task.reason,code);
+    assert.deepEqual(task.reasons,[code]);
+    assert.equal(task.partial,false);
+    assert.equal(task.status,business?'skipped':'failed');
+    assert.equal(op.failed,business?0:1);
+  }
+});
+
+test('mixed profiles await the exact manifest; retry re-evaluates only the failed CI',async t=>{
+  const {engine,start,cards,db,advance,sent,operations}=fixture(t);
+  cards.set('2',projection('2'));
+  await start();
+  for (const id of cards.keys()) cards.set(id,projection(id,'b'));
+  engine.receive('related','ip',related);
+  await advance();
+  await advance(5000);
+  const first=manifest(sent.find(event=>event.entityId==='1'),2,
+    ['no_template_rule_matched','host_binding_lookup_failed','invalid_host_name']);
+  const second=manifest(sent.find(event=>event.entityId==='2'),1,['monitoring_suppressed']);
+  engine.receive('result','early',receipt(first,0));
+  engine.receive('summary','first',first);
+  engine.receive('summary','second',second);
+  engine.receive('result','ok',receipt(second,0));
+  const {id}=operations()[0];
+  const tasks=()=>db.journal(id,10,0,engine.clock()).items;
+  assert.deepEqual(tasks().map(task=>task.status),['converted','applied']);
+  assert.equal(tasks()[1].reason,'partial_skip');
+  assert.throws(()=>db.action(id,'retry',engine.clock()),{status:409});
+  engine.receive('result','last',receipt(first,1));
+  assert.deepEqual(tasks()[0].reasons,first.reasons);
+  assert.equal(tasks()[0].reason,'host_binding_lookup_failed');
+  assert.equal(tasks()[0].status,'failed');
+  assert.equal(tasks()[0].partial,true);
+  assert.equal(operations()[0].partial,1);
+  assert.equal(operations()[0].ignored,0);
+  assert.match(metrics(engine),/dependency_recalculations_partial 1\n/);
+  cards.get('1').payload.code='updated';
+  db.action(id,'retry',engine.clock());
+  assert.throws(()=>db.action(id,'retry',engine.clock()),{status:409});
+  await advance(1000);
+  assert.equal(sent.length,3);
+  assert.equal(sent[2].entityId,'1');
+  assert.equal(sent[2].payload.code,'updated');
+  assert.notEqual(sent[2].recalculationId,first.recalculationId);
+  const retry=manifest(sent[2],3);
+  engine.receive('summary','retry',retry);
+  engine.receive('result','old',receipt(first,0));
+  for (const n of [0,1]) engine.receive('result','r'+n,receipt(retry,n));
+  assert.equal(tasks()[0].status,'converted');
+  engine.receive('result','r2',receipt(retry,2));
+  assert.equal(operations()[0].status,'completed');
+  assert.equal(operations()[0].manualRetries,1);
+  assert.deepEqual(tasks().map(task=>task.manualRetries),[1,0]);
+  assert.deepEqual(tasks()[0].reasons,[]);
+  assert.equal(tasks()[1].recalculationId,second.recalculationId);
+  assert.match(metrics(engine),/dependency_recalculations_partial 0\n/);
+  assert.match(metrics(engine),/dependency_manual_retries_total 1\n/);
+});
+
+for (const failure of [false,true]) test('last reply releases pause only on completion, failure='+failure,async t=>{
+  const {engine,start,cards,db,advance,sent,operations}=fixture(t);
+  cards.set('2',projection('2'));
+  await start();
+  for (const id of cards.keys()) cards.set(id,projection(id,'b'));
+  engine.receive('related','ip',related);
+  await advance();
+  await advance(5000);
+  const {id}=operations()[0];
+  const summaries=sent.map(event=>manifest(event,1));
+  for (const summary of summaries) engine.receive('summary','s',summary);
+  engine.receive('result','first',receipt(summaries[0],0,!failure));
+  assert.throws(()=>db.action(id,'retry',engine.clock()),{status:409});
+  assert.equal(db.meta('manualRetries',0),0);
+  db.action(id,'pause',engine.clock());
+  assert.equal(operations()[0].status,'paused');
+  engine.receive('result','last',receipt(summaries[1],0));
+  assert.equal(operations()[0].status,failure?'failed':'completed');
+  assert.equal(operations()[0].control,'queued');
+  assert.throws(()=>db.action(id,'resume',engine.clock()),{status:409});
+  if (failure) {
+    db.action(id,'retry',engine.clock());
+    await advance(1000);
+    assert.equal(sent.length,3);
+    assert.equal(sent[2].entityId,sent[0].entityId);
+  } else assert.throws(()=>db.action(id,'retry',engine.clock()),{status:409});
 });
 
 test('synchronization cannot bypass pause or cancellation; later revision is independent',async t=>{
@@ -414,6 +611,145 @@ test('changing the root code alone must not invalidate an approved edge change',
   assert.equal(sent[0].payload.code,'new-code');
 });
 
+for (const direct of [false,true]) test('disabled edge changes preserve queued work, direct='+direct,async t=>{
+  const {engine,plan,cards,start,advance,sent,operations}=fixture(t);
+  plan.candidates.push({className:'Site',roots:['CI'],paths:['CI.Site.Name']});
+  const [ip]=cards.get('1').edges;
+  const site={className:'Site',id:'55',path:'CI.Site.Name',hash:'old'};
+  cards.get('1').edges.push(site);
+  await start();
+  engine.decide([{...engine.store.candidates()[1],enabled:false}]);
+  await advance();
+  ip.hash='new-ip';
+  engine.receive('related','ip',related);
+  await advance();
+  site.hash='new-site';
+  if (direct) engine.receive('root','ci',{eventType:'update',entityType:'CI',entityId:'1'});
+  await advance(5000);
+  await advance(1000);
+  await advance(901000);
+  assert.equal(sent.length,1);
+  assert.equal(operations().length,1);
+  assert.equal(operations()[0].status,'sent');
+});
+
+for (const phase of ['sent','converted','failed']) test('direct disabled edge edit preserves partial retry from '+phase,async t=>{
+  const {engine,plan,cards,start,advance,sent,operations,db}=fixture(t);
+  plan.candidates.push({className:'Site',roots:['CI'],paths:['CI.Site.Name']});
+  const site={className:'Site',id:'55',path:'CI.Site.Name',hash:'old'};
+  cards.get('1').edges.push(site);
+  await start();
+  engine.decide([{...db.candidates()[1],enabled:false}]);
+  await advance();
+  cards.get('1').edges[0].hash='new-ip';
+  engine.receive('related','ip',related);
+  await advance();
+  await advance(5000);
+  const {id}=operations()[0];
+  const summary=manifest(sent[0],1,['host_binding_lookup_failed']);
+  if (phase!=='sent') engine.receive('summary','s',summary);
+  if (phase==='failed') engine.receive('result','r',receipt(summary,0));
+  assert.equal(operations()[0].status,phase);
+  site.hash='new-site';
+  cards.get('1').payload.code='fresh';
+  engine.receive('root','ci',{eventType:'update',entityType:'CI',entityId:'1'});
+  await advance();
+  await advance(1000);
+  if (phase==='sent') engine.receive('summary','s',summary);
+  if (phase!=='failed') engine.receive('result','r',receipt(summary,0));
+  assert.equal(operations()[0].partial,1);
+  db.action(id,'retry',engine.clock());
+  await advance(1000);
+  assert.equal(operations().length,1);
+  assert.equal(sent.length,2);
+  assert.equal(sent[1].payload.code,'fresh');
+  assert.notEqual(sent[1].recalculationId,summary.recalculationId);
+  assert.equal(operations()[0].status,'sent');
+});
+
+test('retry of a superseded enabled revision preserves the original partial failure',async t=>{
+  const {engine,cards,start,advance,sent,operations,db}=fixture(t);
+  await start();
+  cards.set('1',projection('1','b'));
+  engine.receive('related','ip',related);
+  await advance();
+  await advance(5000);
+  const {id}=operations()[0];
+  const summary=manifest(sent[0],1,['invalid_host_name']);
+  engine.receive('summary','s',summary);
+  engine.receive('result','r',receipt(summary,0));
+  const detail=()=>db.journal(id,1,0,engine.clock()).items[0];
+  const failed=detail();
+  cards.set('1',projection('1','c'));
+  engine.request('sync');
+  await advance();
+  assert.throws(()=>db.action(id,'retry',engine.clock()),{status:409});
+  assert.deepEqual(detail(),failed);
+  assert.equal(db.meta('manualRetries',0),0);
+  await advance(5000);
+  assert.equal(sent.length,2);
+  assert.equal(operations().find(op=>op.id===id).status,'failed');
+});
+
+for (const early of ['receipt','summary','both']) test('late producer timeout cannot rewind an early '+early,async t=>{
+  const {engine,start,cards,advance,transport,operations,sent,db}=fixture(t);
+  engine.configure({attempts:early==='summary'?1:2});
+  await start();
+  cards.set('1',projection('1','b'));
+  engine.receive('related','ip',related);
+  await advance();
+  let summary;
+  transport.send=async event=>{
+    sent.push(event);
+    summary=manifest(event,1);
+    if (early!=='receipt') engine.receive('summary','s',summary);
+    if (early!=='summary') engine.receive('result','r',receipt(summary,0));
+    throw Error('producer timeout');
+  };
+  await advance(5000);
+  assert.equal(operations()[0].status,{receipt:'sent',summary:'converted',both:'completed'}[early]);
+  if (early==='receipt') engine.receive('summary','s',summary);
+  if (early==='summary') engine.receive('result','r',receipt(summary,0));
+  await advance(10000);
+  assert.equal(sent.length,1);
+  assert.equal(operations()[0].status,'completed');
+  assert.equal(db.stats().dead,0);
+  assert.equal(engine.counters.retries,0);
+});
+
+test('writer failure and result timeout count only confirmed successes of the bound attempt',async t=>{
+  const {engine,start,cards,advance,operations,sent,db}=fixture(t);
+  await start();
+  for (const reason of ['host_name_conflict','result_timeout']) {
+    cards.set('1',projection('1',reason));
+    engine.receive('related',reason,related);
+    await advance();
+    await advance(5000);
+    const summary=manifest(sent.at(-1),2);
+    engine.receive('summary','s',summary);
+    engine.receive('result','r',receipt(summary,0));
+    engine.receive('result','orphan',{...receipt(summary,1),attemptId:randomUUID()});
+    assert.equal(operations()[0].status,'converted');
+    if (reason==='result_timeout') await advance(3601000);
+    else engine.receive('result','failed',{...receipt(summary,1,false),errorCode:reason});
+    engine.receive('result','late',receipt(summary,1));
+    const task=db.journal(operations()[0].id,1,0,engine.clock()).items[0];
+    assert.equal(task.status,'failed');
+    assert.equal(task.reason,reason);
+    assert.equal(task.partial,true);
+  }
+});
+
+test('PAM diagnostics expose only the two public error codes',async t=>{
+  const {engine,start,advance}=fixture(t);
+  await start();
+  for (const code of ['pam_config_invalid','pam_unavailable','pam_unavailable_private']) {
+    engine.rules=async()=>{throw Error(code);};
+    await advance(15000);
+    assert.equal(engine.status().index.error,code==='pam_unavailable_private'?'index_sync_failed':code);
+  }
+});
+
 test('summary during send preserves converted status and publication deadline after a long pause',async t=>{
   const {db,engine,start,cards,advance,transport,operations}=fixture(t);
   await start();
@@ -425,7 +761,7 @@ test('summary during send preserves converted status and publication deadline af
   await advance(3700000);
   db.action(id,'resume',engine.clock());
   transport.send=async({recalculationId})=>engine.receive('summary','s',{
-    recalculationId,attemptId:randomUUID(),requestIds:[randomUUID()],published:1,skipped:0});
+    recalculationId,attemptId:randomUUID(),requestIds:[randomUUID()],published:1,skipped:0,reasons:[]});
   await advance();
   await advance(61000);
   assert.equal(operations()[0].status,'converted');
@@ -480,8 +816,8 @@ test('an unavailable DLQ does not stall delivery or invalidate the index',async 
   assert.equal(engine.status().index.dlqError,null);
 });
 
-test('HTTP admin authorization and settings validation; no Kafka downgrade',async t=>{
-  const {engine}=fixture(t);
+test('HTTP admin authorization, settings and stale actions; no Kafka downgrade',async t=>{
+  const {engine,db}=fixture(t);
   const api=createApi(engine,{DEPENDENCIES_ADMIN_TOKEN:'test-secret'});
   api.listen(0,'127.0.0.1');
   t.after(()=>api.close());
@@ -496,6 +832,34 @@ test('HTTP admin authorization and settings validation; no Kafka downgrade',asyn
   assert.equal((await put({rate:0})).status,400);
   assert.equal((await put({rate:4})).status,200);
   assert.equal(engine.settings.rate,4);
+  const op=db.schedule({...related,cardId:'44'},[{c:'CI',id:'1',path:'CI.IP.Code'}],engine.clock());
+  const command=async (path,status)=>{
+    const res=await fetch(url+'/admin/operations/'+path,{method:'POST',headers});
+    assert.equal(res.status,status);
+    const body=await res.json();
+    if (status===409) assert.equal(body.error,'stale_operation');
+    if (status===400) assert.equal(body.error,'invalid_request');
+  };
+  await command('not-a-uuid/start',400);
+  await command('0'.repeat(32)+'/cancel',400);
+  await command(op+'/unknown',400);
+  await command(randomUUID()+'/start',409);
+  await command(op+'/retry',409);
+  await command(op+'/pause',200);
+  await command(op+'/pause',409);
+  await command(op+'/resume',200);
+  const {run}=db.claim(engine.clock()+5000,1)[0];
+  const summary=manifest({recalculationId:run},1,['monitoring_suppressed','invalid_host_name']);
+  db.outcome(run,summary,true,engine.clock());
+  db.outcome(run,receipt(summary,0),false,engine.clock());
+  await command(op+'/cancel',409);
+  const details=await (await fetch(url+'/admin/operations/'+op,{headers})).json();
+  assert.deepEqual(details.items[0].reasons,summary.reasons);
+  assert.equal(details.items[0].partial,true);
+  await command(op+'/retry',200);
+  await command(op+'/retry',409);
+  assert.equal((await fetch(url+'/admin/operations/invalid',{headers})).status,400);
+  assert.equal((await fetch(url+'/admin/operations/'+randomUUID(),{headers})).status,409);
   assert.throws(()=>kafkaConfig({KAFKA_BOOTSTRAP_SERVERS:'broker:9092'}));
   const config=kafkaConfig({KAFKA_BOOTSTRAP_SERVERS:'broker:9092',KAFKA_SASL_MECHANISM:'ScramSha512',
     KAFKA_USERNAME:'u',KAFKA_PASSWORD:'p'});

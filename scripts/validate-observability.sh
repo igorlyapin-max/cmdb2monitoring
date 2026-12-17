@@ -45,7 +45,7 @@ for metric in dependency_index_ready dependency_queue_oldest_age_seconds depende
   require_pattern "$metric" "$ALERTS_FILE" "Missing dependency alert for $metric."
   require_pattern "$metric" "$DASHBOARD_FILE" "Missing dependency dashboard metric $metric."
 done
-require_pattern 'up\{job="cmdbdependencies2kafka"\}' "$ALERTS_FILE" "Optional worker alert must use a configured scrape target."
+require_pattern 'up\{job="cmdbdependencies2kafka"\}' "$ALERTS_FILE" "Dependency worker alert must use a configured scrape target."
 require_pattern "dependency_kafka_lag" "$DASHBOARD_FILE" "Dependency dashboard must show consumer lag."
 
 node --check "$SMOKE_SCRIPT"

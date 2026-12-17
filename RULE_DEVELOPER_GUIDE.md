@@ -69,7 +69,7 @@
 3. Задайте понятное имя profile, например по роли endpoint, а не по временному названию атрибута.
 4. Выберите leaf IP/DNS для дополнительного host.
 5. Выберите Zabbix interface profile.
-6. При необходимости включите `createOnUpdateWhenMissing`, чтобы update мог создать отсутствующий дополнительный host.
+6. Если профиль должен обрабатываться при изменении КЕ, проверьте маршрут `update`. При пустом Host ID и отсутствии совпадения служебного тега узел может быть создан даже с выключенным `create`. Сохранённый, но недоступный ID требует ручной проверки.
 7. Сохраните profile.
 
 Затем назначьте этому profile templates/groups/tags:
@@ -132,10 +132,12 @@ Dynamic target разрешен только для:
 
 ## Update и совместные правки
 
+Для каждого включённого маршрута `create`, `update`, `delete` метод и шаблон должны соответствовать событию: `host.create` + `hostCreateJsonRpcRequestLines`, `host.update` + `hostUpdateJsonRpcRequestLines`, `host.delete` + `hostDeleteJsonRpcRequestLines`. Для `create` нужен `requiresZabbixHostId=false` без резервного поиска, для остальных `true` и `host.get` с `hostGetByHostJsonRpcRequestLines`. Подмена метода после рендеринга или расхождение с метаданными даёт `event_route_mismatch` до изменения Zabbix. Предпросмотр `update` учитывает исключения и шаблоны, но не читает живые привязки: `possibleMethods` перечисляет варианты, а не выполненные операции.
+
 При update/delete host ищется в таком порядке:
-1. explicit `zabbix_hostid` из webhook/source fields;
+1. `zabbixHostIdField` профиля, а если поле не задано, `zabbix_hostid` только для основного профиля;
 2. `zabbix_main_hostid` для основного profile или `ZabbixHostBinding` для дополнительного profile;
-3. fallback `host.get` по technical host name.
+3. При пустом ID: `host.get` по точному значению служебного тега `cmdb2monitoring.identity`. Имя узла не подтверждает принадлежность.
 
 Правила merge:
 - `groups[]`, `templates[]`, `tags[]`, `macros[]`, `inventory` сливаются с текущим состоянием Zabbix host;

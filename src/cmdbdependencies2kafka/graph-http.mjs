@@ -8,17 +8,25 @@ export function segment(value) {
   return encodeURIComponent(text);
 }
 
-export function createReader({ baseUrl, username, password, token, timeoutMs = 10000 }) {
+export function cmdbEndpoint(baseUrl, production = process.env.NODE_ENV?.trim().toLowerCase() === 'production') {
+  if (typeof baseUrl !== 'string' || !/^https?:\/\/[^/\\\s]/i.test(baseUrl)
+      || /[?#]/.test(baseUrl) || !URL.canParse(baseUrl)) return null;
+  const base = new URL(baseUrl);
+  if ((production && base.protocol !== 'https:') || base.username || base.password || !base.hostname || base.port === '0') {
+    return null;
+  }
+  return base;
+}
+
+export function createReader({ baseUrl, credentials, username, password, token, timeoutMs = 10000 }) {
   // Credentials belong to this endpoint only. Never follow a Location or expose an upstream body.
   async function get(path, allowMissing = false) {
-    if (!URL.canParse(baseUrl)) throw new Error('cmdb_invalid_endpoint');
-    const base = new URL(baseUrl);
-    if (!['https:', 'http:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
-      throw new Error('cmdb_invalid_endpoint');
-    }
+    const base = cmdbEndpoint(baseUrl);
+    if (!base) throw new Error('cmdb_invalid_endpoint');
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) {
       throw new Error('cmdb_invalid_timeout');
     }
+    if (credentials && !token && !password) ({username,password,token} = await credentials());
     if (!token && !(username && password)) throw new Error('cmdb_credentials_required');
     const authorization = token ? 'Bearer ' + token : 'Basic ' + Buffer.from(username + ':' + password).toString('base64');
     const signal = AbortSignal.timeout(timeoutMs);

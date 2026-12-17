@@ -70,6 +70,27 @@ test('optional dependency index never replaces a required service or accepts ano
   assert.throws(()=>normalizeHealthEndpoints([...productionEndpoints(),{...extra,Url:'http://localhost:8080/ready'}],options),/Compose DNS/);
 });
 
+test('configured worker stays visible with a custom list and respects production DNS', () => {
+  const target = {};
+  const environmentVariables = {
+    ...productionEnvironment, DEPENDENCIES_URL: 'http://cmdbdependencies2kafka:8080',
+    MONITORING_UI_HEALTH_ENDPOINTS_JSON: JSON.stringify(productionEndpoints())
+  };
+  const apply = () => applyHealthEndpointsConfig(target, {environment:'Production', environmentVariables});
+  apply();
+  assert.deepEqual(target.Services.HealthEndpoints.at(-1), {
+    Name:'cmdbdependencies2kafka', Url:'http://cmdbdependencies2kafka:8080/ready'
+  });
+  environmentVariables.MONITORING_UI_HEALTH_ENDPOINTS_JSON = JSON.stringify([
+    ...productionEndpoints(),target.Services.HealthEndpoints.at(-1)
+  ]);
+  apply();
+  assert.equal(target.Services.HealthEndpoints.length,5);
+  environmentVariables.MONITORING_UI_HEALTH_ENDPOINTS_JSON = JSON.stringify(productionEndpoints());
+  environmentVariables.DEPENDENCIES_URL = 'http://localhost:8080';
+  assert.throws(apply,/Compose DNS/);
+});
+
 test('production rejects incomplete or non-Compose endpoint topology', () => {
   assert.throws(
     () => normalizeHealthEndpoints([], { environment: 'Production' }),

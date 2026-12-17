@@ -50,6 +50,13 @@ async function until(predicate) {
 }
 try {
   await admin.connect();
+  await engine.tick();
+  assert.equal(engine.status().index.state,'disabled');
+  assert.equal(transport.consumer,undefined);
+  engine.configure({enabled:true,debounceSeconds:1});
+  await transport.connect((...args)=>engine.receive(...args));
+  assert.equal(transport.error,'kafka_topic_missing_root');
+  assert.equal((await admin.listTopics()).includes(transport.topics.root),false);
   await admin.createTopics({topics:[...Object.values(transport.topics),transport.dlq].map(topic=>({
     topic,numPartitions:3,replicationFactor:1})),waitForLeaders:true});
   await sender.connect();
@@ -57,9 +64,9 @@ try {
   await reader.subscribe({topic:transport.topics.root,fromBeginning:true});
   const updates=[];
   await reader.run({eachMessage:async({message})=>{updates.push(JSON.parse(message.value.toString()));}});
+  await wait(Math.max(0,transport.nextTry-Date.now())+10);
   await transport.connect((...args)=>engine.receive(...args));
   assert.equal(transport.error,null);
-  engine.configure({enabled:true,debounceSeconds:1});
   await engine.tick();
   engine.decide([{...store.candidates()[0],enabled:true}]);
   await engine.tick();
@@ -72,7 +79,7 @@ try {
   assert.equal(updates[0].payload.IP,address._id);
   const attemptId=randomUUID(),requestId=randomUUID();
   await publish(transport.topics.result,{recalculationId,attemptId:randomUUID(),requestId:randomUUID(),success:true});
-  await publish(transport.topics.summary,{recalculationId,attemptId,requestIds:[requestId],published:1,skipped:0});
+  await publish(transport.topics.summary,{recalculationId,attemptId,requestIds:[requestId],published:1,skipped:0,reasons:[]});
   await until(()=>store.get("SELECT count(*) n FROM tasks WHERE status='converted'").n===1);
   await transport.disconnect();
   assert.equal(engine.status().index.consumerReady,false);

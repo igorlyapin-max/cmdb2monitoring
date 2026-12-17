@@ -125,6 +125,7 @@ await Check("converter: profile identity, enabled casing, class operands and dom
 await Check("converter: reserved payload alias, fallback key and TriggerType data", ConverterRulesChecks.TriggerAliases);
 await Check("converter: Basic and Verbose exclude card values, request URIs and exceptions", DiagnosticChecks.Redaction);
 await Check("converter: only host names in direct and fallback mutations conflict", ConverterRulesChecks.MutationNames);
+await Check("converter: malformed rendered route values are mismatches, not exceptions", ConverterRulesChecks.RenderedRoutes);
 
 await Check("dependency: replay preserves recalculation, isolates attempts and confirmed request IDs", async () =>
 {
@@ -161,6 +162,9 @@ await Check("dependency: replay preserves recalculation, isolates attempts and c
                 && Guid.TryParseExact(id, "D", out var requestId) && ids.Add(requestId), "Attempt/request mismatch");
             Expect(!message.Value.Contains(attempt) && !message.Value.Contains(id), "Request IDs must be header-only");
             var request = new ZabbixRequestReader().Read(message.Key, message.Value);
+            Expect(request.Method == "host.get" && request.FallbackForMethod == "host.update"
+                && request.CreateOnUpdateWhenMissing && request.FallbackCreateParams.GetProperty("host").GetString() == profile + "-7"
+                && request.Identity?.Length == 67, "Recalculation without a binding must allow safe creation for each profile.");
             Expect(message.Key == "7:" + profile && Header(message, "hostProfile") == profile
                 && request.HostProfileName == profile && request.SourceCardId == "7" && request.SourceClass == "Server"
                 && request.CorrelationId == Correlation && request.RecalculationId == Recalculation, "Bad writer contract");

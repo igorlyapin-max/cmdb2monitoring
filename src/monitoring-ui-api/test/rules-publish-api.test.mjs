@@ -290,6 +290,9 @@ test('route publication requires the converter to confirm the saved artifact', a
     rules.rulesVersion = 'same-version';
     rules.selectionStrategies = { templates: 'firstMatch' };
     rules.eventRoutingRules.find(route => route.eventType === 'update').publish = true;
+    rules.hostProfiles = [{ name: 'main', createOnUpdateWhenMissing: false, when: {
+      expression: { operator: 'equals', field: 'className', value: 'Server' }
+    } }];
     const before = await readFile(activeRulesPath);
     for (const [mode, status] of [['reject', 422], ['wrong-hash', 502]]) {
       validationMode = mode;
@@ -333,6 +336,7 @@ test('route publication requires the converter to confirm the saved artifact', a
     assert.equal(retry.body.resolvedPath, activeRulesPath);
     const saved = await readFile(activeRulesPath);
     assert.equal(JSON.parse(saved).eventRoutingRules.find(route => route.eventType === 'update').publish, true);
+    assert.equal(Object.hasOwn(JSON.parse(saved).hostProfiles[0], 'createOnUpdateWhenMissing'), false);
     assert.deepEqual(JSON.parse(saved).selectionStrategies, { templates: 'firstMatch' });
     converterSha = createHash('sha256').update(saved).digest('hex');
     assert.equal(validatedSha, converterSha);
@@ -699,6 +703,11 @@ test('profile dry-run renders firstMatch from the converter interface and publis
   assert.equal(explicit.body.result.inventory[0].value, payload.ipAddress);
 
   await t.test('create keeps only profiles with an effective template', async () => {
+    const invalid = await post('dry-run', {
+      rules: { ...rules, hostProfiles: [{ ...ipProfile, hostNaming: { host: 'bad/name' } }] }, payload
+    });
+    assert.deepEqual(invalid.body.summary, { resultCount: 0, skipReason: 'invalid_host_name' });
+    assert.deepEqual(invalid.body.preview.possibleMethods, []);
     const partial = await post('dry-run', { rules: { ...rules, templateSelectionRules: [rules.templateSelectionRules[0]] }, payload });
     assert.deepEqual(partial.body.summary, { resultCount: 1, skipReason: null });
     assert.equal(partial.body.result.interface.ip, payload.ipAddress);
@@ -715,6 +724,25 @@ test('profile dry-run renders firstMatch from the converter interface and publis
       assert.equal(body.preview.interface.dns, payload.managementDns);
       assert.deepEqual(body.preview.templates, []);
     }
+  });
+  await t.test('update previews per-profile bindings, naming, conflicts and suppression without mutations', async () => {
+    const update = structuredClone(rules);
+    update.eventRoutingRules.find(item => item.eventType === 'update').publish = true;
+    update.hostProfiles[0].isMainProfile = true;
+    update.hostProfiles[1].isMainProfile = false;
+    update.hostProfiles[1].hostNaming = { host: 'asset-${Code}' };
+    const preview = async change => (await post('dry-run', {
+      rules: { ...update, ...change }, payload: { ...payload, eventType: 'update', code: 'web', zabbixHostId: '25' }
+    })).body;
+    const result = await preview({});
+    assert.equal(result.results[0].host, 'asset-web');
+    assert.equal(result.results[0].method, 'host.get');
+    assert.deepEqual(result.results[0].possibleMethods, ['host.update', 'host.create']);
+    assert.deepEqual(result.results[1].possibleMethods, ['host.update']);
+    assert.equal((await preview({ templateConflictRules: [{ whenTemplateIds: ['10564'], removeTemplateIds: ['10564'] }] }))
+      .summary.skipReason, 'no_template_rule_matched');
+    assert.match((await preview({ monitoringSuppressionRules: [{ name: 'offline', when: always }] }))
+      .summary.skipReason, /^monitoring_suppressed:offline:/);
   });
 
   await t.test('create honors suppression priority before template and profile selection', async () => {
@@ -746,6 +774,13 @@ test('profile dry-run renders firstMatch from the converter interface and publis
     [r => { r.hostProfiles[1].interfaces[0].ENABLED = false; }, /ENABLED must be spelled enabled/],
     [r => { r.inventorySelectionRules[0].Enabled = true; }, /Enabled must be spelled enabled/],
     [r => { r.eventRoutingRules[0].Enabled = true; }, /Enabled must be spelled enabled/],
+    [r => { r.eventRoutingRules[0].requiresZabbixHostId = null; }, /requiresZabbixHostId/],
+    [r => Object.assign(r.eventRoutingRules.find(item => item.eventType === 'update'),
+      { publish: true, fallbackMethod: '' }), /host.get fallback/],
+    [r => Object.assign(r.eventRoutingRules.find(item => item.eventType === 'update'),
+      { publish: true, templateName: 'hostDeleteJsonRpcRequestLines' }), /hostUpdateJsonRpcRequestLines/],
+    [r => Object.assign(r.eventRoutingRules.find(item => item.eventType === 'delete'),
+      { publish: true, method: 'host.create' }), /requires host.delete/],
     [r => { r.hostProfiles[1].enabled = 'false'; }, /enabled must be boolean/],
     [r => { r.hostProfiles[1].when.expression = { operator: 'all', items: [condition, foreign] }; }, /field 'otherIp' belongs/],
     [r => { r.hostProfiles[1].interfaces[0].when = { expression: foreign }; }, /interfaces\[0\] field 'otherIp' belongs/],

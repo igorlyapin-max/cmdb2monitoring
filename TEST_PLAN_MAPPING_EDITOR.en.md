@@ -268,8 +268,16 @@ Scenario `UPDATE-MERGE-005`: primary interface IP change.
 1. Create a host with the original `PrimaryIp`.
 2. Change `PrimaryIp` on the CMDBuild card.
 3. Send an update event.
-4. Verify that the host is found by technical host name, not by IP.
+4. Verify that the host is found by Host ID or a single exact identity tag match, not by IP or name.
 5. Verify that the first existing `interfaceid` is used for update and the Zabbix host is not duplicated.
+
+Scenario `UPDATE-CREATE-001`: only `update` enabled.
+
+1. Create a profile with a name pattern and template rule. Verify there is no create-on-update checkbox.
+2. Update a card without an ID or a matching identity tag. Verify one host is created and the binding recorded.
+3. Replay without the ID. Verify the same host is updated by tag without a second creation.
+4. Supply an inaccessible Host ID. Expect `host_binding_not_found`, no writes and the original binding preserved.
+5. Disable `update`, leaving `create` enabled. A card change must not send a Zabbix request.
 
 ## Webhook UI Verification
 
@@ -412,7 +420,8 @@ The `tests/zabbixbindings` package checks the new `Zabbix hostid -> CMDBuild -> 
 - `ZabbixBindingEventReader` parses create/update/delete events, applies defaults, and rejects messages without required fields;
 - `zabbixbindings2cmdbuild` writes or clears `zabbix_main_hostid` for the main profile;
 - `zabbixbindings2cmdbuild` creates or updates `ZabbixHostBinding` cards for additional `hostProfiles[]` by `OwnerClass + OwnerCardId + HostProfile`;
-- the `cmdbkafka2zabbix` resolver reads `zabbix_main_hostid` and active `ZabbixHostBinding`, ignores `BindingStatus=deleted`, and returns `null` on CMDBuild errors so the converter can continue to fallback `host.get`;
+- the `cmdbkafka2zabbix` resolver reads `zabbix_main_hostid` and active `ZabbixHostBinding`, ignores `BindingStatus=deleted`, and blocks `update` on lookup failure (`host_binding_lookup_failed`) while preserving tag lookup for `delete`;
+- Enable `update` only. Combine a profile with no ID and one with a binding read failure. Check `failed`, `partial=true` after one successful reply, persisted reasons on restart and retry of all profiles only for failed CIs. A changed class decision during a batch must stop subsequent webhook deletions. Journal and details refresh on `409`.
 - `zabbixrequests2api` contract tests verify `hostid` extraction from successful create/update results and the binding publisher payload/header contract;
 - the full local run goes through `./scripts/test-configs.sh`, where `tests/zabbixbindings` runs after `tests/cmdbresolver`.
 

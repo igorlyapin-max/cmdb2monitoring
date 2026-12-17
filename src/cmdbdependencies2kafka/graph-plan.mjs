@@ -53,6 +53,12 @@ function applies(node, className, profile) {
   return null;
 }
 
+// Match CmdbSourceFieldResolver.ShouldResolve before following a sourceField dependency.
+function resolutionSource(field) {
+  if (!lower(field.cmdbPath) && !lower(field.resolve?.mode) && lower(field.type) !== 'lookup') return;
+  return field.resolve?.sourceField;
+}
+
 function fieldUsage(rules, root, profiles) {
   const fields = new Map(Object.entries(rules.source?.fields ?? {}).map(([key, field]) => [lower(key), [key, field]]));
   const alternate = new Map();
@@ -149,11 +155,12 @@ function fieldUsage(rules, root, profiles) {
   // Set iteration includes newly reached sourceField dependencies; a cycle terminates naturally.
   for (const name of names) {
     const field = fields.get(name)?.[1];
-    if (enabled(field)) add(field.resolve?.sourceField);
+    if (enabled(field)) add(resolutionSource(field));
   }
   const hostIds = new Set(profiles.map(p => configuredName(p.zabbixHostIdField)).filter(Boolean));
-  return [...names].map(name => fields.get(name)).filter(entry => enabled(entry[1]))
-    .map(([key, field]) => ({ key, field, sourceField: configuredName(field.resolve?.sourceField),
+  // ResolveAsync iterates source.fields in declaration order, not in order of first use.
+  return [...fields.values()].filter(([key, field]) => names.has(lower(key)) && enabled(field))
+    .map(([key, field]) => ({ key, field, sourceField: configuredName(resolutionSource(field)),
       profileHostId: hostIds.has(lower(key)) }));
 }
 
@@ -289,7 +296,8 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
       fields.push({
         key, path, steps, leaf, aliases, payloadKey: sources[0] || key,
         sourceField, technical,
-        first: lower(field.resolve?.collectionMode) === 'first'
+        collectionMode: lower(field.resolve?.collectionMode),
+        collectionSeparator: field.resolve?.collectionSeparator || '; '
       });
       if (technical) continue;
       let parent = root;
@@ -302,7 +310,16 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
         candidates.get(className).roots.add(root);
       }
     }
-    mappings.push({ className: root, fields });
+    const listFields = new Set(['Code', mainHostIdAttribute].filter(name => rootAttributes.has(lower(name))).map(lower));
+    const sourceKeys = new Set(fields.map(field => field.sourceField));
+    for (const field of fields) {
+      field.usedAsSource = sourceKeys.has(lower(field.key));
+      const start = field.steps[0] ?? field.leaf;
+      if (!start.domain && lower(start.name) !== 'id') listFields.add(lower(start.name));
+    }
+    // A root reused as a path target may need additional leaf attributes and lookup companions.
+    const recursive = fields.some(field => field.steps.some(step => step.className === root));
+    mappings.push({ className: root, fields, listFields: recursive ? [] : [...listFields] });
   }
   return {
     roots: roots.sort(), mappings, cycles: findCycles(adjacency),
