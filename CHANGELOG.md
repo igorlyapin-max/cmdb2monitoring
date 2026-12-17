@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 00.00.00.23 - 2026-12-17
+
+### Changed
+
+- Replace the CMDBuild bulk lookup mutation with admin-only manual CI selection and recalculation, independent of automatic indexing. Roll out the converter before enabling manual runs. Existing bindings and retry history are preserved.
+- Pin manual runs to the confirmed rules SHA-256, validate CMDB projections and restore cancelled or interrupted work without blocking other CIs. Manual messages require rulesRevision, entityType and receivedAt.
+- Preserve the authorization draft during navigation, scope environment conflicts to the selected provider and require openid for OIDC ID token groups.
+
+### Security
+
+- Remove tracked CMDBuild development passwords. Provision separate .NET User Secrets or process environment values for the converter and writeback before restarting local services.
+- Update xmldom to 0.8.15, validate Redis records and outbound CMDBuild writes, bound event timers and request arrays. Pin CI actions and check OpenAPI contracts. Both Node images now ship the same loopback-only probe; update Compose and images together.
+
 ## 00.00.00.22 - 2026-12-17
 
 ### Changed

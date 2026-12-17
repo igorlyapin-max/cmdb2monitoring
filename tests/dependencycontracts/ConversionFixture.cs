@@ -20,6 +20,13 @@ static class TestIds
     public const string Recalculation = "d63773c1-f38a-4176-a71e-990e77064737";
 }
 
+sealed class PartialBindings : ICmdbZabbixHostBindingResolver
+{
+    public Task<string?> ResolveHostIdAsync(CmdbSourceEvent source, string profile, bool main, CancellationToken token)
+        => profile == "mgmt" ? throw new HostBindingLookupException(new IOException())
+            : Task.FromResult<string?>(main ? "707" : null);
+}
+
 sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore, IKafkaDeadLetterPublisher
 {
     public RecordingKafka Kafka { get; init; } = new();
@@ -28,6 +35,7 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
     public ProcessingStateDocument? State { get; private set; }
     public string SummaryTopic { get; init; } = "summaries";
     public ConversionRulesDocument Rules { get; init; } = Profiles();
+    public ICmdbZabbixHostBindingResolver Bindings { get; init; } = NullCmdbZabbixHostBindingResolver.Instance;
 
     public static JsonObject Event() => new()
     {
@@ -48,6 +56,7 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
                 new()
                 {
                     EventType = "update", Method = "host.update", TemplateName = "hostUpdateJsonRpcRequestLines",
+                    RequiresZabbixHostId = true,
                     FallbackMethod = "host.get", FallbackTemplateName = "hostGetByHostJsonRpcRequestLines",
                     RequiredFields = ["entityId", "className"]
                 }
@@ -56,7 +65,7 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
                 ? [new() { When = always, Name = "private-rule", Reason = "confidential wording" }] : [],
             HostProfiles = new[] { "main", "mgmt", "skipped" }.Select(profile => new HostProfileRule
             {
-                Name = profile, IsMainProfile = profile == "main", When = always,
+                Name = profile, IsMainProfile = profile == "main", When = new() { Expression = new() { Field = "className", Operator = "equals", Value = "Server" } },
                 HostNameTemplate = profile + "-<#= Model.EntityId #>"
             }).ToArray(),
             TemplateSelectionRules = new[] { "main", "mgmt" }.Select(profile => new SelectionRule
@@ -66,12 +75,11 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
                     Operator = "all", Items =
                     [
                         new() { Operator = "equals", Field = "hostProfile", Value = profile },
-                        new() { Operator = "equals", Field = "className", Value = "Server" }
                     ]
                 } },
                 Templates = [new() { TemplateId = "42" }]
             }).ToArray(),
-            T4Templates = new() { HostGetByHostJsonRpcRequestLines = ["standard"] }
+            T4Templates = new() { HostGetByHostJsonRpcRequestLines = ["standard"], HostUpdateJsonRpcRequestLines = ["standard"] }
         };
     }
 
@@ -91,7 +99,7 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
         using var http = new HttpClient();
         var resolver = new CmdbSourceFieldResolver(http, Options.Create(new CmdbuildOptions { Enabled = false }),
             debug, Logs.CreateLogger<CmdbSourceFieldResolver>());
-        var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(conversion), conversion);
+        var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(conversion), conversion, Bindings);
         var publisher = new ZabbixRequestPublisher(Kafka.Producer, options, debug, Logs.CreateLogger<ZabbixRequestPublisher>());
         using var worker = new KafkaConversionWorker(options, this, new CmdbEventReader(), resolver, converter, publisher,
             this, this, new ServiceMetrics(), new KafkaConsumerReadiness(), Options.Create(new WorkerRuntimeOptions()),
@@ -104,7 +112,9 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
         }, Kafka.Consumer, CancellationToken.None);
     }
 
-    public Task<ConversionRulesDocument> GetRulesAsync(CancellationToken token) => Task.FromResult(Rules);
+    public string Revision { get; set; } = new('a', 64);
+    public Task<(ConversionRulesDocument Rules, string Sha256)> GetSnapshotAsync(CancellationToken token) =>
+        Task.FromResult((Rules, Revision));
     public Task<ConversionRulesStatusResult> GetStatusAsync(CancellationToken token) => throw new NotSupportedException();
     public Task<ConversionRulesReloadResult> ReloadAsync(CancellationToken token) => throw new NotSupportedException();
     public Task<ProcessingStateDocument?> ReadAsync(CancellationToken token) => Task.FromResult(State);

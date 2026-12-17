@@ -131,9 +131,10 @@ test('unresolved PAM references never reach KafkaJS, even in a startup log produ
     assert.equal(attempts.length,0);
     t.mock.timers.tick(15000);
   }
-  transport.env.KAFKA_PASSWORD='resolved';
+  const resolved = crypto.randomUUID();
+  transport.env.KAFKA_PASSWORD=resolved;
   assert.throws(()=>kafkaConfig({...transport.env,KAFKA_USERNAME:'aapm://user'}),/kafka_credentials_invalid/);
-  assert.equal(kafkaConfig(transport.env).sasl.password,'resolved');
+  assert.equal(kafkaConfig(transport.env).sasl.password,resolved);
   await transport.connect();
   assert.equal(transport.connected,true);
 });

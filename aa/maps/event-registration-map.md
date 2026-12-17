@@ -31,6 +31,8 @@
 | EV-027 | L1 | cmdbdependencies2kafka | connection_failed, log_publish_failed | Error | code для connection_failed, без секретов и исходного payload |
 | EV-028 | L1, AAPI8 | cmdbdependencies2kafka | dlq_publish_failed | Error | code=kafka_dlq_failed; запись остаётся в SQLite до успешной отправки |
 | EV-029 | L0, AAPI7 | cmdbkafka2zabbix | Published dependency conversion summary | Basic | recalculationId, topic; для сверки с AAPI2 использовать attemptId и requestIds из сводки, requestId из JSON ответа |
+| EV-030 | L1, OAPI11, AAPI6 | cmdbdependencies2kafka | manual_search_requested, manual_search_ready, manual_started, manual_action, manual_sent, manual_search_failed, manual_dispatch_failed | Info, Basic, Verbose, Error | operationId, count, action, recalculationId или code; без значений фильтра и содержимого карточек |
+| EV-031 | L1, AAPI7 | cmdbdependencies2kafka | queue_recovered, manual_revision_conflict | Info, Error | count либо recalculationId; без содержимого карточек |
 
 Для dependency от `recalculation_sent` перейти по `recalculationId` к сводке AAPI7. Сверять ответы AAPI2 только для её `attemptId` и перечисленных `requestIds`. Идентификатор `requestId` из Kafka headers AAPI1 не равнозначен JSON-RPC id. Поля корреляции сообщений не подразумевают их присутствия в каждой строке лога.
 

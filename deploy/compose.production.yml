@@ -122,7 +122,7 @@ services:
       - cmdbdependencies2kafka-state:/app/state
       - ${RULES_HOST_PATH:?set RULES_HOST_PATH to a directory containing rules/}:/app/rules:ro
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "/app/scripts/ready.mjs"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -326,7 +326,7 @@ services:
       - monitoring-ui-data:/app/data
       - ${RULES_HOST_PATH:?set RULES_HOST_PATH to a directory containing rules/}:/app/rules:rw
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5090/ready >/dev/null || exit 1"]
+      test: ["CMD", "node", "/app/scripts/ready.mjs"]
       interval: 30s
       timeout: 5s
       start_period: 20s

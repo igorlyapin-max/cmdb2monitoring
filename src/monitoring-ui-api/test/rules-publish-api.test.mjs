@@ -950,9 +950,9 @@ test('production rejects an insecure SAML metadata endpoint before settings are 
         metadataUrl: 'http://idp.example.local/saml/metadata'
       }
     });
-    assert.equal(update.status, 500);
-    assert.equal(update.body.error, 'internal_error');
-    assert.match(update.body.message, /Production SAML metadata endpoint requires HTTPS/);
+    assert.equal(update.status, 400);
+    assert.equal(update.body.error, 'invalid_auth_settings');
+    assert.match(update.body.message, /provider URLs, TLS/);
 
     const settings = await request(port, '/api/settings/idp', {
       headers: { cookie: login.headers.get('set-cookie') }
@@ -1014,6 +1014,12 @@ test('dependency API: server-owned token, viewer redaction, editor read only, ad
     });
     const journal = await request(port,'/api/dependencies/operations?limit=10&token=test',{headers});
     assert.equal(journal.status,username==='viewer' ? 403 : 200);
+    const run={method:'POST',body:{initiator:'not-owner'}};
+    const manual='/api/dependencies/manual/';
+    assert.equal((await request(port,manual+'operations',{headers})).status,username==='viewer'?403:200);
+    assert.equal((await request(port,manual+'search',{...run,headers:{cookie}})).status,403);
+    assert.equal((await request(port,manual+'search',{...run,headers})).status,username==='admin'?200:403);
+    assert.equal((await request(port,manual+'operations/abc/retry',{...run,headers})).status,username==='admin'?200:403);
     const write = {method:'PUT',body:{enabled:true}};
     assert.equal((await request(port,'/api/dependencies/settings',{...write,headers:{cookie}})).status,403);
     assert.equal((await request(port,'/api/dependencies/settings',{...write,headers})).status,username==='admin'?200:403);

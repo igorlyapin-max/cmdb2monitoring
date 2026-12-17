@@ -2,7 +2,7 @@ namespace CmdbKafka2Zabbix.Rules;
 
 public interface IConversionRulesProvider
 {
-    Task<ConversionRulesDocument> GetRulesAsync(CancellationToken cancellationToken);
+    Task<(ConversionRulesDocument Rules, string Sha256)> GetSnapshotAsync(CancellationToken cancellationToken);
 
     Task<ConversionRulesStatusResult> GetStatusAsync(CancellationToken cancellationToken);
 

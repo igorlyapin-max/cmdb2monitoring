@@ -3,6 +3,9 @@ info:
   title: Indeed PAM AAPM, поднабор клиента cmdbdependencies2kafka
   version: 1.0.0
   description: HTTPS относительно PAMURL. Тайм-аут 10 секунд. Редиректы запрещены. Не журналировать URL, заголовки и тело.
+servers:
+  - url: https://pam.example.local
+    description: Внешний Indeed PAM, только HTTPS с проверкой сертификата.
 paths:
   /sc_aapm_ui/rest/aapm/password:
     get:
@@ -29,8 +32,18 @@ paths:
                   - required: [password]
                   - required: [Password]
         default:
-          description: Клиент возвращает безопасный код pam_unavailable.
+          description: "Клиент возвращает безопасный код pam_unavailable."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PamError' }
 components:
+  schemas:
+    PamError:
+      type: object
+      description: Необязательный JSON внешнего сервиса. Клиент не возвращает и не журналирует тело.
   securitySchemes:
     applicationToken: { type: apiKey, in: query, name: token }
-    applicationBasic: { type: http, scheme: basic }
+    applicationBasic:
+      type: http
+      scheme: basic
+      description: Альтернатива по контракту Indeed PAM. Только HTTPS с проверкой сертификата, без перенаправлений.

@@ -73,6 +73,7 @@ await Check("reject internal trigger injection and malformed related identities"
     {
         related.Replace("related", "dependency"),
         related.Replace("triggerType", "TriggerTYPE").Replace("related", " DEPENDENCY "),
+        related.Replace("related", "manual"),
         related.Replace("update", "unknown"), related.Replace("Office", " "),
         related.Replace("11", "null"), related.Replace("11", "false"),
         related.Replace("11", "-11"), related.Replace("11", "1.1"), related.Replace("11", "\"invalid\""),
@@ -127,6 +128,47 @@ await Check("converter: Basic and Verbose exclude card values, request URIs and 
 await Check("converter: only host names in direct and fallback mutations conflict", ConverterRulesChecks.MutationNames);
 await Check("converter: malformed rendered route values are mismatches, not exceptions", ConverterRulesChecks.RenderedRoutes);
 
+await Check("manual update uses every eligible profile and reports its request", async () =>
+{
+    var fixture = new ConversionFixture();
+    var input = ConversionFixture.Event();
+    input["entityType"] = "Server";
+    input["receivedAt"] = "2026-12-01T10:00:00Z";
+    input["rulesRevision"] = fixture.Revision;
+    var errors = CmdbKafka2Zabbix.Rules.ConversionRulesSchemaValidator.Validate(
+        System.Text.Json.JsonSerializer.Serialize(fixture.Rules, System.Text.Json.JsonSerializerOptions.Web), fixture.Rules);
+    Expect(errors.Count == 0, string.Join("; ", errors));
+    input["triggerType"] = "manual";
+    await fixture.Process(input);
+    var result = JsonNode.Parse(fixture.Kafka.Sent.Last().Message.Value)!;
+    Expect(result["profiles"]!.AsArray().Count == 3 && result["profiles"]![0]!["profile"]!.ToString() == "main"
+        && result["profiles"]![2]!["reason"]!.ToString() == "no_template_rule_matched"
+        && result["profiles"]![1]!["profile"]!.ToString() == "mgmt"
+        && result["profiles"]![1]!["requestId"]!.ToString() == result["requestIds"]![1]!.ToString(),
+        "Manual operation profile results missing");
+    var partial = new ConversionFixture { Bindings = new PartialBindings() };
+    await partial.Process(input);
+    var mixed = JsonNode.Parse(partial.Kafka.Sent.Last().Message.Value)!;
+    var update = partial.Kafka.Sent.First().Message;
+    Expect(partial.Kafka.Sent.Count == 2 && Header(update, "method") == "host.update"
+        && mixed["profiles"]![0]!["requestId"]!.ToString() == Header(update, "requestId")
+        && mixed["profiles"]![1]!["reason"]!.ToString() == "host_binding_lookup_failed",
+        "An unreadable secondary binding must not discard the confirmed primary host");
+    fixture.Revision = new string('b', 64);
+    await fixture.Process(input);
+    Expect(fixture.Kafka.Sent.Count == 4 &&
+        JsonNode.Parse(fixture.Kafka.Sent.Last().Message.Value)!["reasons"]![0]!.ToString() == "manual_rules_changed",
+        "Replay under a different revision must only emit a failure summary");
+    foreach (var field in new[] { "rulesRevision", "entityType", "receivedAt" })
+    {
+        var invalid = input.DeepClone().AsObject();
+        invalid.Remove(field);
+        var rejected = new ConversionFixture();
+        await rejected.Process(invalid);
+        Expect(rejected.Kafka.Sequence.Contains("dlq") && rejected.Kafka.Sent.Count == 0, field);
+    }
+});
+
 await Check("dependency: replay preserves recalculation, isolates attempts and confirmed request IDs", async () =>
 {
     var fixture = new ConversionFixture();
@@ -158,6 +200,8 @@ await Check("dependency: replay preserves recalculation, isolates attempts and c
         {
             var message = batch[index].Message;
             var id = Header(message, "requestId");
+            Expect(value["profiles"]![index]!["profile"]!.ToString() == profile &&
+                value["profiles"]![index]!["requestId"]!.ToString() == id, "Profile request mismatch");
             Expect(Header(message, "attemptId") == attempt && requests[index]!.GetValue<string>() == id
                 && Guid.TryParseExact(id, "D", out var requestId) && ids.Add(requestId), "Attempt/request mismatch");
             Expect(!message.Value.Contains(attempt) && !message.Value.Contains(id), "Request IDs must be header-only");
@@ -171,7 +215,7 @@ await Check("dependency: replay preserves recalculation, isolates attempts and c
             Expect(!request.ZabbixJson.Contains(Recalculation), "Join metadata escaped to Zabbix");
         }
 
-        Expect(summary.Key == Recalculation && value.Count == 7 && value["recalculationId"]!.ToString() == Recalculation
+        Expect(summary.Key == Recalculation && value.Count == 8 && value["recalculationId"]!.ToString() == Recalculation
             && value["correlationId"]!.ToString() == Correlation && value["published"]!.GetValue<int>() == 2
             && value["skipped"]!.GetValue<int>() == 1 && value["reasons"]![0]!.ToString() == "no_template_rule_matched", "Summary");
     }

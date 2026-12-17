@@ -116,6 +116,8 @@ async function application(t, overrides = {}) {
   await writeFile(usersPath, JSON.stringify({ version: 1, users: [
     { username: 'admin', role: 'admin', password: passwordHash(credentials.password), mustChangePassword: false }
   ] }));
+  if (overrides.OAUTH2_GROUPS_CLAIM) await writeFile(join(directory,'settings.json'),
+    JSON.stringify({idp:{enabled:false,oauth2:{groupsClaim:'saved-groups'}}}));
   const start = () => startServer(port, directory, rulesPath, usersPath, {
     MONITORING_UI_QUEUE_MONITOR_ENABLED: 'false',
     MONITORING_UI_USE_IDP: '', OAUTH2_GROUPS_SOURCE: '', OAUTH2_GROUPS_CLAIM: '',
@@ -177,6 +179,18 @@ test('BFF tests a draft before switching; enforces owner, revision, roles, login
   };
   assert.equal((await put(settings)).status, 409);
   provider.settings.groupsSource = 'userInfo';
+  const excessiveMapping = await request(port, '/api/settings/idp/test', {
+    method: 'POST', headers,
+    body: { settings: { ...settings, roleMapping: { admin: Array.from({ length: 257 }, (_, i) => 'group' + i) } } }
+  });
+  assert.equal(excessiveMapping.status, 400);
+  assert.equal(excessiveMapping.body.error, 'invalid_auth_settings');
+  for (const invalid of [{jwksUrl:'wrong'}, {scopes:'profile email',groupsSource:'idToken'}]) {
+    const result = await request(port, '/api/settings/idp/test', {method:'POST',headers,
+      body:{settings:{...settings,oauth2:{...settings.oauth2,...invalid}}}});
+    assert.equal(result.status,400);
+    assert.equal(result.body.error,'invalid_auth_settings');
+  }
   const limited = await check();
   assert.deepEqual(limited.roles, ['viewer']);
   assert.equal((await put({ ...settings, checkId: limited.checkId })).status, 403);
@@ -306,6 +320,7 @@ test('LDAP login uses the directory entry and group search only, even with inact
   await listen(directory, directoryPort);
   t.after(() => close(directory));
   const { port, localLogin } = await application(t, {
+    OAUTH2_GROUPS_CLAIM: 'inactive-team',
     LDAP_BIND_PASSWORD: '', LDAP_HOST: '127.0.0.1', OAUTH2_CLIENT_SECRET: 'secret://unused'
   });
   const headers = await localLogin();
@@ -381,6 +396,9 @@ test('browser: only active provider, popup proof, edit invalidation, save and si
   }
   await field('oauth2RedirectUri').fill(base + '/auth/oauth2/callback');
   await field('roleAdminGroups').fill('ops\nadmins');
+  await page.click('[data-view=gitSettings]');
+  await page.click('[data-view=authSettings]');
+  assert.equal(await field('roleAdminGroups').inputValue(),'ops\nadmins');
   for (let attempt = 0; attempt < 2; attempt++) {
     assert.equal(await page.isDisabled('#saveIdp'), true);
     await page.click('#testIdp');

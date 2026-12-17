@@ -187,6 +187,7 @@
               <dl id="dependencyCounts" class="dep-counts"></dl>
               <div class="dep-heading">
                 <span id="dependencyLastSync" class="dep-muted"></span>
+                <span id="dependencyManual"></span>
                 <button type="button" class="link-button" id="dependencyDecisionsLink" hidden></button>
               </div>
               <div id="dependencyWarnings"></div>
@@ -691,27 +692,29 @@
               </div>
             </div>
             <p id="cmdbuildActionStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
-            <form id="cmdbuildLookupBulkForm" class="surface settings-stack">
-              <h2 data-i18n="catalog.lookupBulkTitle">Массовое изменение lookup</h2>
-              <div class="settings-grid">
-                <label>
-                  <span data-i18n="catalog.lookupBulkClass">Класс CMDBuild</span>
-                  <select id="cmdbuildLookupBulkClass" name="className"></select>
-                </label>
-                <label>
-                  <span data-i18n="catalog.lookupBulkAttribute">Lookup атрибут</span>
-                  <select id="cmdbuildLookupBulkAttribute" name="attributeName"></select>
-                </label>
-                <label class="mapping-checkbox-row">
-                  <input id="cmdbuildLookupBulkOnlyEmptyMainHostId" type="checkbox" checked>
-                  <span data-i18n="catalog.lookupBulkOnlyEmptyMainHostId">Только где пустой zabbix_main_hostid</span>
-                </label>
+            <section id="manualSearch" hidden>
+              <h2 id="manualTitle"></h2>
+              <fieldset id="manualFilters">
+                <div class="manual-controls">
+                  <label><span id="manualClassLabel"></span><select id="manualClass"></select></label>
+                  <label class="manual-check"><input id="manualEmpty" type="checkbox" checked><span id="manualEmptyLabel"></span></label>
+                </div>
+                <h3 id="manualConditionLabel"></h3>
+                <div id="manualConditions" class="mapping-condition-builder"></div>
+                <button id="manualFind" type="button"></button>
+              </fieldset>
+              <p id="manualStatus" class="action-status" aria-live="polite"></p>
+              <div id="manualPreview"></div>
+            </section>
+            <section id="manualHistory">
+              <div class="view-header">
+                <h2 id="manualHistoryTitle"></h2>
+                <button id="manualRefresh" type="button" class="secondary" data-i18n="common.refresh">Обновить</button>
               </div>
-              <div class="actions">
-                <button id="cmdbuildLookupBulkApply" type="button" data-i18n="catalog.lookupBulkApply">Поменять все значения карточек класса</button>
-              </div>
-              <p id="cmdbuildLookupBulkStatus" class="settings-note" aria-live="polite"></p>
-            </form>
+              <p id="manualHistoryStatus" class="action-status" aria-live="polite"></p>
+              <div id="manualJobs"></div>
+              <div id="manualDetails"></div>
+            </section>
             <details class="catalog-diagnostics-details">
               <summary data-i18n="catalog.diagnosticsDetails">Диагностика cache CMDBuild</summary>
               <div id="cmdbuildCatalogSummary" class="surface validation-summary"></div>

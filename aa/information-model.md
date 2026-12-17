@@ -29,7 +29,7 @@
 | OAPI10 | monitoring-ui-api `:5090` | cmdbkafka2zabbix `:5081` | HTTP GET `/admin/rules-status` с Bearer token | Фактически загруженные rules: name, schemaVersion, rulesVersion, contentSha256, location |
 | M0 | Prometheus | Микросервисы `:5080/:5081/:5082/:5083` и `monitoring-ui-api` `:5090` | HTTP GET `/metrics` | Prometheus text metrics: service uptime, event counters, queue lag/DLQ depth gauges |
 | AAPI5 | cmdbwebhooks2kafka `:5080` | Kafka `:9092/:9093` → cmdbdependencies2kafka `:5084/:8080` | `cmdbuild.dependencies` | Изменение связанной КЕ: `triggerType=related`, идентификаторы и тип события, без содержимого карточки |
-| AAPI6 | cmdbdependencies2kafka `:5084/:8080` | Kafka `:9092/:9093` → cmdbkafka2zabbix `:5081` | `cmdbuild.webhooks` | Пересчёт корня: `update`, `triggerType=dependency`, `recalculationId`, `correlationId` и актуальная проекция |
+| AAPI6 | cmdbdependencies2kafka `:5084/:8080` | Kafka `:9092/:9093` → cmdbkafka2zabbix `:5081` | `cmdbuild.webhooks` | Пересчёт корня: `update`, `triggerType=dependency` или `manual`, `recalculationId`, `correlationId` и актуальная проекция. Для `manual` обязателен `rulesRevision` (SHA-256 байтов файла) |
 | AAPI7 | cmdbkafka2zabbix `:5081` | Kafka `:9092/:9093` → cmdbdependencies2kafka `:5084/:8080` | `cmdbuild.dependency.results` | Сводка конвертации: опубликовано, пропущено и причины. Не равна подтверждению Zabbix |
 | AAPI8 | cmdbdependencies2kafka `:5084/:8080` | Kafka `:9092/:9093` | `cmdbuild.dependencies.dlq` | Исчерпание попыток отправки: ID пересчёта и причина |
 | OAPI11 | monitoring-ui-api `:5090` | cmdbdependencies2kafka `:5084/:8080` | HTTP `/admin/*` с Bearer через BFF `/api/dependencies/*` | Статус, решения, параметры и журнал операций |
@@ -40,7 +40,7 @@
 | M1 | Prometheus | cmdbdependencies2kafka `:5084/:8080` | HTTP GET `/metrics` | Метрики `dependency_*` |
 | L1 | cmdbdependencies2kafka `:5084/:8080` | stdout/stderr, опционально Kafka `:9092/:9093` | `cmdbdependencies2kafka.logs` | Структурированные события индекса, очереди и ошибок |
 
-При включённом пересчёте worker также читает AAPI0 и AAPI2 отдельной группой `cmdbdependencies2kafka`. AAPI0 актуализирует связи прямых событий. AAPI7 фиксирует `attemptId` и точный список `requestIds` для `recalculationId`. AAPI2 подтверждает каждый запрос этой попытки, включая пришедшие до сводки ответы. Для прямых событий идентификатор JSON-RPC не меняется. Собственные сообщения AAPI6 не запускают новый пересчёт. Список тем AAPI3 всегда включает темы пересчёта. Для их просмотра UI нужны права Kafka. Имена тем в таблице без суффикса соответствуют production, для dev применяются отдельные имена `.dev`.
+При включённом пересчёте worker также читает AAPI0 и AAPI2 отдельной группой `cmdbdependencies2kafka`. AAPI0 актуализирует связи прямых событий. AAPI7 фиксирует `attemptId` и точный список `requestIds` для `recalculationId`. AAPI2 подтверждает каждый запрос этой попытки, включая пришедшие до сводки ответы. Для прямых событий идентификатор JSON-RPC не меняется. Собственные сообщения AAPI6 не запускают новый пересчёт. Список тем AAPI3 всегда включает темы пересчёта. Для их просмотра UI нужны права Kafka. Имена тем в таблице без суффикса соответствуют production, для dev применяются отдельные имена `.dev`. Ручной запуск через OAPI11 не требует изменения исходных данных. IF5 хранит выборки, фильтры, автора и задания. При выключенной автоматике consumer подписан только на AAPI7 и AAPI2 на время работы.
 
 ## Срез бизнес-описания
 

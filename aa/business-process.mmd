@@ -17,7 +17,7 @@ flowchart TD
     cmdb -->|POST :5080 /webhooks/cmdbuild| wh[cmdbwebhooks2kafka :5080]
     wh -->|cmdbuild.webhooks.* :9092| kafka[(Kafka :9092)]
     wh -->|related :9092| kafka
-    monui -->|решения и подтверждение :5084| dep[cmdbdependencies2kafka :5084]
+    monui -->|ручной отбор, запуск и управление :5084| dep[cmdbdependencies2kafka :5084]
     kafka -->|изменения и результаты :9092| dep
     dep -->|чтение проекции :8090| cmdb
     rules --> dep

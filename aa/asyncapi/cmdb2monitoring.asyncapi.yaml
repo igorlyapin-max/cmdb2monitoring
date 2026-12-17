@@ -185,6 +185,14 @@ components:
           published: { type: integer, minimum: 0, description: 'Строго равно requestIds.length, включая 0; несовпадение отклоняется.' }
           skipped: { type: integer, minimum: 0 }
           reasons: { type: array, uniqueItems: true, items: { type: string, pattern: '^[a-z_]{1,64}$' } }
+          profiles:
+            type: array
+            items:
+              type: object
+              properties:
+                profile: { type: [string, 'null'] }
+                requestId: { type: [string, 'null'] }
+                reason: { type: [string, 'null'] }
         if: { properties: { published: { const: 0 } } }
         then: { properties: { requestIds: { maxItems: 0 } } }
         else: { properties: { requestIds: { minItems: 1 } } }
@@ -297,8 +305,14 @@ components:
             triggerType: { const: direct }
             payload: { required: [source, eventType, cmdbuildEvent, className, id, code] }
         - required: [triggerType, recalculationId, entityType, entityId, className]
+          oneOf:
+            - properties: { triggerType: { const: dependency } }
+            - required: [rulesRevision]
+              properties:
+                triggerType: { const: manual }
+                rulesRevision: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 исходных байтов правил }
           properties:
-            triggerType: { const: dependency }
+            triggerType: { enum: [dependency, manual] }
             eventType: { const: update }
             recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
             correlationId: { $ref: '#/components/schemas/DependencyUuid' }

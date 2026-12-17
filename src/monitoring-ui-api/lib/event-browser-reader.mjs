@@ -1,3 +1,9 @@
+import { setTimeout as wait } from 'node:timers/promises';
+
+export function boundedReadTimeout(value) {
+  return Number.isFinite(value) ? Math.min(30000, Math.max(500, Math.trunc(value))) : 2500;
+}
+
 export class EventBrowserReadError extends Error {
   constructor(stage, cause) {
     super(`Kafka Event Browser failed during ${stage}.`, { cause });
@@ -13,11 +19,12 @@ export async function readKafkaTopicMessages({
   readTimeoutMs,
   groupId,
   onStage = () => {},
-  sleep = delay => new Promise(resolve => setTimeout(resolve, delay))
+  sleep = wait
 }) {
   const admin = kafka.admin();
   const consumer = kafka.consumer({ groupId });
   const partitionTargets = new Map();
+  const timer = new AbortController();
   const items = [];
   let done = false;
   let resolveDone = () => {};
@@ -139,7 +146,7 @@ export async function readKafkaTopicMessages({
 
     const result = await Promise.race([
       donePromise.then(() => ({ kind: 'done' })),
-      sleep(readTimeoutMs).then(() => ({ kind: 'timeout' })),
+      sleep(boundedReadTimeout(readTimeoutMs), undefined, { signal: timer.signal }).then(() => ({ kind: 'timeout' })),
       crashPromise.then(error => ({ kind: 'crash', error }))
     ]);
     if (result.kind === 'crash') {
@@ -154,6 +161,7 @@ export async function readKafkaTopicMessages({
     }
     throw new EventBrowserReadError(crashError ? 'consumer-crash' : 'consumer-read', crashError ?? error);
   } finally {
+    timer.abort();
     if (!done) {
       resolveDone();
     }

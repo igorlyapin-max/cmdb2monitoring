@@ -260,6 +260,8 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
     warnings.replaceChildren();
     link.hidden = !snapshot || !canView('webhooks');
     id('dependencyLastSync').textContent = index ? label('lastSync', { date: date(index.lastSync) }) : '';
+    const manual=snapshot?.manual;
+    id('dependencyManual').textContent=manual ? label('manual',manual)+(manual.error?' · '+diagnostic(manual.error):'') : '';
     id('dependencyEnabled').indeterminate = !snapshot;
     id('dependencyEnabled').checked = snapshot?.settings.enabled === true;
     if (!snapshot) return;

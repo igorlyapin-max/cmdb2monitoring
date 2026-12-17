@@ -3,6 +3,19 @@
 Documentation version: `0.8.0`.
 Last updated: 2026-05-05.
 
+## ASPM update
+
+See the [ASPM disposition register](aa/security/aspm-2026-12-17.md). For Development set
+`Cmdbuild__Password` separately for the converter and writeback or supply a JSON object with
+the key `Cmdbuild:Password` via stdin to `./scripts/dotnet user-secrets set --project src/cmdbkafka2zabbix`
+and separately for `src/zabbixbindings2cmdbuild`. Never use command-line password arguments.
+Environment takes precedence. User Secrets are not encrypted; use only for local development.
+Production still uses deployment variables or Indeed PAM.
+
+After installing UI devDependencies, run `node --test src/monitoring-ui-api/test/openapi.test.mjs`
+or `./scripts/test-configs.sh` for response schemas, references, array limits and public operations.
+Invalid Redis records require a new login. Valid v1 sessions are unchanged.
+
 ## Purpose
 
 `cmdb2monitoring` is a monorepo for integrating CMDBuild, Kafka, and Zabbix.
@@ -333,7 +346,21 @@ Updates to one CI merge for 5 seconds, up to 30 seconds. The worker emits only f
 
 Defaults: 100 input events per batch, 20 CIs/s, concurrency 5. Above 1,000 messages of lag, rate drops to one quarter. More than 1,000 affected CIs marks a bulk operation; more than 10,000 requires manual approval. Pausing or cancelling cannot recall published updates. Disabling preserves decisions and queue. Dispatch failures retry up to 5 attempts starting at 5 seconds, then go to the DLQ. Check Zabbix before manually retrying a missing result after one hour. A crash after publication can cause duplicate delivery. Completed operations expire after 30 days.
 
-`CMDBuild Catalog` includes an editor/admin bulk lookup-change utility: the operator selects a class and writable lookup attribute, confirms the action, and the BFF reads class cards and sends per-card `PUT /classes/{class}/cards/{id}` calls. The `Only where zabbix_main_hostid is empty` filter is enabled by default, so cards already placed on monitoring are not changed; when this filter is enabled, the backend requires the selected class to expose this attribute. Cards are de-duplicated by id before writes; the result shows CMDBuild `meta.total`, the number of unique processed cards, and the number of cards filtered out by `zabbix_main_hostid`. The current lookup value is replaced with the next active lookup value, and empty values with the first active value. This is intended to explicitly generate `card_update_after` events for class cards, for example when a CMDBuild bulk update does not pass through webhooks; the CMDBuild user must have permission to update the selected attribute.
+### CMDBuild operations: manual recalculation
+
+1. As admin, load the catalog and choose a class with an active profile and a published `update → host.update` route. No webhook, reverse index or automatic processing required.
+2. Only CIs without a primary Host ID are included by default. Clear the checkbox to update existing hosts. Combine AND/OR/NOT, lookup codes, reference/domain fields, `${Code}`, regex and IPv4 operations. For example: status equals `active` AND `Office.IP` belongs to `192.0.2.0/24`. An unrestricted search covers the whole class.
+3. Search uses the worker account. Grant read access to cards, attributes, lookups and relations. Read errors block incomplete searches. Select individual CIs or all pages. The preview expires after 30 minutes. Repeat the search after a filter, source or rules change.
+4. Confirm the selection, twice above `approvalThreshold`. The worker rechecks the selected CIs and skips missing or no longer matching cards. All matching profiles run. No card is modified to trigger processing; normal host creation and binding writeback still apply. The bulk lookup operation has been removed.
+5. Inspect progress and per-profile results in the history. Editors can view history and cache. Pause and cancel do not undo sent requests. Retry rechecks all profiles of failed CIs only.
+
+**Confirmation and recovery.** The UI sends `expectedRevision`, the SHA-256 of the active JSON file bytes. The worker checks the revision at search, start and dispatch. The converter checks `rulesRevision` against the same snapshot it uses for conversion. Even reformatting changes this revision. On `manual_rules_changed`, reload the UI rules and repeat the search. Pending dispatch stops; requests already applied in Zabbix are not rolled back.
+
+The empty main Host ID filter also considers the main profile's explicit `zabbixHostIdField`. Unreadable inputs and incomplete relations are not empty values. Check the catalog and worker permissions on read failure. A retry that did not dispatch retains the original failure and profile results and reports `retryReason`. On restart paused jobs remain paused, cancelled unsent tasks release their CIs and sent tasks await confirmation. When both queues are busy they alternate dispatch batches.
+
+Drain manual runs before upgrading. Update the converter, then the worker and UI. Older manual messages without a revision are unsupported. ID token groups require the `openid` scope. Environment overrides belonging to inactive providers do not block a change of sign-in method.
+
+Upgrade the converter before the worker and UI. Keep the SQLite volume for automatic schema migration. Protect the preview and journal data; completed runs expire according to `retentionDays`. With automatic processing off, manual jobs require Kafka Write on `CMDB_WEBHOOKS_TOPIC` and `DEPENDENCIES_DLQ_TOPIC`, Read on `DEPENDENCY_RESULTS_TOPIC` and `ZABBIX_RESPONSES_TOPIC`, group access to `DEPENDENCIES_GROUP_ID` and topic metadata. The BFF uses the worker API. Card write access is not required to initiate a run.
 
 The maximum iterative traversal depth for `domain`/`reference`/`lookup` paths is configured in Runtime settings as `Max recursion depth for domains&reference&lookups`. The allowed range is `2..5`, and the default is `2`. A changed value takes effect in the UI only after logout and CMDBuild catalog resync; the new sync writes the depth to the catalog cache, and newly created `cmdbPath` fields receive the matching `resolve.maxDepth`.
 

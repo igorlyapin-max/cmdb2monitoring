@@ -145,7 +145,7 @@ export class Transport {
     await Promise.allSettled(this.logWrites);
     await this.logger?.disconnect();
   }
-  async connect(receive) {
+  async connect(receive,manualOnly=false) {
     if (this.connected || this.connecting || Date.now()<this.nextTry) return;
     this.connecting=true;
     let failed=false;
@@ -158,13 +158,16 @@ export class Transport {
       if (['cmdbkafka2zabbix','zabbixrequests2api','zabbixbindings2cmdbuild'].includes(groupId))
         throw Error('kafka_group_collision');
       const kafka = new this.KafkaClient(kafkaConfig(this.env));
-      await checkRoutes(kafka,{...this.topics,dlq:this.dlq});
+      const {root,summary,result}=this.topics;
+      const inputs=manualOnly ? {summary,result} : this.topics;
+      this.manualOnly=manualOnly;
+      await checkRoutes(kafka,{...inputs,root,dlq:this.dlq});
       const producer = kafka.producer({allowAutoTopicCreation:false,createPartitioner});
       const consumer = kafka.consumer({groupId,
         allowAutoTopicCreation:false,retry:{restartOnFailure:async()=>false}});
       Object.assign(this,{producer,consumer});
       const lag = new Map();
-      const subscriptions=Object.values(this.topics).map(topic=>({topic}));
+      const subscriptions=Object.values(inputs).map(topic=>({topic}));
       let assignment, running=false;
       const active = ()=>this.consumer===consumer && !failed;
       const fail = ()=>{
@@ -218,7 +221,7 @@ export class Transport {
       });
       await producer.connect();
       await consumer.connect();
-      const topics = new Map(Object.entries(this.topics).map(([kind,name])=>[name,kind]));
+      const topics = new Map(Object.entries(inputs).map(([kind,name])=>[name,kind]));
       await consumer.subscribe({topics:[...topics.keys()],fromBeginning:false});
       await consumer.run({eachMessage:async({topic,partition,message})=>{
         let value;

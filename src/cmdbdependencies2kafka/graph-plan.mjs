@@ -1,4 +1,5 @@
 import { segment } from './graph-http.mjs';
+import { ruleMayApplyToClass } from '../monitoring-ui-api/public/lib/condition-expression.js';
 
 const lower = value => String(value ?? '').trim().toLowerCase();
 const nameOf = value => typeof value === 'object' && value !== null
@@ -72,6 +73,7 @@ function fieldUsage(rules, root, profiles) {
     return fields.has(canonical) ? canonical : alternate.get(canonical);
   }
   const names = new Set();
+  const strict = new Set();
   const add = field => {
     const name = configuredName(field);
     if (name) names.add(name);
@@ -84,6 +86,7 @@ function fieldUsage(rules, root, profiles) {
   function condition(node, profileName) {
     if (!node) return;
     add(node.field);
+    strict.add(configuredName(node.field));
     const op = lower(node.operator);
     if (op === 'regex' || op === 'notregex') substitutions(node.pattern);
     else if (op === 'equals' || op === 'notequals' || op.startsWith('ipv4')) substitutions(node.value);
@@ -106,6 +109,8 @@ function fieldUsage(rules, root, profiles) {
   function use(rule, profileName) {
     condition(rule.when?.expression, profileName);
     add(rule.valueField);
+    strict.add(configuredName(rule.valueField));
+    strict.add(configuredName(rule.sourceField));
     add(rule.sourceField);
     add(rule.zabbixHostIdField);
     if (rule.hostNaming) {
@@ -158,10 +163,13 @@ function fieldUsage(rules, root, profiles) {
     if (enabled(field)) add(resolutionSource(field));
   }
   const hostIds = new Set(profiles.map(p => configuredName(p.zabbixHostIdField)).filter(Boolean));
+  const mainIds = new Set(profiles.filter(p=>p.isMainProfile ??
+    (!p.name || /^(default|main)$/i.test(p.name) || Boolean(p.hostNameTemplate?.trim() && !/HostProfileName/i.test(p.hostNameTemplate))))
+    .map(p=>configuredName(p.zabbixHostIdField)).filter(Boolean));
   // ResolveAsync iterates source.fields in declaration order, not in order of first use.
   return [...fields.values()].filter(([key, field]) => names.has(lower(key)) && enabled(field))
     .map(([key, field]) => ({ key, field, sourceField: configuredName(resolutionSource(field)),
-      profileHostId: hostIds.has(lower(key)) }));
+      strict:strict.has(lower(key)), profileHostId:hostIds.has(lower(key)), mainId:mainIds.has(lower(key)) }));
 }
 
 function findCycles(adjacency) {
@@ -184,7 +192,7 @@ function findCycles(adjacency) {
   return cycles.sort();
 }
 
-export async function discoverPlan(reader, rules, { bindingClass, maxDepth, mainHostIdAttribute }) {
+export async function discoverPlan(reader, rules, { bindingClass, maxDepth, mainHostIdAttribute, manual }) {
   const writerFields = new Set(['zabbixhostid', 'zabbix_main_hostid', mainHostIdAttribute].filter(Boolean).map(canonicalField));
   const classes = new Map();
   for (const item of await reader.list('/classes')) {
@@ -222,15 +230,18 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
   const declared = rules.source?.entityClasses ?? [];
   const profiles = (rules.hostProfiles ?? []).filter(enabled);
   const rootNames = declared.length ? declared : profiles.length ? [...classes.keys()] : [];
+  if (manual && (!profiles.length || !rootNames.some(name=>lower(nameOf(name))===lower(manual.className))))
+    throw Error('manual_class_unavailable');
   const roots = [];
   const mappings = [];
   const candidates = new Map();
   const adjacency = new Map();
 
   for (const requested of new Set(rootNames.map(name => lower(nameOf(name))))) {
+    if (manual && requested!==lower(manual.className)) continue;
     if (requested === lower(bindingClass)) continue;
     const item = classes.get(requested);
-    const relevant = profiles.filter(p => applies(p.when?.expression, item?.name ?? requested) !== false);
+    const relevant = profiles.filter(p => manual ? ruleMayApplyToClass(p,item?.name ?? requested) : applies(p.when?.expression, item?.name ?? requested) !== false);
     if (rules.hostProfiles?.length && !relevant.length) continue;
     if (!item) throw new Error('cmdb_root_not_in_catalog');
     if (item.prototype === true || item._prototype === true || item.isSuperclass === true || item.superclass === true) continue;
@@ -238,9 +249,16 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
     roots.push(root);
     const fields = [];
     const rootAttributes = await attributes(root);
-    fieldLoop: for (const { key, field, sourceField, profileHostId } of fieldUsage(rules, root, relevant)) {
-      if (['classname', 'eventtype', 'hostprofile', 'outputprofile', 'entityid'].includes(lower(key))) continue;
+    const usage = fieldUsage(rules, root, relevant);
+    if (manual) {
+      if (manual.onlyEmptyMainHostId && !rootAttributes.has(lower(mainHostIdAttribute))) throw Error('manual_host_field_missing');
+      for (const [key,cmdbPath] of Object.entries(manual.fields))
+        usage.push({key,field:{cmdbPath},filter:true});
+    }
+    fieldLoop: for (const { key, field, sourceField, profileHostId, mainId, strict, filter } of usage) {
+      if (!filter && ['classname', 'eventtype', 'hostprofile', 'outputprofile', 'entityid'].includes(lower(key))) continue;
       const sources = [field.source, ...(field.sources ?? [])].filter(Boolean);
+      const mustRead = Boolean(manual && (filter || strict || profileHostId || field.required || field.cmdbPath));
       const parts = String(field.cmdbPath ?? '').split('.').map(v => v.trim()).filter(Boolean);
       const mode = lower(field.resolve?.mode);
       const pathMode = parts.length && !['none', 'lookup'].includes(mode);
@@ -266,6 +284,9 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
       for (const [index, part] of parts.entries()) {
         const domain = part.match(/^\{domain:([^}]+)\}$/i);
         const attribute = domain ? null : (await attributes(owner)).get(lower(part));
+        if (mustRead && !domain && (!attribute || attribute.active===false || (filter && attribute.hidden===true) ||
+            attribute.isActive===false || ['password','encrypted'].includes(lower(attribute.type))))
+          throw Error('manual_invalid_field');
         const name = attribute?.name ?? part;
         const type = lower(attribute?.type);
         if (!pathMode || (!domain && type !== 'reference')) {
@@ -292,14 +313,15 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
         steps.push({ name, className: target, domain: Boolean(domain) });
         owner = target;
       }
-      const technical = profileHostId || [key, sources[0], leaf?.name].some(name => writerFields.has(canonicalField(name)));
+      const technical = !filter && (profileHostId || [key, sources[0], leaf?.name].some(name => writerFields.has(canonicalField(name))));
       fields.push({
-        key, path, steps, leaf, aliases, payloadKey: sources[0] || key,
+        ...(mustRead ? {strict:true} : {}), ...(mainId ? {mainId:true} : {}),
+        ...(filter ? {filter:true} : {}), key, path, steps, leaf, aliases, payloadKey: sources[0] || key,
         sourceField, technical,
         collectionMode: lower(field.resolve?.collectionMode),
         collectionSeparator: field.resolve?.collectionSeparator || '; '
       });
-      if (technical) continue;
+      if (technical || filter) continue;
       let parent = root;
       for (const { className } of steps) {
         if (!adjacency.has(parent)) adjacency.set(parent, new Set());
@@ -310,6 +332,10 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
         candidates.get(className).roots.add(root);
       }
     }
+    if (manual && relevant.some(p=>p.zabbixHostIdField && !fields.some(f=>!f.filter &&
+        canonicalField(f.key)===canonicalField(p.zabbixHostIdField)))) throw Error('manual_host_field_missing');
+    if (manual && fields.filter(f=>f.filter && f.leaf).length!==Object.keys(manual.fields).length)
+      throw Error('manual_invalid_field');
     const listFields = new Set(['Code', mainHostIdAttribute].filter(name => rootAttributes.has(lower(name))).map(lower));
     const sourceKeys = new Set(fields.map(field => field.sourceField));
     for (const field of fields) {
@@ -319,7 +345,7 @@ export async function discoverPlan(reader, rules, { bindingClass, maxDepth, main
     }
     // A root reused as a path target may need additional leaf attributes and lookup companions.
     const recursive = fields.some(field => field.steps.some(step => step.className === root));
-    mappings.push({ className: root, fields, listFields: recursive ? [] : [...listFields] });
+    mappings.push({ ...(manual ? {manual} : {}), className: root, fields, listFields: recursive ? [] : [...listFields] });
   }
   return {
     roots: roots.sort(), mappings, cycles: findCycles(adjacency),

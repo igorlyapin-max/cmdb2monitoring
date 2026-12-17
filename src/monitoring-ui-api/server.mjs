@@ -2,7 +2,9 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect as connectNet, isIP } from 'node:net';
 import { connect as connectTls } from 'node:tls';
-import { createCipheriv, createDecipheriv, createHash, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { encryptStoredValue, decryptStoredValue } from './lib/stored-value.mjs';
+import { cmdbuildRequestBody } from './lib/cmdbuild-request.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, open, readFile, writeFile, stat, unlink, rename } from 'node:fs/promises';
 import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
@@ -110,8 +112,6 @@ const ownedCmdbuildWebhookIdentifier = 'cmdb2monitoring-zabbix-host-lifecycle';
 const cmdbuildWebhookAuthorizationHeaderName = 'Authorization';
 const auditMainHostIdAttributeName = 'zabbix_main_hostid';
 const auditBindingClassName = 'ZabbixHostBinding';
-const cmdbuildLookupBulkBatchTtlMs = 30 * 60 * 1000;
-const cmdbuildLookupBulkBatches = new Map();
 const queueMonitorSnapshots = new Map();
 const rateLimitBuckets = new Map();
 const auditBindingAttributes = [
@@ -766,6 +766,19 @@ async function routeApi(request, response, url, path) {
 
   if (path.startsWith('/api/dependencies/')) {
     const route = path.slice('/api/dependencies/'.length);
+    if (route.startsWith('manual/')) {
+      const history = request.method === 'GET' && /^manual\/operations(?:\/[a-f0-9-]+)?$/.test(route);
+      const command = request.method === 'POST' && /^manual\/(?:search(?:\/[a-f0-9-]+\/(?:page|select|start))?|operations\/[a-f0-9-]+\/(?:pause|resume|cancel|retry))$/.test(route);
+      if (!history && !command) throw httpError(404, 'unknown_dependency_operation', 'Unknown operation.');
+      requireRole(session, response, history ? ['admin','editor'] : ['admin']);
+      if (response.writableEnded) return;
+      const body = history ? undefined : JSON.stringify({
+        ...await readJsonBody(request, 262144), initiator: session.identity.login
+      });
+      const result = await requestDependencyAdmin(route, request.method, body, url.searchParams);
+      sendJson(response, result.status, result.data);
+      return;
+    }
     const read = request.method === 'GET';
     if (!(read && /^(status|operations(?:\/[a-f0-9-]+)?)$/.test(route)
         || request.method === 'PUT' && /^(settings|decisions)$/.test(route)
@@ -1062,17 +1075,6 @@ async function routeApi(request, response, url, path) {
     }
 
     sendJson(response, 202, startCmdbuildCatalogSync(session));
-    return;
-  }
-
-  if (request.method === 'POST' && path === '/api/cmdbuild/catalog/lookup-bulk-change') {
-    requireRole(session, response, ['editor', 'admin']);
-    if (response.writableEnded) {
-      return;
-    }
-
-    const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await applyCmdbuildLookupBulkChange(session, payload));
     return;
   }
 
@@ -2307,7 +2309,7 @@ function redisStore(prefix, options, encryptionKey) {
           continue;
         }
         const value = decryptStoredValue(payload, encryptionKey);
-        result.push({ ...value, id: String(key).slice(prefix.length) });
+        if (value) result.push({ ...value, id: String(key).slice(prefix.length) });
       }
       return result;
     }
@@ -2475,33 +2477,6 @@ function parseRedisResponse(buffer, offset = 0) {
     return { done: true, value: values, offset: current };
   }
   return { done: true, error: `Unsupported Redis response type '${type}'`, offset: next };
-}
-
-function encryptStoredValue(value, secret) {
-  const key = createHash('sha256').update(String(secret)).digest();
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', key, iv);
-  const ciphertext = Buffer.concat([
-    cipher.update(JSON.stringify(value), 'utf8'),
-    cipher.final()
-  ]);
-  return JSON.stringify({
-    v: 1,
-    iv: iv.toString('base64url'),
-    tag: cipher.getAuthTag().toString('base64url'),
-    data: ciphertext.toString('base64url')
-  });
-}
-
-function decryptStoredValue(payload, secret) {
-  const envelope = JSON.parse(payload);
-  const key = createHash('sha256').update(String(secret)).digest();
-  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64url'));
-  decipher.setAuthTag(Buffer.from(envelope.tag, 'base64url'));
-  return JSON.parse(Buffer.concat([
-    decipher.update(Buffer.from(envelope.data, 'base64url')),
-    decipher.final()
-  ]).toString('utf8'));
 }
 
 function sessionEncryptionKey() {
@@ -4891,317 +4866,6 @@ function assertCmdbuildCatalogSyncActive(signal) {
   }
 }
 
-async function applyCmdbuildLookupBulkChange(session, payload = {}) {
-  const batchKey = cmdbuildLookupBulkBatchCacheKey(payload);
-  if (batchKey) {
-    pruneCmdbuildLookupBulkBatches();
-    const cached = cmdbuildLookupBulkBatches.get(batchKey);
-    if (cached?.result) {
-      return cached.result;
-    }
-
-    if (cached?.promise) {
-      return await cached.promise;
-    }
-
-    const startedAt = Date.now();
-    const promise = runCmdbuildLookupBulkChange(session, payload);
-    cmdbuildLookupBulkBatches.set(batchKey, { startedAt, promise });
-    try {
-      const result = await promise;
-      cmdbuildLookupBulkBatches.set(batchKey, {
-        startedAt,
-        completedAt: Date.now(),
-        result
-      });
-      return result;
-    } catch (error) {
-      cmdbuildLookupBulkBatches.delete(batchKey);
-      throw error;
-    }
-  }
-
-  return await runCmdbuildLookupBulkChange(session, payload);
-}
-
-async function runCmdbuildLookupBulkChange(session, payload = {}) {
-  const credentials = requireCmdbuildSessionCredentials(session);
-  const baseUrl = withoutTrailingSlash(credentials.baseUrl || config.Cmdbuild.BaseUrl);
-  const className = String(payload.className ?? '').trim();
-  const attributeName = String(payload.attributeName ?? '').trim();
-  const onlyEmptyMainHostId = payload.onlyEmptyMainHostId === true;
-  if (isBlank(className) || isBlank(attributeName)) {
-    throw httpError(400, 'missing_lookup_bulk_parameters', 'CMDBuild className and attributeName are required.');
-  }
-
-  if (onlyEmptyMainHostId) {
-    await ensureCmdbuildAttributeExists(baseUrl, credentials, className, auditMainHostIdAttributeName);
-  }
-
-  const attribute = normalizeCmdbuildItem(await cmdbuildGet(
-    baseUrl,
-    cmdbuildRestPath(`/classes/${encodeURIComponent(className)}/attributes/${encodeURIComponent(attributeName)}`),
-    credentials
-  ));
-  if (!isCmdbuildWritableLookupAttribute(attribute)) {
-    throw httpError(400, 'not_writable_lookup_attribute', `Attribute ${className}.${attributeName} is not a writable lookup attribute.`);
-  }
-
-  const lookupType = cmdbuildAttributeLookupType(attribute);
-  if (isBlank(lookupType)) {
-    throw httpError(400, 'missing_lookup_type', `Attribute ${className}.${attributeName} does not expose lookupType.`);
-  }
-
-  const values = normalizeCmdbuildList(await cmdbuildGet(
-    baseUrl,
-    cmdbuildRestPath(`/lookup_types/${encodeURIComponent(lookupType)}/values?limit=500`),
-    credentials
-  ))
-    .filter(item => item.active !== false)
-    .map(item => ({
-      id: normalizeCmdbuildLookupId(item._id ?? item.id),
-      code: item.code ?? '',
-      description: item.description ?? item._description ?? ''
-    }))
-    .filter(item => item.id !== null);
-  if (values.length < 2) {
-    throw httpError(400, 'not_enough_lookup_values', `Lookup ${lookupType} must contain at least two active values.`);
-  }
-
-  const batchSize = 100;
-  const maxCards = normalizePositiveInteger(payload.maxCards, 10000, 10000);
-  const startOffset = normalizeNonNegativeInteger(payload.offset, 0, 10000000);
-  let offset = startOffset;
-  const cardsById = new Map();
-  let duplicateCardsSkipped = 0;
-  let paginationStopped = false;
-  let reportedTotal = null;
-
-  while (cardsById.size < maxCards) {
-    const page = await readCmdbuildCardsPage(baseUrl, credentials, className, Math.min(batchSize, maxCards - cardsById.size), offset);
-    const batch = page.cards;
-    reportedTotal = page.total ?? reportedTotal;
-    if (batch.length === 0) {
-      break;
-    }
-
-    let added = 0;
-    for (const card of batch) {
-      const cardId = readCmdbuildCardIdentifier(card);
-      if (isBlank(cardId)) {
-        duplicateCardsSkipped += 1;
-        continue;
-      }
-
-      const key = String(cardId);
-      if (cardsById.has(key)) {
-        duplicateCardsSkipped += 1;
-        continue;
-      }
-
-      cardsById.set(key, card);
-      added += 1;
-    }
-
-    if (added === 0) {
-      paginationStopped = true;
-      break;
-    }
-
-    offset += batch.length;
-    if (batch.length < batchSize || (reportedTotal !== null && offset >= reportedTotal)) {
-      break;
-    }
-  }
-
-  const cards = [...cardsById.values()];
-  const total = cards.length;
-  let changed = 0;
-  let skipped = 0;
-  let filteredOutByMainHostId = 0;
-  const failures = [];
-  const samples = [];
-
-  for (const card of cards) {
-    const cardId = readCmdbuildCardIdentifier(card);
-    if (onlyEmptyMainHostId && !isBlank(readCmdbuildCardField(card, auditMainHostIdAttributeName))) {
-      filteredOutByMainHostId += 1;
-      continue;
-    }
-
-    const currentValue = normalizeCmdbuildLookupId(readCmdbuildCardField(card, attributeName));
-    const nextValue = nextCmdbuildLookupValue(currentValue, values);
-    if (nextValue === null || sameCmdbuildLookupId(currentValue, nextValue)) {
-      skipped += 1;
-      continue;
-    }
-
-    if (isBlank(cardId)) {
-      skipped += 1;
-      continue;
-    }
-
-    try {
-      await cmdbuildRequest(
-        baseUrl,
-        cmdbuildRestPath(`/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(cardId)}`),
-        credentials,
-        {
-          method: 'PUT',
-          body: { [attributeName]: nextValue }
-        }
-      );
-      changed += 1;
-      if (samples.length < 20) {
-        samples.push({
-          cardId,
-          code: readCmdbuildCardField(card, 'Code') ?? '',
-          from: currentValue,
-          to: nextValue
-        });
-      }
-    } catch (error) {
-      failures.push({
-        cardId,
-        code: readCmdbuildCardField(card, 'Code') ?? '',
-        message: error instanceof Error ? error.message : 'request_failed'
-      });
-    }
-  }
-
-  return {
-    className,
-    attributeName,
-    lookupType,
-    offset: startOffset,
-    nextOffset: offset,
-    maxCards,
-    total,
-    changed,
-    skipped,
-    failed: failures.length,
-    cmdbuildReportedTotal: reportedTotal,
-    duplicateCardsSkipped,
-    onlyEmptyMainHostId,
-    mainHostIdAttributeName: auditMainHostIdAttributeName,
-    filteredOutByMainHostId,
-    paginationStopped,
-    failures: failures.slice(0, 50),
-    samples
-  };
-}
-
-function cmdbuildLookupBulkBatchCacheKey(payload = {}) {
-  const batchId = String(payload.batchId ?? '').trim();
-  if (isBlank(batchId)) {
-    return '';
-  }
-
-  return JSON.stringify([
-    batchId,
-    String(payload.className ?? '').trim(),
-    String(payload.attributeName ?? '').trim(),
-    payload.onlyEmptyMainHostId === true,
-    normalizePositiveInteger(payload.maxCards, 10000, 10000),
-    normalizeNonNegativeInteger(payload.offset, 0, 10000000)
-  ]);
-}
-
-function pruneCmdbuildLookupBulkBatches() {
-  const threshold = Date.now() - cmdbuildLookupBulkBatchTtlMs;
-  for (const [key, item] of cmdbuildLookupBulkBatches.entries()) {
-    const timestamp = item.completedAt ?? item.startedAt ?? 0;
-    if (timestamp < threshold) {
-      cmdbuildLookupBulkBatches.delete(key);
-    }
-  }
-}
-
-async function ensureCmdbuildAttributeExists(baseUrl, credentials, className, attributeName) {
-  try {
-    await cmdbuildGet(
-      baseUrl,
-      cmdbuildRestPath(`/classes/${encodeURIComponent(className)}/attributes/${encodeURIComponent(attributeName)}`),
-      credentials
-    );
-  } catch (error) {
-    throw httpError(
-      400,
-      'missing_cmdbuild_attribute',
-      `Class ${className} does not expose required attribute ${attributeName}. Apply the audit model before using this filter.`
-    );
-  }
-}
-
-function isCmdbuildWritableLookupAttribute(attribute) {
-  const type = String(attribute?.type ?? '').toLowerCase();
-  const lookupType = cmdbuildAttributeLookupType(attribute);
-  if (!attribute || type === 'lookuparray') {
-    return false;
-  }
-
-  return (type === 'lookup' || !isBlank(lookupType))
-    && String(attribute.mode ?? '').toLowerCase() !== 'read'
-    && attribute._can_update !== false
-    && attribute.writable !== false
-    && attribute.hidden !== true;
-}
-
-function cmdbuildAttributeLookupType(attribute) {
-  return String(firstNonBlank(attribute?.lookupType, attribute?.lookup_type, attribute?._lookupType)).trim();
-}
-
-function normalizeCmdbuildLookupId(value) {
-  if (value === null || value === undefined || value === '') {
-    return null;
-  }
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
-    return Number(value.trim());
-  }
-  if (isPlainObject(value)) {
-    return normalizeCmdbuildLookupId(value._id ?? value.id);
-  }
-  return String(value);
-}
-
-function nextCmdbuildLookupValue(currentValue, values) {
-  if (values.length === 0) {
-    return null;
-  }
-
-  const currentIndex = values.findIndex(item => sameCmdbuildLookupId(item.id, currentValue));
-  if (currentIndex < 0) {
-    return values[0].id;
-  }
-
-  return values[(currentIndex + 1) % values.length].id;
-}
-
-function sameCmdbuildLookupId(left, right) {
-  return String(left ?? '') === String(right ?? '');
-}
-
-function readCmdbuildCardIdentifier(card) {
-  return readCmdbuildCardField(card, '_id') ?? readCmdbuildCardField(card, 'id') ?? readCmdbuildCardField(card, 'Id');
-}
-
-function normalizePositiveInteger(value, fallback, maximum = fallback) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.min(Math.floor(parsed), maximum)
-    : fallback;
-}
-
-function normalizeNonNegativeInteger(value, fallback, maximum = fallback) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed >= 0
-    ? Math.min(Math.floor(parsed), maximum)
-    : fallback;
-}
-
 function normalizeCmdbuildDomain(item = {}) {
   return {
     name: item.name ?? item._id ?? item.id ?? '',
@@ -5254,7 +4918,12 @@ function viewerDependencyStatus(data) {
   if (typeof lastSync === 'string' && Number.isFinite(Date.parse(lastSync))) {
     index.lastSync = new Date(lastSync).toISOString();
   }
-  return { available: data.available === true, settings: { enabled: data.settings?.enabled === true }, index };
+  const manual = { active: data.manual?.active === true };
+  for (const key of ['queued', 'waiting', 'failed']) {
+    if (Number.isSafeInteger(data.manual?.[key])) manual[key] = data.manual[key];
+  }
+  return { available: data.available === true, settings: { enabled: data.settings?.enabled === true }, index,
+    ...(data.manual ? { manual } : {}) };
 }
 
 async function readCmdbuildWebhooks(session) {
@@ -5436,8 +5105,7 @@ async function applyCmdbuildWebhookOperations(session, payload) {
       await cmdbuildRequest(baseUrl, path, credentials, {
         method: action === 'create' ? 'POST' : action === 'update' ? 'PUT' : 'DELETE',
         pathScope: 'administration',
-        body: desired ?? undefined,
-        redirect: 'error'
+        body: desired ?? undefined
       });
       results.push({ action, code, status: 'applied' });
     }
@@ -5474,6 +5142,9 @@ function assertDeploymentOwnedCmdbuildWebhookTarget(desired) {
 }
 
 async function syncCmdbuildWebhookAuthorization(session, payload = {}) {
+  if (Array.isArray(payload?.codes) && payload.codes.length > 1000) {
+    throw httpError(400, 'webhook_sync_limit', 'Select at most 1000 webhooks for authorization sync.');
+  }
   const authorization = configuredCmdbuildWebhookAuthorization();
   if (isBlank(authorization)) {
     throw httpError(
@@ -5498,6 +5169,9 @@ async function syncCmdbuildWebhookAuthorization(session, payload = {}) {
     .filter(webhook => isOwnedCmdbuildWebhook(webhook))
     .filter(webhook => requestedCodes.size === 0 || requestedCodes.has(normalizeCmdbuildWebhookCode(webhook.code)));
   if (requestedCodes.size && candidates.some(isRelatedWebhook)) requireWebhookAdmin(session);
+  if (candidates.length > 1000) {
+    throw httpError(400, 'webhook_sync_limit', 'Select at most 1000 webhooks for authorization sync.');
+  }
   const admin = session.roles.some(role => normalizeRoleKey(role) === 'admin');
   const results = [];
 
@@ -5524,8 +5198,7 @@ async function syncCmdbuildWebhookAuthorization(session, payload = {}) {
       await cmdbuildRequest(baseUrl, `/etl/webhook/${id}/`, credentials, {
         method: 'PUT',
         pathScope: 'administration',
-        body: desired,
-        redirect: 'error'
+        body: desired
       });
       results.push({ action: 'syncAuthorization', code, status: 'applied' });
     } catch (error) {
@@ -7033,16 +6706,18 @@ async function cmdbuildRequest(baseUrl, path, credentials, options = {}) {
     ? `Bearer ${credentials.accessToken}`
     : `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
   const requestTimeout = AbortSignal.timeout(10000);
+  const method = options.method ?? 'GET';
+  const body = cmdbuildRequestBody(method, requestPath, options.body);
   const response = await fetch(`${withoutTrailingSlash(endpoint)}${requestPath}`, {
-    method: options.method ?? 'GET',
-    redirect: options.redirect,
+    method,
+    redirect: 'error',
     headers: {
       accept: 'application/json',
-      ...(options.body ? { 'content-type': 'application/json' } : {}),
+      ...(body ? { 'content-type': 'application/json' } : {}),
       ...(options.headers ?? {}),
       authorization
     },
-    body: options.body ? JSON.stringify(options.body) : undefined,
+    body,
     signal: options.signal ? AbortSignal.any([options.signal, requestTimeout]) : requestTimeout
   });
 
@@ -7125,6 +6800,14 @@ function authRevision(target = config) {
   return createHash('sha256').update(JSON.stringify([activeProvider(target), target.Idp])).digest('hex');
 }
 
+function activeAuthSettings(target) {
+  const provider = activeProvider(target);
+  if (provider === 'local') return 'local';
+  const { OAuth2, Ldap, RoleMapping, ...saml } = target.Idp;
+  const settings = provider === 'oauth2' ? OAuth2 : provider === 'ldap' ? Ldap : saml;
+  return JSON.stringify([provider, RoleMapping, settings]);
+}
+
 async function authDraft(payload) {
   if (!isPlainObject(payload) || typeof payload.enabled !== 'boolean') {
     throw httpError(400, 'invalid_auth_settings', 'Select the authentication mode.');
@@ -7137,6 +6820,10 @@ async function authDraft(payload) {
   const saved = { ...persisted.idp, enabled: payload.enabled, provider };
   if (payload.enabled) {
     saved.roleMapping = normalizeRoleMappingPayload(payload.roleMapping ?? config.Idp.RoleMapping);
+    if (Object.values(payload.roleMapping ?? {}).some(groups => Array.isArray(groups) && groups.length > 256)
+        || Object.values(saved.roleMapping).some(groups => groups.length > 256)) {
+      throw httpError(400, 'invalid_auth_settings', 'Map at most 256 groups per role.');
+    }
     if (provider === 'saml2') {
       for (const key of ['metadataUrl', 'entityId', 'ssoUrl', 'sloUrl', 'sloCallbackUrl', 'spEntityId',
         'acsUrl', 'nameIdFormat', 'authnRequestBinding', 'requireSignedAssertions', 'requireSignedResponses',
@@ -7164,13 +6851,18 @@ async function authDraft(payload) {
     if (path.startsWith('Idp.')) setPath(target, path.split('.'), reference);
   }
   applyIdpSettings(target, saved);
-  validateRuntimeSecurityConfig(target);
-  const effective = structuredClone(target);
-  applyEnvOverrides(effective);
-  const sourceRevision = authRevision(target);
-  if (authRevision(effective) !== sourceRevision) {
+  // Compare only the provider being activated; keep deployment overrides for inactive providers in memory.
+  const requested = activeAuthSettings(target);
+  applyEnvOverrides(target);
+  if (activeAuthSettings(target) !== requested) {
     throw httpError(409, 'auth_managed_by_environment', 'Deployment settings override this change.');
   }
+  try {
+    validateRuntimeSecurityConfig(target);
+  } catch {
+    throw httpError(400, 'invalid_auth_settings', 'Check provider URLs, TLS and allowed hosts.');
+  }
+  const sourceRevision = authRevision(target);
   const references = new Map();
   try {
     await resolveSecretReferences(target, 'monitoring-ui-api', references);

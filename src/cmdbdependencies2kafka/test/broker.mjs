@@ -34,6 +34,7 @@ globalThis.fetch=async url=>{
 };
 const graph=createGraph({baseUrl:'https://fixture.invalid',token:'fixture'});
 const rules=async()=>({
+  eventRoutingRules:[{eventType:'update',method:'host.update'}],
   source:{entityClasses:['CI'],fields:{ipAddress:{source:'IP',cmdbPath:'CI.IP.Code',resolve:{mode:'cmdbPath'}}}},
   hostProfiles:[{name:'main',when:{expression:{field:'className',operator:'equals',value:'CI'}},
     interfaces:[{valueField:'ip_address'}]}]
@@ -89,6 +90,46 @@ try {
   assert.equal(updates.length,1);
   assert.equal(store.stats().queued,0);
   console.log('PASS isolated broker: 3 partitions, 2 events, 1 update, orphan ignored, reconnect and exact receipt');
+  engine.configure({enabled:false});
+  await transport.disconnect();
+  const positions=()=>admin.fetchOffsets({groupId:id,topics:[transport.topics.root,transport.topics.related]});
+  const before=await positions();
+  const initiator='admin';
+  const search=()=>engine.manual.create({initiator,className:'CI',onlyEmptyMainHostId:false,
+    expression:{operator:'ipv4In',field:'address',value:'192.0.2.0/24'},fields:{address:'CI.IP.Code'}});
+  await engine.tick();
+  const {id:job}=await search();
+  await engine.tick();
+  await engine.manual.inFlight;
+  await engine.manual.start(job,{initiator,selection:0,count:1,confirm:true});
+  await transport.connect((...args)=>engine.receive(...args),true);
+  assert.equal(transport.connected,true);
+  await publish(transport.topics.related,{triggerType:'related',eventType:'update',id:'2',className:'Address'});
+  await until(()=>updates.length===2);
+  const manual=updates[1];
+  assert.equal(manual.triggerType,'manual');
+  assert.equal(manual.rulesRevision,(await engine.readSnapshot()).revision);
+  const attempt={recalculationId:manual.recalculationId,attemptId:randomUUID()};
+  await publish(transport.topics.summary,{...attempt,requestIds:[requestId],published:1,skipped:0,reasons:[]});
+  await publish(transport.topics.result,{...attempt,requestId,success:true});
+  await until(()=>engine.manual.status().applied===1);
+  const {id:stale}=await search();
+  await engine.tick();
+  await engine.manual.inFlight;
+  await engine.manual.start(stale,{initiator,selection:0,count:1,confirm:true});
+  await until(()=>updates.length===3);
+  const rejection={recalculationId:updates[2].recalculationId,attemptId:randomUUID(),
+    published:0,skipped:1,reasons:['manual_rules_changed'],requestIds:[]};
+  await publish(transport.topics.summary,rejection);
+  await publish(transport.topics.summary,rejection);
+  await until(()=>engine.manual.status().failed===1);
+  assert.equal(engine.manual.journal(stale,1,0).items[0].reason,'manual_rules_changed');
+  assert.equal(store.meta('manualConflicts'),1);
+  await assert.rejects(engine.manual.action(stale,'retry'),{code:'manual_rules_changed'});
+  console.log('PASS revision conflict and duplicate summary, fresh selection required');
+  assert.deepEqual(await positions(),before);
+  assert.equal(engine.settings.enabled,false);
+  console.log('PASS manual run: applied, no root or related offsets consumed');
 } finally {
   globalThis.fetch=originalFetch;
   await Promise.allSettled([transport.disconnect(),reader.disconnect(),sender.disconnect(),admin.disconnect()]);

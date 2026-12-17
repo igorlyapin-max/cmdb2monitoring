@@ -86,3 +86,14 @@ Prometheus alert rules находятся в `deploy/observability/prometheus/cm
 | M-049 | M1 | cmdbdependencies2kafka | `dependency_recalculations_partial`, gauge, задачи | Нет | Частичные ошибки, включая ожидающие повторной публикации | Журнал пересчётов | Реализовано |
 | M-050 | M1 | cmdbdependencies2kafka | `dependency_pam_failures_total`, counter, запросы | Нет | Ошибки настройки и получения секрета без идентификаторов | Доступ к PAM | Реализовано |
 | M-051 | M1 | cmdbdependencies2kafka | `dependency_log_failures_total`, counter, записи | Нет | Ошибки доставки и пропуски логов Kafka при перегрузке и паузе | Доставка логов | Реализовано |
+| M-052 | M1 | cmdbdependencies2kafka | `dependency_manual_queue`, gauge, КЕ | Нет | КЕ в очереди ручных заданий, включая приостановленные | Ручной пересчёт | Реализовано |
+| M-053 | M1 | cmdbdependencies2kafka | `dependency_manual_waiting`, gauge, КЕ | Нет | КЕ в обработке или ожидающие подтверждения конвертера или Zabbix | Ручной пересчёт | Реализовано |
+| M-054 | M1 | cmdbdependencies2kafka | `dependency_manual_applied`, gauge, КЕ | Нет | Успешно обработанные КЕ в журнале ручных заданий | Ручной пересчёт | Реализовано |
+| M-055 | M1 | cmdbdependencies2kafka | `dependency_manual_failed`, gauge, КЕ | Нет | КЕ с ошибками в журнале ручных заданий | Ручной пересчёт | Реализовано |
+| M-056 | M1 | cmdbdependencies2kafka | `dependency_manual_skipped`, gauge, КЕ | Нет | Пропущенные КЕ в журнале ручных заданий | Ручной пересчёт | Реализовано |
+| M-057 | M1 | cmdbdependencies2kafka | `dependency_manual_last_duration_seconds`, gauge, секунды | Нет | Продолжительность последнего завершённого ручного задания | Ручной пересчёт | Реализовано |
+| M-058 | M1 | cmdbdependencies2kafka | `dependency_manual_revision_conflicts_total`, counter | Нет | Ручные задания, остановленные при конфликте ревизий правил | Состояние очереди | Реализовано |
+| M-059 | M1 | cmdbdependencies2kafka | `dependency_manual_stopped_total`, counter | Нет | Ручные задания, остановленные администратором или при ошибке подготовки | Состояние очереди | Реализовано |
+| M-060 | M1 | cmdbdependencies2kafka | `dependency_manual_read_failures_total`, counter | Нет | Ошибки чтения при ручной выборке и пересчёте | Состояние очереди | Реализовано |
+| M-061 | M1 | cmdbdependencies2kafka | `dependency_queue_recovered_total`, counter | Нет | Задачи очереди, восстановленные при запуске | Состояние очереди | Реализовано |
+| M-062 | M1 | cmdbdependencies2kafka | `dependency_queue_recovery_errors_total`, counter | Нет | Обнаруженные при восстановлении незавершённые задачи отменённых операций | Состояние очереди | Реализовано |

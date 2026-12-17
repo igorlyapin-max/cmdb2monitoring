@@ -5,6 +5,9 @@ info:
   x-information-flow: H0
   description: Отдельный контракт H1 и M1 сервиса cmdbdependencies2kafka (dev 5084, Docker 8080) приведён в cmdbdependencies2kafka.openapi.yaml.
 servers:
+  - url: /
+    description: Относительно выбранного внутреннего сервиса. Не публиковать во внешнюю сеть.
+x-internal-servers:
   - url: http://localhost:5080
     description: cmdbwebhooks2kafka dev
   - url: http://cmdbwebhooks2kafka:8080
@@ -25,6 +28,7 @@ paths:
       summary: Service health check
       operationId: getServiceHealth
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
         '200':
           description: Service is healthy
@@ -44,6 +48,7 @@ paths:
       summary: Service readiness check
       operationId: getServiceReadiness
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
         '200':
           description: Service is ready.
@@ -62,6 +67,7 @@ paths:
       summary: Service Prometheus metrics
       operationId: getServiceMetrics
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
         '200':
           description: Prometheus text exposition format.
@@ -169,6 +175,7 @@ components:
               pattern: '^[a-f0-9]{64}$'
             reachabilityIssues:
               type: array
+              maxItems: 100000
               description: Rules excluded or unreachable in the same snapshot as contentSha256.
               items:
                 type: object

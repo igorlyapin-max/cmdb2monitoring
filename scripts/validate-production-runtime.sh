@@ -151,8 +151,9 @@ for dockerfile in deploy/dockerfiles/*.Dockerfile; do
   reject_pattern "customer-ca|debian\.sources" "$dockerfile" "$dockerfile must not contain customer CA or package-source files."
 done
 
-require_pattern "wget -qO- http://127\.0\.0\.1:5090/ready" "deploy/dockerfiles/monitoring-ui-api.Dockerfile" "Monitoring UI image healthcheck must remain a loopback-only self-check."
-require_pattern "wget -qO- http://127\.0\.0\.1:5090/ready" "$COMPOSE_FILE" "Monitoring UI Compose healthcheck must remain a loopback-only self-check."
+require_pattern 'HEALTHCHECK .* CMD \["node", "/app/scripts/ready\.mjs"\]' "deploy/dockerfiles/monitoring-ui-api.Dockerfile" "Monitoring UI must run the Node readiness probe."
+require_pattern 'test: \["CMD", "node", "/app/scripts/ready\.mjs"\]' "$COMPOSE_FILE" "Monitoring UI Compose must use the same Node probe."
+require_pattern "const origin = 'http://127\.0\.0\.1:' \+ PORT;" "deploy/dockerfiles/node-ready.mjs" "Node probes must be loopback-only."
 
 require_pattern "ARG NODE_RUNTIME_IMAGE=node:22-alpine" "deploy/dockerfiles/monitoring-ui-api.Dockerfile" "Monitoring UI must keep a configurable Node base image."
 for dockerfile in deploy/dockerfiles/cmdbwebhooks2kafka.Dockerfile deploy/dockerfiles/cmdbkafka2zabbix.Dockerfile deploy/dockerfiles/zabbixrequests2api.Dockerfile deploy/dockerfiles/zabbixbindings2cmdbuild.Dockerfile; do

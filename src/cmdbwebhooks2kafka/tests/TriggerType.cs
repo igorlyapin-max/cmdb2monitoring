@@ -26,6 +26,11 @@ if (relatedTopic != "related" || relatedMessage.Key != "Office:11"
     throw new InvalidOperationException("Related event misrouted or card data leaked");
 
 var sent = webhook.Kafka.Sent.Count;
+await webhook.Post(new JsonObject
+{
+    ["eventType"] = "update", ["className"] = "Server", ["id"] = 7,
+    ["changedFields"] = new JsonArray(Enumerable.Repeat("Name", 4097).Select(s => (JsonNode?)s).ToArray())
+}.ToJsonString(), 400);
 foreach (var invalid in new[]
 {
     """{"TriggerType":"direct","triggerType":"dependency"}""",

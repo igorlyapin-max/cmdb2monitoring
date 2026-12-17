@@ -277,10 +277,10 @@ test('condition RHS and nested references reach all root cards; refresh changes 
   const cards = {
     Server: Array.from({ length: 5 }, (_, i) => ({
       _id: i + 1, Code: 'node' + i, Site: { _id: 9, description: 'do not send' },
-      PrimaryIp: '192.0.2.7', WriterId: '123', Password: 'private-card', _modified: 1
+      PrimaryIp: '192.0.2.7', WriterId: '123', Password: crypto.randomUUID(), _modified: 1
     })),
     Site: [{ _id: 9, Owner: 8, Name: 'unrelated' }],
-    Owner: [{ _id: 8, Network: '192.0.2.0/24', Alias: 'example', Password: 'unrelated' }]
+    Owner: [{ _id: 8, Network: '192.0.2.0/24', Alias: 'example', Password: crypto.randomUUID() }]
   };
   const { calls, active } = mockCmdb(t, { attributes, cards, size: 2, latency: 1 });
   const rules = rulesFor({
@@ -308,12 +308,13 @@ test('condition RHS and nested references reach all root cards; refresh changes 
     ['Site', '9', 'Server.Site.Owner.Alias'], ['Site', '9', 'Server.Site.Owner.Network']
   ]);
   for (const item of [first, ...first.edges]) assert.match(item.hash, /^[0-9a-f]{64}$/);
-  assert.doesNotMatch(JSON.stringify(first), /private-card|example|192\.0\.2\.0|unrelated|do not send/);
+  assert.doesNotMatch(JSON.stringify(first), /example|192\.0\.2\.0|unrelated|do not send/);
+  for (const card of [...cards.Server, ...cards.Owner]) assert.ok(!JSON.stringify(first).includes(card.Password));
   const project = (excludedFields = []) => graph.project(plan, 'Server', 1, { ...settings, excludedFields });
   cards.Server[0].WriterId = '456';
   cards.Server[0]._modified++;
   cards.Site[0].Name = 'changed';
-  cards.Owner[0].Password = 'changed';
+  cards.Owner[0].Password = crypto.randomUUID();
   const unchanged = await project();
   assert.equal(unchanged.hash, first.hash);
   assert.equal(unchanged.payload.zabbix_hostid, '456');
@@ -772,4 +773,96 @@ test('repeated reference targets stop a branch before its unreachable leaf, incl
   const after = await graph.project(plan, 'Server', 1);
   assert.equal(after.edges.filter(e => e.className === 'Extra').length, 2);
   assert.notEqual(before.hash, after.hash);
+});
+
+test('manual filter resolves lookup, reference, domain and RHS without changing CMDBuild or the dependency index',async t=>{
+  const {Engine}=await import('../engine.mjs');
+  const cards={Server:[1,2,3,4].map(_id=>({_id,Code:'A'+_id,Office:20,State:11,Pattern:'A',
+    zabbix_main_hostid:_id===4?'704':null})),Office:[{_id:20,IP:'192.0.2.1'}],Site:[{_id:30,Code:'KZ'}]};
+  const {calls}=mockCmdb(t,{
+    attributes:{Server:[ref('Office','Office'),{name:'State',type:'lookup',lookupType:'Status'},
+      {name:'Code'},{name:'Pattern'},{name:'zabbix_main_hostid'}],Office:[{name:'IP'}],Site:[{name:'Code'}]},
+    cards,extra:{'/lookup_types/Status/values':[{_id:11,code:'ready'}]},
+    relations:Object.fromEntries(cards.Server.map(({_id})=>['Server:'+_id,[{_sourceType:'Server',_sourceId:_id,
+      _destinationType:'Site',_destinationId:30}]]))
+  });
+  const rules=rulesFor({},[]);
+  rules.eventRoutingRules=[{eventType:'update',method:'host.update'}];
+  const store=new Store(':memory:');
+  t.after(()=>store.db.close());
+  const sent=[];
+  const engine=new Engine({store,source:'test',rules:async()=>rules,graph:createGraph(config),
+    transport:{connected:true,send:async event=>sent.push(event)}});
+  const manual=engine.manual;
+  const input={initiator:'operator',className:'Server',onlyEmptyMainHostId:true,
+    fields:{label:'Server.Code',pattern:'Server.Pattern',office:'Server.Office.IP',site:'Server.{domain:Site}.Code',state:'Server.State'},
+    expression:when(equals('state','ready'),equals('site','KZ'),
+      {operator:'regex',field:'label',pattern:'^'+'${pattern}'},
+      {operator:'ipv4In',field:'office',value:'192.0.2.0/24'}).expression};
+  const search=async()=>{
+    const {id}=await manual.create(input);
+    await manual.tick();
+    await manual.inFlight;
+    return manual.page(id,input.initiator,50,0);
+  };
+  const page=await search();
+  assert.equal(page.status,'ready',page.error);
+  assert.equal(page.matched,3);
+  assert.equal(page.items[0].values.office,'192.0.2.1');
+  assert.equal(page.items[0].values.site,'KZ');
+  assert.equal(sent.length,0);
+  manual.select(page.id,{initiator:'operator',selection:0,cardId:'2',selected:false});
+  await manual.start(page.id,{initiator:'operator',count:2,selection:1,confirm:true});
+  cards.Server[2].Code='B';
+  cards.Server.push({...cards.Server[0],_id:5});
+  await engine.tick();
+  assert.deepEqual(sent.map(item=>item.entityId),['1']);
+  assert.equal(sent[0].triggerType,'manual');
+  assert.equal(sent[0].payload.office,undefined);
+  assert.equal(manual.journal(page.id,10,0).items[1].reason,'manual_filter_changed');
+  assert.equal(engine.settings.enabled,false);
+  assert.equal(store.stats().entities,0);
+  delete cards.Server[0].Office;
+  assert.equal((await search()).error,'manual_field_unreadable');
+  assert.ok(calls.every(call=>(call.options.method ?? 'GET')==='GET'));
+});
+
+test('manual projections: explicit main ID, inaccessible suppression, incomplete domain and exact lookup ID',async t=>{
+  const card={_id:1,Code:'ci',AltId:null,Hold:null,State:11,zabbix_main_hostid:null};
+  const relations=[];
+  const choices=[{_id:21,code:'11'},{_id:11,code:'active'}];
+  mockCmdb(t,{cards:{Server:[card]},relations:{'Server:1':relations},extra:{'/lookup_types/Status/values':choices},
+    attributes:{Server:[{name:'AltId'},{name:'Hold'},{name:'zabbix_main_hostid'},{name:'State',type:'lookup',lookupType:'Status'}],
+      Site:[{name:'Code'}]}});
+  const graph=createGraph(config);
+  const rules=rulesFor({custom:field('AltId','Server.AltId'),blocked:field('Hold','Server.Hold')},[]);
+  rules.hostProfiles[0].zabbixHostIdField='custom';
+  rules.monitoringSuppressionRules=[{when:when(equals('blocked','1'))}];
+  const spec={className:'Server',fields:{state:'Server.State',site:'Server.{domain:Site}.Code'},onlyEmptyMainHostId:true};
+  const plan=await graph.discover(rules,spec);
+  const project=()=>graph.project(plan,'Server','1',settings);
+  const {preview}=await project();
+  assert.equal(preview.hostId,null);
+  assert.deepEqual({...preview.values},{state:'active',site:null});
+  card.AltId=707;
+  assert.equal((await project()).preview.hostId,'707');
+  delete card.Hold;
+  await assert.rejects(project,/manual_field_unreadable/);
+  card.Hold=null;
+  relations.push({_sourceType:'Server',_sourceId:1,_destinationType:'Site'});
+  await assert.rejects(project,/manual_relation_incomplete/);
+  relations.pop();
+  delete choices[1].code;
+  await assert.rejects(project,/manual_lookup_unreadable/);
+  rules.hostProfiles[0].when=when({operator:'not',items:[{operator:'any',items:[equals('className','Server'),equals('blocked','1')]}]});
+  assert.deepEqual((await graph.discover(rules,spec)).roots,[]);
+});
+
+test('manual: configured common host ID is visible even when the default attribute is empty',async t=>{
+  const card={_id:1,zabbix_main_hostid:null,LegacyBinding:703};
+  mockCmdb(t,{cards:{Server:[card]},attributes:{Server:[{name:'LegacyBinding'},{name:'zabbix_main_hostid'}]}});
+  const graph=createGraph(config);
+  const rules=rulesFor({zabbixHostId:field('LegacyBinding','Server.LegacyBinding')},[]);
+  const plan=await graph.discover(rules,{className:'Server',fields:{},onlyEmptyMainHostId:true});
+  assert.equal((await graph.project(plan,'Server','1',settings)).preview.hostId,'703');
 });

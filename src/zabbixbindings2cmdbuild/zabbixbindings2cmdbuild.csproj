@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>zabbixbindings2cmdbuild</AssemblyName>
+    <UserSecretsId>cmdb2monitoring-writeback-a38fb1d4-9940-4bcd-b285-742594728901</UserSecretsId>
     <RootNamespace>ZabbixBindings2Cmdbuild</RootNamespace>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

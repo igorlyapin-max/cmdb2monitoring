@@ -32,7 +32,11 @@ cleanup() {
 trap cleanup EXIT
 
 phase 'build monitoring-ui-api image'
-docker build \
+build_args=()
+if [[ -n "${NODE_RUNTIME_IMAGE:-}" ]]; then
+  build_args+=(--build-arg "NODE_RUNTIME_IMAGE=$NODE_RUNTIME_IMAGE")
+fi
+docker build "${build_args[@]}" --target gkm-runtime \
   --build-arg "APPLICATION_VERSION=$version" \
   --file deploy/dockerfiles/monitoring-ui-api.Dockerfile \
   --tag "$image" \
@@ -82,7 +86,7 @@ for _ in $(seq 1 20); do
   if compose exec --no-TTY --user 10001:10001 monitoring-ui-api \
     sh -ec 'test -w /app/data && test -w /app/state && touch /app/data/.smoke-write /app/state/.smoke-write && rm /app/data/.smoke-write /app/state/.smoke-write' \
     && compose exec --no-TTY monitoring-ui-api \
-      sh -ec "wget -qO- http://127.0.0.1:5090/ready | grep -q '\"ready\":true' && wget -qO- http://127.0.0.1:5090/health | grep -q '\"applicationVersion\":\"$version\"'"; then
+      node /app/scripts/ready.mjs "$version"; then
     ready=true
     break
   fi
@@ -119,18 +123,20 @@ compose exec --no-TTY --user 10001:10001 monitoring-ui-api sh -ec '
   '\'' "$password"
 '
 compose restart monitoring-ui-api >/dev/null
+ready=false
 for _ in $(seq 1 20); do
   if compose exec --no-TTY --user 10001:10001 monitoring-ui-api \
     sh -ec 'grep -q '"'"'https://monitoring-webhook.example.local/webhooks/cmdbuild'"'"' /app/state/ui-settings.json' \
     && compose exec --no-TTY monitoring-ui-api \
-      sh -ec "wget -qO- http://127.0.0.1:5090/ready | grep -q '\"ready\":true'"; then
+      node /app/scripts/ready.mjs "$version"; then
+    ready=true
     phase 'Runtime Settings persistence smoke passed'
     break
   fi
   sleep 1
 done
 
-if ! compose exec --no-TTY --user 10001:10001 monitoring-ui-api \
+if [[ "$ready" != true ]] || ! compose exec --no-TTY --user 10001:10001 monitoring-ui-api \
   sh -ec 'grep -q '"'"'https://monitoring-webhook.example.local/webhooks/cmdbuild'"'"' /app/state/ui-settings.json'; then
   echo 'Runtime Settings did not persist across BFF restart' >&2
   exit 1

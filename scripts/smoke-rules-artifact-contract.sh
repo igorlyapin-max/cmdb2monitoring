@@ -71,10 +71,11 @@ fi
 
 ready=false
 for _ in $(seq 1 30); do
-  if compose exec --no-TTY monitoring-ui-api sh -ec '
-    wget -qO- http://127.0.0.1:5090/ready | grep -q ready \
-      && wget -qO- http://cmdbkafka2zabbix:8080/ready | grep -q ready
-  '; then
+  if compose exec --no-TTY monitoring-ui-api node /app/scripts/ready.mjs \
+    && compose exec --no-TTY monitoring-ui-api node --input-type=module -e '
+      const r = await fetch("http://cmdbkafka2zabbix:8080/ready", {redirect:"error", signal:AbortSignal.timeout(4000)});
+      if (!r.ok || (await r.json()).status !== "ready") process.exitCode = 1;
+    '; then
     ready=true
     break
   fi

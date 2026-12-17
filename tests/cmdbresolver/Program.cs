@@ -995,7 +995,7 @@ static CmdbSourceFieldResolver CreateResolver(FakeCmdbuild cmdb, int lookupCache
         {
             BaseUrl = "http://cmdbuild.test",
             Username = "admin",
-            Password = "admin",
+            Password = Guid.NewGuid().ToString("N"),
             RequestTimeoutMs = 5000,
             MaxPathDepth = 2,
             Enabled = true,
@@ -1012,7 +1012,7 @@ static async Task FailedBindingLookup()
     using var client = new HttpClient(cmdb);
     var resolver = new CmdbZabbixHostBindingResolver(client, Options.Create(new CmdbuildOptions
     {
-        BaseUrl = "https://fixture.invalid", Username = "test", Password = "test"
+        BaseUrl = "https://fixture.invalid", Username = "test", Password = Guid.NewGuid().ToString("N")
     }), NullLogger<CmdbZabbixHostBindingResolver>.Instance);
     var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(options), options, resolver);
     var rules = ProfileSelectionFixture();

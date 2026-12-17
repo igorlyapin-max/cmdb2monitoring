@@ -72,10 +72,17 @@ run_args=(
   --publish "127.0.0.1::${port}"
   --env ASPNETCORE_ENVIRONMENT=Development
 )
+if [[ "$service" == cmdbkafka2zabbix || "$service" == zabbixbindings2cmdbuild ]]; then
+  # Image checks never use an operator's CMDBuild credentials.
+  Cmdbuild__Password="$(openssl rand -hex 32)"
+  export Cmdbuild__Password
+  run_args+=(--env Cmdbuild__Password)
+fi
 if [[ "$service" == "cmdbkafka2zabbix" ]]; then
   run_args+=(
     --mount "type=bind,source=${ROOT_DIR}/rules,target=/app/rules,readonly"
     --env ConversionRules__BaseDirectory=/app
+    --env ConversionRules__RepositoryPath=/app
     --env ConversionRules__RulesFilePath=rules/cmdbuild-to-zabbix-host-create.json
   )
 elif [[ "$service" == "monitoring-ui-api" ]]; then

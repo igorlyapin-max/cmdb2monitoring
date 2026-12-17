@@ -23,9 +23,10 @@ public sealed class GitConversionRulesProvider(
     private string? cachedContentSha256;
     private bool startupPullAttempted;
 
-    public async Task<ConversionRulesDocument> GetRulesAsync(CancellationToken cancellationToken)
+    public async Task<(ConversionRulesDocument Rules, string Sha256)> GetSnapshotAsync(CancellationToken cancellationToken)
     {
-        return (await LoadRulesAsync(forceReload: false, refreshStorage: false, cancellationToken)).Rules;
+        var snapshot = await LoadRulesAsync(forceReload: false, refreshStorage: false, cancellationToken);
+        return (snapshot.Rules, snapshot.Sha256);
     }
 
     public async Task<ConversionRulesStatusResult> GetStatusAsync(CancellationToken cancellationToken)

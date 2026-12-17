@@ -206,7 +206,7 @@ public sealed class KafkaConversionWorker(
         long publishMs = 0;
         long stateCommitMs = 0;
 
-        var rules = await rulesProvider.GetRulesAsync(cancellationToken);
+        var (rules, revision) = await rulesProvider.GetSnapshotAsync(cancellationToken);
         rulesMs = stageStopwatch.ElapsedMilliseconds;
         CmdbSourceEvent source;
         var headerCorrelation = KafkaCorrelation.Read(consumed.Message.Headers);
@@ -218,7 +218,8 @@ public sealed class KafkaConversionWorker(
             source = eventReader.Read(consumed.Message.Value ?? throw new JsonException("Empty Kafka value."), rules);
             if (source.RecalculationId is not null || headerCorrelation is null)
                 correlationId = KafkaCorrelation.Ensure(source.CorrelationId ?? correlationId);
-            source = await fieldResolver.ResolveAsync(source, rules, cancellationToken);
+            if (source.RulesRevision is null || source.RulesRevision == revision)
+                source = await fieldResolver.ResolveAsync(source, rules, cancellationToken);
             readResolveMs = stageStopwatch.ElapsedMilliseconds;
             logger.LogBasic(
                 debugLoggingOptions,
@@ -272,7 +273,9 @@ public sealed class KafkaConversionWorker(
         }
 
         stageStopwatch.Restart();
-        var results = await converter.ConvertAsync(source, rules, cancellationToken);
+        IReadOnlyList<ZabbixConversionResult> results = source.RulesRevision is { } expected && expected != revision
+            ? [ZabbixConversionResult.Skipped(source, "host.update", "manual_rules_changed")]
+            : await converter.ConvertAsync(source, rules, cancellationToken);
         convertMs = stageStopwatch.ElapsedMilliseconds;
         var publishableResults = results.Where(result => result.ShouldPublish).ToArray();
         string? SkipReason(ZabbixConversionResult result) =>

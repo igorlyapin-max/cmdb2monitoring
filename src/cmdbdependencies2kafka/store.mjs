@@ -70,6 +70,12 @@ export class Store {
       CREATE INDEX IF NOT EXISTS reverse_path ON edges(related,rid);
       CREATE TABLE IF NOT EXISTS inbox(k TEXT PRIMARY KEY, time INTEGER,event TEXT,attempt INTEGER DEFAULT 0,due INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS pending_inbox ON inbox(due) WHERE event IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS manual_jobs(id TEXT PRIMARY KEY,owner TEXT NOT NULL,source TEXT NOT NULL,
+        spec TEXT NOT NULL,revision TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,expires INTEGER,
+        scanned INTEGER NOT NULL DEFAULT 0,matched INTEGER NOT NULL DEFAULT 0,selection INTEGER NOT NULL DEFAULT 0,error TEXT);
+      CREATE TABLE IF NOT EXISTS manual_cards(job TEXT REFERENCES manual_jobs(id) ON DELETE CASCADE,
+        card TEXT, preview TEXT, selected INTEGER DEFAULT 1, PRIMARY KEY(job,card));
+      CREATE INDEX IF NOT EXISTS manual_selected ON manual_cards(job,selected,card);
       CREATE TABLE IF NOT EXISTS ops(id TEXT PRIMARY KEY, time INTEGER,className TEXT,cardId TEXT,eventType TEXT,
         correlationId TEXT,reason TEXT,control TEXT,finished INTEGER);
       CREATE INDEX IF NOT EXISTS pending_group ON ops(className,cardId) WHERE control='pending';
@@ -102,9 +108,20 @@ export class Store {
       }
       if (!this.get("SELECT 1 FROM pragma_table_info('tasks') WHERE name='previousRun'"))
         this.db.exec('ALTER TABLE tasks ADD COLUMN previousRun TEXT');
-      this.run("UPDATE tasks SET status='queued',run=NULL WHERE status='processing'");
+      if (!this.get("SELECT 1 FROM pragma_table_info('tasks') WHERE name='retryReason'"))
+        this.db.exec('ALTER TABLE tasks ADD COLUMN retryReason TEXT');
+      // A cancelled job must never retain a live lock, even after an interrupted shutdown.
+      const cancelled=this.run(`UPDATE tasks SET status='cancelled',run=NULL WHERE status IN ('processing','queued')
+        AND op IN (SELECT id FROM ops WHERE control='cancelled')`).changes;
+      this.recovered=cancelled+this.run("UPDATE tasks SET status='queued',run=NULL WHERE status='processing'").changes;
+      if (this.recovered) this.put('queueRecovered',this.meta('queueRecovered',0)+this.recovered);
+      if (cancelled) this.put('queueRecoveryErrors',this.meta('queueRecoveryErrors',0)+cancelled);
+      for (const {id} of this.all("SELECT id FROM ops WHERE control='cancelled' AND finished IS NULL"))
+        this.complete(id,Date.now());
       this.run("UPDATE ops SET control='queued' WHERE control='paused' AND finished IS NOT NULL");
     });
+    this.run("UPDATE manual_jobs SET status='waiting',scanned=0,matched=0 WHERE status='scanning'");
+    this.run("DELETE FROM manual_cards WHERE job IN (SELECT id FROM manual_jobs WHERE status='waiting')");
     this.settings = this.meta('settings', defaults);
   }
   run(sql,...args) { return this.db.prepare(sql).run(...args); }
@@ -124,7 +141,7 @@ export class Store {
     if (!patch || Array.isArray(patch) || typeof patch !== 'object') invalid('Некорректные параметры');
     const cfg = {...this.settings,...patch};
     for (const key of Object.keys(patch)) if (!Object.hasOwn(defaults,key)) invalid('Неизвестный параметр');
-    if (typeof cfg.enabled !== 'boolean' || !Array.isArray(cfg.excludedFields)
+    if (typeof cfg.enabled !== 'boolean' || !Array.isArray(cfg.excludedFields) || cfg.excludedFields.length > 512
         || cfg.excludedFields.some(field => typeof field !== 'string' || !/^[\p{L}\p{N}_-]{1,128}$/u.test(field)))
       invalid('Некорректное значение настройки');
     for (const [key,max] of Object.entries(limits)) {
@@ -148,6 +165,7 @@ export class Store {
   }
   decide(entries) {
     if (!Array.isArray(entries) || !entries.length) invalid('Нет выбранных классов');
+    if (entries.length > 1000) invalid('За один запрос можно принять решения для 1000 классов.');
     const candidates = this.candidates();
     const values = new Map(this.meta('decisions',[]).map(d => [d.className,d]));
     for (const item of entries) {
@@ -312,11 +330,28 @@ export class Store {
     }
     return {eligible,blocked:eligible.length ? null : blocked};
   }
-  restoreRetries(run,now,op=null) {
+  stopManual(id,reason,now) {
+    const first=this.run("UPDATE manual_jobs SET error=? WHERE id=? AND error IS NULL",reason,id).changes;
+    if (first) {
+      this.put('manualStopped',this.meta('manualStopped',0)+1);
+      if (reason==='manual_rules_changed') this.put('manualConflicts',this.meta('manualConflicts',0)+1);
+    }
+    this.run(`UPDATE tasks SET status='failed',reason=CASE WHEN previousRun IS NULL THEN ? ELSE reason END,
+      retryReason=CASE WHEN previousRun IS NOT NULL THEN ? END,run=nullif(previousRun,''),previousRun=NULL
+      WHERE op=? AND status='queued'`,reason,reason,id);
+    this.complete(id,now);
+  }
+  restoreRetries(run,now,op=null,retryReason=null) {
     // A retry that never reached Kafka must not replace the original failure.
-    const restored=this.all(`UPDATE tasks SET status='failed',run=nullif(previousRun,''),previousRun=NULL
-      WHERE run=? AND previousRun IS NOT NULL AND status='processing' AND (? IS NULL OR op=?) RETURNING op`,run,op,op);
+    const restored=this.all(`UPDATE tasks SET status='failed',run=nullif(previousRun,''),previousRun=NULL,retryReason=?
+      WHERE run=? AND previousRun IS NOT NULL AND status='processing' AND (? IS NULL OR op=?) RETURNING op`,retryReason,run,op,op);
     for (const task of restored) this.complete(task.op,now);
+  }
+  checkManualConflict(id) {
+    if (this.get(`SELECT 1 FROM tasks t JOIN tasks other ON other.c=t.c AND other.id=t.id AND other.op!=t.op
+        JOIN ops o ON o.id=other.op WHERE t.op=? AND t.status IN ('queued','failed')
+        AND o.reason='manual' AND other.status IN ('queued','processing','sent','converted') LIMIT 1`,id))
+      throw Object.assign(Error('Manual operation already running for this CI'),{status:409,code:'manual_overlap'});
   }
   action(id,action,now,context) {
     if (!uuid(id)) invalid('Некорректный идентификатор операции');
@@ -328,10 +363,14 @@ export class Store {
       stale('Недопустимое действие для текущего состояния');
     this.tx(() => {
       if (action === 'retry') {
+        if (op.reason==='manual') {
+          this.checkManualConflict(id);
+          this.run('UPDATE manual_jobs SET error=NULL WHERE id=?',id);
+        }
         const {eligible,blocked}=this.retryCandidates(op,context);
         if (!eligible.length) throw Object.assign(new Error('Нет актуальных ошибок для повтора'),
           {status:409,retryBlockedReason:blocked});
-        const queue=this.db.prepare(`UPDATE tasks SET status='queued',previousRun=coalesce(run,''),run=NULL,attempt=0,
+        const queue=this.db.prepare(`UPDATE tasks SET status='queued',retryReason=NULL,previousRun=coalesce(run,''),run=NULL,attempt=0,
           manualRetries=manualRetries+1,merged=0,due=?,first=? WHERE op=? AND c=? AND id=? AND status='failed'`);
         for (const row of eligible) queue.run(now,now,id,row.c,row.id);
         this.put('manualRetries',this.meta('manualRetries',0)+eligible.length);
@@ -350,15 +389,15 @@ export class Store {
   // Coalesce only approved tasks. A change arriving after the claim belongs to a new run.
   claim(now,limit) {
     const roots = this.all(`SELECT t.c,t.id FROM tasks t JOIN ops o ON t.op=o.id
-      WHERE o.control='queued' AND t.status='queued'
+      WHERE o.control='queued' AND t.status='queued' AND o.reason!='manual'
         AND NOT EXISTS (SELECT 1 FROM tasks b JOIN ops p ON p.id=b.op
-          WHERE b.c=t.c AND b.id=t.id AND b.status='queued' AND p.control IN ('pending','paused'))
+          WHERE b.c=t.c AND b.id=t.id AND b.status='queued' AND p.reason!='manual' AND p.control IN ('pending','paused'))
       GROUP BY t.c,t.id HAVING max(t.due)<=? OR (min(t.first)+?<=?
         AND max(CASE WHEN t.attempt>0 THEN t.due ELSE 0 END)<=?)
       ORDER BY min(t.first) LIMIT ?`,now,this.settings.maxDelaySeconds*1000,now,now,limit);
     return this.tx(() => roots.map(root => {
       const rows = this.all(`SELECT t.*,o.className,o.cardId,o.eventType,o.correlationId FROM tasks t JOIN ops o ON t.op=o.id
-        WHERE t.c=? AND t.id=? AND t.status='queued' AND o.control='queued' ORDER BY t.first,t.rowid`,root.c,root.id);
+        WHERE t.c=? AND t.id=? AND t.status='queued' AND o.control='queued' AND o.reason!='manual' ORDER BY t.first,t.rowid`,root.c,root.id);
       const run = randomUUID();
       for (const [i,row] of rows.entries()) this.run("UPDATE tasks SET status='processing',run=?,merged=max(merged,?) WHERE op=? AND c=? AND id=?",
         run,i?1:0,row.op,row.c,row.id);
@@ -366,21 +405,21 @@ export class Store {
     }));
   }
   setRun(run,status,reason,now,partial=false) {
-    this.run('UPDATE tasks SET previousRun=NULL,status=?,reason=?,due=?,partial=? WHERE run=?',status,reason,now,Number(partial),run);
+    this.run('UPDATE tasks SET previousRun=NULL,retryReason=NULL,status=?,reason=?,due=?,partial=? WHERE run=?',status,reason,now,Number(partial),run);
     if (terminal.includes(status)) {
       const ops = this.all('SELECT DISTINCT op FROM tasks WHERE run=?',run);
       for (const {op} of ops) this.complete(op,now);
     }
   }
-  failure(item,now) {
+  failure(item,now,reason='dispatch_failed') {
     return this.tx(() => {
       // The producer can time out after the consumer has already confirmed delivery.
       if (!this.get("SELECT 1 FROM tasks WHERE run=? AND status='processing'",item.run)) return false;
       const attempt = Math.max(...item.rows.map(r=>r.attempt))+1;
       if (attempt >= this.settings.attempts) {
-        this.restoreRetries(item.run,now);
-        this.setRun(item.run,'failed','dispatch_failed',now);
-        this.run('INSERT OR IGNORE INTO dead VALUES(?,?)',item.run,JSON.stringify({recalculationId:item.run,reason:'dispatch_failed'}));
+        this.restoreRetries(item.run,now,null,reason==='dispatch_failed' ? null : reason);
+        this.setRun(item.run,'failed',reason,now);
+        this.run('INSERT OR IGNORE INTO dead VALUES(?,?)',item.run,JSON.stringify({recalculationId:item.run,reason}));
       } else {
         const due = now + Math.min(3600000, this.settings.retrySeconds * 1000 * 2 ** (attempt-1));
         this.run("UPDATE tasks SET attempt=?,due=?,status='queued',reason=coalesce(reason,'retry'),run=NULL WHERE run=?",attempt,due,item.run);
@@ -403,7 +442,13 @@ export class Store {
       // publication interrupted before its manifest must never count.
       if (summary) {
         if (!this.run('INSERT OR IGNORE INTO manifests VALUES(?,?,?)',run,attemptId,
-          JSON.stringify({requestIds,skipped,reasons})).changes) return;
+          JSON.stringify({requestIds,skipped,reasons,profiles:Array.isArray(result.profiles)
+            ? result.profiles.filter(entry=>entry && (requestIds.includes(entry.requestId) || reasons.includes(entry.reason)))
+              .slice(0,published+skipped).map(entry=>({
+                profile:typeof entry.profile==='string' ? entry.profile.slice(0,256) : null,
+                requestId:requestIds.includes(entry.requestId) ? entry.requestId : null,
+                reason:reasons.includes(entry.reason) ? entry.reason : null
+              })) : undefined})).changes) return;
       } else {
         const error = reasonCode(result.errorCode) ? result.errorCode : 'writer_error';
         if (!this.run('INSERT OR IGNORE INTO receipts(run,attemptId,requestId,success,errorCode) VALUES(?,?,?,?,?)',
@@ -411,6 +456,10 @@ export class Store {
         // An early receipt proves publication, not application. Await the manifest
         // instead of dispatching a new run if the producer times out meanwhile.
         this.run("UPDATE tasks SET status='sent',reason=NULL,previousRun=NULL,partial=0,due=? WHERE run=? AND status='processing'",now,run);
+      }
+      if (summary && reasons.includes('manual_rules_changed')) {
+        const job=this.get("SELECT t.op FROM tasks t JOIN ops o ON t.op=o.id WHERE t.run=? AND o.reason='manual'",run);
+        if (job) this.stopManual(job.op,'manual_rules_changed',now);
       }
       this.resolveOutcome(run,now,attemptId);
     });
@@ -442,43 +491,52 @@ export class Store {
     else if (!replies.length) this.setRun(run,'skipped',reasons[0] || 'no_output',now);
     else this.setRun(run,'applied',expected.skipped ? 'partial_skip' : null,now);
   }
-  expire(now) {
-    const overdue=this.all("SELECT DISTINCT run FROM tasks WHERE status IN ('sent','converted') AND due<?",now-3600000);
+  expire(now,manualOnly=false) {
+    const overdue=this.all(`SELECT DISTINCT t.run FROM tasks t JOIN ops o ON o.id=t.op
+      WHERE t.status IN ('sent','converted') AND t.due<? AND (?=0 OR o.reason='manual')`,now-3600000,Number(manualOnly));
     if (overdue.length) this.tx(()=>{
       for (const {run} of overdue) this.resolveOutcome(run,now);
     });
   }
-  journal(id,limit,offset,now,context) {
+  journal(id,limit,offset,now,context,manual=false) {
     if (id!=null) {
       if (!uuid(id)) invalid('Некорректный идентификатор операции');
       if (!this.get('SELECT 1 FROM ops WHERE id=?',id)) stale('Операция не найдена');
       return {items:this.all(`SELECT t.c className,t.id cardId,t.path,t.status,t.reason,coalesce(nullif(t.previousRun,''),t.run) recalculationId,
-        o.correlationId,m.attemptId,t.partial,t.manualRetries,m.summary
+        o.correlationId,m.attemptId,t.partial,t.retryReason,t.manualRetries,m.summary
         FROM tasks t JOIN ops o ON t.op=o.id LEFT JOIN manifests m ON coalesce(nullif(t.previousRun,''),t.run)=m.run
         WHERE t.op=? ORDER BY t.c,t.id LIMIT ? OFFSET ?`,id,limit,offset).map(({summary,partial,...task})=>{
           const manifest=summary && JSON.parse(summary);
-          return {...task,partial:Boolean(partial),reasons:manifestReasons(manifest)};
+          const profiles=manifest?.profiles?.map(entry=>{
+            const receipt=entry.requestId && this.get('SELECT success,errorCode FROM receipts WHERE run=? AND attemptId=? AND requestId=?',
+              task.recalculationId,task.attemptId,entry.requestId);
+            return {...entry,status:!entry.requestId ? (businessSkips.has(entry.reason)?'skipped':'failed')
+              : receipt ? receipt.success?'applied':'failed' : 'unconfirmed',reason:entry.reason || receipt?.errorCode || null};
+          });
+          return {...task,partial:Boolean(partial),reasons:manifestReasons(manifest),...(profiles ? {profiles} : {})};
         }),
       total:this.get('SELECT count(*) n FROM tasks WHERE op=?',id).n};
     }
-    const items = this.all(`SELECT * FROM ops ORDER BY time DESC,rowid DESC LIMIT ? OFFSET ?`,limit,offset).map(op=>{
+    const scope = manual ? "reason='manual'" : "reason!='manual'";
+    const items = this.all(`SELECT * FROM ops WHERE ${scope} ORDER BY time DESC,rowid DESC LIMIT ? OFFSET ?`,limit,offset).map(op=>{
       const counts = this.get(`SELECT count(*) found,coalesce(sum(status IN ('skipped','applied','failed')),0) processed,
+        coalesce(sum(status='applied'),0) applied,coalesce(sum(status='cancelled'),0) cancelled,
         coalesce(sum(status='failed'),0) failed,coalesce(sum(merged),0) merged,coalesce(sum(status='skipped'),0) ignored,
         coalesce(sum(partial),0) partial,coalesce(sum(manualRetries),0) manualRetries,
         max(status='processing') processing,max(status='sent') sent,max(status='converted') converted FROM tasks WHERE op=?`,op.id);
       const status = op.control !== 'queued' ? op.control : op.finished!==null ? counts.failed?'failed':'completed'
         : counts.processing?'processing':counts.sent?'sent':counts.converted?'converted':'queued';
-      const retryBlockedReason=status==='failed' ? this.retryCandidates(op,context,true).blocked ?? undefined : undefined;
+      const retryBlockedReason=!manual && status==='failed' ? this.retryCandidates(op,context,true).blocked ?? undefined : undefined;
       return {...op,retryBlockedReason,...counts,createdAt:iso(op.time),status,durationMs:(op.finished??now)-op.time,
         bulk:counts.found>this.settings.bulkThreshold};
     });
-    return {items,total:this.get('SELECT count(*) n FROM ops').n};
+    return {items,total:this.get(`SELECT count(*) n FROM ops WHERE ${scope}`).n};
   }
   stats() {
     return this.get(`WITH active AS (SELECT t.first,o.control FROM tasks t JOIN ops o ON t.op=o.id
-        WHERE t.status='queued' AND (o.control!='queued' OR NOT EXISTS (
+        WHERE o.reason!='manual' AND t.status='queued' AND (o.control!='queued' OR NOT EXISTS (
           SELECT 1 FROM tasks b JOIN ops p ON b.op=p.id WHERE b.c=t.c AND b.id=t.id
-          AND b.status='queued' AND p.control IN ('pending','paused'))))
+          AND p.reason!='manual' AND b.status='queued' AND p.control IN ('pending','paused'))))
       SELECT (SELECT count(*) FROM roots) entities,
       (SELECT count(*) FROM (SELECT DISTINCT related,rid FROM edges)) cards,
       (SELECT count(*) FROM edges) edges,(SELECT count(*) FROM active WHERE control='queued') queued,
@@ -486,13 +544,15 @@ export class Store {
       (SELECT count(*) FROM active WHERE control='pending') waiting,
       (SELECT count(*) FROM active WHERE control='paused') paused,
       (SELECT count(*) FROM dead) dead,
-      (SELECT count(*) FROM tasks WHERE partial=1) partial,
-      (SELECT count(*) FROM tasks WHERE status='failed') failed,(SELECT count(*) FROM ops WHERE control='pending') pending`);
+      (SELECT count(*) FROM tasks t JOIN ops o ON o.id=t.op WHERE t.partial=1 AND o.reason!='manual') partial,
+      (SELECT count(*) FROM tasks t JOIN ops o ON o.id=t.op WHERE t.status='failed' AND o.reason!='manual') failed,
+      (SELECT count(*) FROM ops WHERE control='pending') pending`);
   }
   clean(now) {
     const cutoff = now - this.settings.retentionDays*86400000;
     this.tx(()=>{
       this.run('DELETE FROM ops WHERE finished<?',cutoff);
+      this.run("DELETE FROM manual_jobs WHERE status='started' AND NOT EXISTS (SELECT 1 FROM ops WHERE ops.id=manual_jobs.id)");
       this.run('DELETE FROM inbox WHERE time<? AND event IS NULL',cutoff);
       this.run('DELETE FROM manifests WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.run=manifests.run OR tasks.previousRun=manifests.run)');
       this.run('DELETE FROM receipts WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.run=receipts.run OR tasks.previousRun=receipts.run)');

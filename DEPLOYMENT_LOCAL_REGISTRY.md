@@ -120,8 +120,13 @@ Canonical CI использует тот же helper с `DELIVERY_MODE=canonical
 
 Предположения для customer base images:
 
-- Node base image сохраняет Alpine family (`node:22-alpine`); `node:22-bookworm-slim` нельзя
-  подставлять в текущий Dockerfile, потому что он использует `apk`.
+- База по умолчанию: `node:22-alpine`. Для BFF и worker подходят и подготовленные
+  `node:22-bookworm-slim` с `groupadd`, `useradd` и `/usr/sbin/nologin`.
+  При отсутствии утилит создания пользователя Dockerfile устанавливает `shadow` через
+  `apk` только на Alpine; для остальных баз предоставьте утилиты заранее.
+  Нужен Node.js не ниже 22.13 с `node:sqlite` для worker. Установка пакетов и запуск
+  должны использовать одну и ту же базу. Проверка готовности не требует `wget`.
+  На runner необходим `openssl` для одноразовой тестовой настройки CMDBuild при smoke.
 - .NET требует раздельные совместимые SDK и ASP.NET runtime images.
 - В base image уже установлены root и intermediate CA без private key, обновлен OS trust store,
   а Node image задает `NODE_EXTRA_CA_CERTS` на подготовленный CA bundle.

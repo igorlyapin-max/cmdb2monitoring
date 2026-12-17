@@ -269,7 +269,8 @@ function validateTemplates() {
     assert.equal(w.deploy.replicas, 1);
     assert.equal(e.PORT, '8080');
     assert.equal(e.HOST, '0.0.0.0');
-    assert.match(w.healthcheck.test.join(' '), /127\.0\.0\.1:8080\/ready/);
+    assert.deepEqual(w.healthcheck.test, ['CMD', 'node', '/app/scripts/ready.mjs']);
+    assert.deepEqual(services[bff].healthcheck.test, w.healthcheck.test);
     assert.equal(w.ports, undefined);
     assert.equal(w.profiles, undefined);
     for (const name of Object.keys(defaults)) assert.deepEqual(services[name].ports, defaults[name].ports);

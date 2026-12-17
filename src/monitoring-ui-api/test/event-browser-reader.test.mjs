@@ -5,6 +5,19 @@ import { EventBrowserReadError, readKafkaTopicMessages } from '../lib/event-brow
 
 const topic = { name: 'customer.pipeline', service: 'converter', direction: 'output' };
 
+test('reader bounds the timer even for invalid settings and cancels it when done', async () => {
+  for (const [readTimeoutMs, expected] of [[0, 500], [999999, 30000], [NaN, 2500], [Infinity, 2500], [700.8, 700]]) {
+    const { kafka } = createKafkaFixture({ messages: ['4'] });
+    let timer;
+    await readKafkaTopicMessages({
+      kafka, topic, maxMessages: 1, readTimeoutMs, groupId: 'timer-test',
+      sleep: async (ms, _, { signal }) => { timer = { ms, signal }; }
+    });
+    assert.equal(timer.ms, expected);
+    assert.ok(timer.signal.aborted);
+  }
+});
+
 test('reads the selected tail window and closes Kafka clients', async () => {
   const fixture = createKafkaFixture({ messages: ['3', '4'] });
   const items = await readKafkaTopicMessages({

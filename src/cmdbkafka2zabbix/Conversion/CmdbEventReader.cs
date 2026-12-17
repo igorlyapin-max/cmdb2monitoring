@@ -26,7 +26,11 @@ public sealed class CmdbEventReader
 
         // Only the outer Kafka envelope is authoritative. Card fields are never control metadata.
         var trigger = ReadString(root, "triggerType");
-        if (trigger == "dependency")
+        var revision = trigger == "manual" ? ReadString(root, "rulesRevision") : null;
+        if (trigger == "manual" && (receivedAt is null || entityType is null ||
+            revision is not { Length: 64 } || !revision.All(char.IsAsciiHexDigitLower)))
+            throw new JsonException("Invalid manual recalculation envelope.");
+        if (trigger is "dependency" or "manual")
         {
             recalculationId = ReadString(root, "recalculationId");
             var className = ReadString(root, "className");
@@ -75,7 +79,8 @@ public sealed class CmdbEventReader
             Payload: payload.Clone())
         {
             CorrelationId = correlationId,
-            RecalculationId = recalculationId
+            RecalculationId = recalculationId,
+            RulesRevision = revision
         };
     }
 

@@ -17,7 +17,7 @@ test('production rejects unsafe CMDB endpoints before PAM lookup or sending any 
   const credentials = t.mock.fn(async () => ({token: 'fixture'}));
   for (const baseUrl of ['http://cmdb.test', 'http://127.0.0.1', 'https:cmdb.test', 'https://cmdb.test:0',
     'https://user:pass@cmdb.test', 'https://cmdb.test/?query', 'https://cmdb.test/#fragment']) {
-    for (const auth of [{credentials}, {token: 'fixture'}, {username: 'reader', password: 'fixture'}]) {
+    for (const auth of [{credentials}, {token: crypto.randomUUID()}, {username: 'reader', password: crypto.randomUUID()}]) {
       await assert.rejects(createReader({baseUrl, ...auth}).item('/classes/Asset'), {message: 'cmdb_invalid_endpoint'});
     }
   }

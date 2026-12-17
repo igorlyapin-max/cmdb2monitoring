@@ -154,6 +154,13 @@ test('webhook Authorization sync writes only mismatched headers on owned hooks a
     assert.deepEqual(cmdbuild.webhookWrites, []);
     await configureWebhookReceiver(call, receiver);
 
+    const oversized = await call('/api/cmdbuild/webhooks/sync-authorization', {
+      method: 'POST', body: { codes: Array.from({ length: 1001 }, (_, i) => 'hook' + i) }
+    });
+    assert.equal(oversized.status, 400);
+    assert.equal(oversized.body.error, 'webhook_sync_limit');
+    assert.deepEqual(cmdbuild.webhookWrites, []);
+
     cmdbuild.failWebhookUpdate('retry');
     const initial = await sync();
     assert.equal(initial.status, 200);

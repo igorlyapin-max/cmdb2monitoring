@@ -22,4 +22,6 @@ public sealed record CmdbSourceEvent(
     public string? CorrelationId { get; init; }
 
     public string? RecalculationId { get; init; }
+
+    public string? RulesRevision { get; init; }
 }

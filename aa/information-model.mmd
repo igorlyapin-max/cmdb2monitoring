@@ -27,7 +27,7 @@ flowchart LR
     bind -->|OAPI9 binding write :8090| cmdb
     wh -->|AAPI5 related :9092| kafka
     kafka -->|AAPI0, AAPI5, AAPI7, AAPI2 :9092| dep[cmdbdependencies2kafka :5084]
-    dep -->|AAPI6 update, AAPI8 DLQ, L1 логи :9092| kafka
+    dep -->|AAPI6 manual или dependency update, AAPI8 DLQ, L1 логи :9092| kafka
     kafka -->|AAPI6 пересчёт :9092| conv
     conv -->|AAPI7 сводка :9092| kafka
     ui -->|OAPI11 управление, H1 ready :5084| dep

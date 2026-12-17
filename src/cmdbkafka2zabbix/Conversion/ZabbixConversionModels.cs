@@ -16,7 +16,7 @@ public sealed record ZabbixConversionResult(
     {
         "missing_zabbix_hostid" or "host_binding_lookup_failed" or "invalid_host_name" or "no_template_rule_matched" or
         "no_host_profile_matched" or "host_name_profile_conflict" or "invalid_interface_ip" or
-        "missing_interface_address" or "event_route_mismatch" => SkipReason,
+        "missing_interface_address" or "event_route_mismatch" or "manual_rules_changed" => SkipReason,
         string reason when reason.StartsWith("monitoring_suppressed:", StringComparison.Ordinal) => "monitoring_suppressed",
         string reason when reason.StartsWith("event_type_not_configured:", StringComparison.Ordinal) => "event_type_not_configured",
         string reason when reason.StartsWith("missing_", StringComparison.Ordinal) => "missing_required_field",

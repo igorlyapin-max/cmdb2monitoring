@@ -21,10 +21,12 @@ function cardId(card) {
   return id;
 }
 
-function read(card, name) {
+function read(card, name, strict=false) {
   if (!name) return null;
   if (lower(name) === 'id') return cardId(card);
   const key = Object.hasOwn(card, name) ? name : Object.keys(card).find(key => lower(key) === lower(name));
+  if (strict && (!key || (card[key]!=null && typeof card[key]==='object' && !scalar(card[key]))))
+    throw Error('manual_field_unreadable');
   return key ? scalar(card[key]) : null;
 }
 
@@ -42,12 +44,14 @@ function endpoint(relation, sides) {
   return { className, id };
 }
 
-function relatedIds(rows, current, target) {
+function relatedIds(rows, current, target, strict) {
   const ids = new Map();
   for (const row of rows) {
     const left = endpoint(row, ['source', 'src']);
     const right = endpoint(row, ['destination', 'target', 'dst']);
     for (const [from, to] of [[left, right], [right, left]]) {
+      if (strict && lower(to.className)===lower(target) && !to.id && (!from.id || from.id===current.id))
+        throw Error('manual_relation_incomplete');
       if (!to.id || lower(to.className) !== lower(target)) continue;
       if (from.id && from.id !== current.id) continue;
       if (from.className && lower(from.className) !== lower(current.className)) continue;
@@ -114,18 +118,24 @@ function projectionReader(reader, concurrency) {
   };
 }
 
-async function leafValue(node, leaf, loaded, input, related) {
+async function leafValue(node, leaf, loaded, input, related, strict) {
   const { card } = node;
-  const value = input ?? read(card, leaf.name);
+  const value = input ?? read(card, leaf.name, strict);
   if (!leaf.lookup || leaf.valueMode === 'id') return value;
   const suffix = leaf.valueMode === 'translation' ? 'description_translation'
     : leaf.valueMode === 'description' ? 'description' : 'code';
   // Only related cards are available to ResolveLookupValueAsync as full cards.
   const companion = related && read(card, '_' + leaf.name + '_' + suffix);
   if (companion) return [value, companion];
+  if (strict && value && !leaf.lookupType) throw Error('manual_lookup_unreadable');
   if (!value || !leaf.lookupType) return value;
-  const lookup = (await loaded.lookup(leaf.lookupType)).find(item =>
-    [item._id, item.code, item.description, item._description_translation].some(v => lower(v) === lower(value)));
+  const entries = await loaded.lookup(leaf.lookupType);
+  const byId = entries.find(item => String(item._id ?? item.id) === value);
+  const candidates = byId ? [byId] : entries.filter(item =>
+    [item.code, item.description, item._description_translation].some(v => lower(v) === lower(value)));
+  if (strict && (candidates.length!==1 || (suffix==='code' && !scalar(candidates[0].code))))
+    throw Error('manual_lookup_unreadable');
+  const lookup = candidates[0];
   if (!lookup) return value;
   const description = scalar(lookup.description);
   const code = scalar(lookup.code);
@@ -146,16 +156,21 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
     payload.code = code;
     if (!ignore('code')) inputs.push(['code', code]);
   }
-  const hostId = read(card, mainHostIdAttribute);
+  const hostId = read(card, mainHostIdAttribute, mapping.manual?.onlyEmptyMainHostId);
+  const filterValues = Object.create(null);
   if (hostId) payload[mainHostIdAttribute] = hostId;
+  const profileHostIds = [];
   const sourceValues = new Map([['entityid', id], ['classname', className]]);
   for (const field of mapping.fields) {
     const start = field.steps[0] ?? field.leaf;
+    if (field.filter) continue;
     let value = start.domain ? id : read(card, start.name);
     for (const alias of field.aliases) {
       if (value != null) break;
       value = read(card, alias);
     }
+    if (field.strict && !start.domain && value==null && !field.sourceField) read(card,start.name,true);
+    if (field.mainId && value) profileHostIds.push(value);
     if (canonicalField(field.key) === 'zabbixhostid') value ??= hostId;
     sourceValues.set(lower(field.key), value);
     if (value != null && !['id', 'classname', 'eventtype', '__proto__', 'constructor', 'prototype'].includes(lower(field.payloadKey))) {
@@ -183,12 +198,14 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
     if (index) visited.add(identity(node.className, node.id));
     for (; index < field.steps.length; index++) {
       const step = field.steps[index];
-      const reference = input ?? read(node.card, step.name);
+      const reference = input ?? read(node.card, step.name, field.strict);
       record(node, field, index, reference ? [reference] : []);
       const key = identity(step.className, reference);
+      if (field.strict && reference && visited.has(key)) throw Error('manual_reference_cycle');
       if (!reference || visited.has(key)) return null;
       visited.add(key);
       const child = await loaded.card(step.className, reference);
+      if (!child && field.strict) throw Error('manual_reference_unreadable');
       if (!child) return null;
       node = { className: step.className, id: reference, card: child };
       input = undefined;
@@ -202,12 +219,13 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
       return { node, local: excluded ? null : value, value };
     }
     const excluded = ignore(field.key) || ignore(field.leaf.name) || (!index && ignore(field.payloadKey));
-    const local = excluded && !field.usedAsSource ? null : await leafValue(node, field.leaf, loaded, input, index > 0);
+    const local = excluded && !field.usedAsSource && !field.strict ? null
+      : await leafValue(node, field.leaf, loaded, input, index > 0, field.strict);
     return { node, local: excluded ? null : local, value: Array.isArray(local) ? local[1] : local };
   }
 
   async function walkDomain(field, target) {
-    const ids = relatedIds(await loaded.relations(className, id), root, target);
+    const ids = relatedIds(await loaded.relations(className, id), root, target, field.strict);
     record(root, field, 0, [...ids].sort());
     // FormatCollectionValues uses distinct non-empty values in REST order,
     // not completion order or sorted IDs. Mark ranks on the initiating edges.
@@ -216,6 +234,7 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
     for (let offset = 0; offset < ids.length; offset += concurrency) {
       const members = await Promise.all(ids.slice(offset, offset + concurrency).map(async childId => {
         const child = await loaded.card(target, childId);
+        if (!child && field.strict) throw Error('manual_reference_unreadable');
         if (!child) return null;
         const member = { className: target, id: childId, card: child };
         const leaf = await walk(member, field, 1);
@@ -262,18 +281,23 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
   // payload, so even mutual sourceFields cannot form a promise cycle.
   const resolved = new Map();
   for (const field of mapping.fields) {
+    if (field.filter) continue;
     const key = lower(field.key);
     const source = lower(field.sourceField);
     resolved.set(key, resolveField(field, sourceValues.get(key), resolved.get(source) ?? sourceValues.get(source)));
   }
   await Promise.all(resolved.values());
+  for (const field of mapping.fields.filter(field=>field.filter)) {
+    filterValues[field.key] = await resolveField(field, null, null);
+  }
 
   const edges = [...edgeValues.keys()].sort().map(key => {
     const { values, ...edge } = edgeValues.get(key);
     return { ...edge, hash: digest([...values].sort()) };
   });
   const hash = digest([className, id, inputs.map(input => JSON.stringify(input)).sort(), edges]);
-  return { className, id, payload, edges, hash };
+  const preview = mapping.manual ? {code,description:read(card,'Description'),hostId:profileHostIds[0] ?? sourceValues.get('zabbixhostid') ?? hostId,values:filterValues} : undefined;
+  return { className, id, payload, edges, hash, ...(preview ? {preview} : {}) };
 }
 
 export function createGraph({
@@ -297,9 +321,9 @@ export function createGraph({
   }
 
   return {
-    async discover(rules) {
+    async discover(rules, manual) {
       if (!Number.isInteger(maxDepth) || maxDepth < 1) throw new Error('cmdb_invalid_depth');
-      return discoverPlan(reader, rules, { bindingClass, maxDepth, mainHostIdAttribute });
+      return discoverPlan(reader, rules, { bindingClass, maxDepth, mainHostIdAttribute, manual });
     },
     async project(plan, className, id, options) {
       const mapping = plan.mappings.find(item => lower(item.className) === lower(className));
@@ -314,6 +338,11 @@ export function createGraph({
         yield* projectPage(page, projectionReader(reader, settings.concurrency), settings);
       }
     },
+    async *ids(className) {
+      for await (const page of reader.pages(cardsPath(className))) {
+        for (const card of page) yield cardId(card);
+      }
+    },
     async *scan(plan, options) {
       const settings = optionsFor(options, mainHostIdAttribute);
       for (const mapping of plan.mappings) {
@@ -322,7 +351,7 @@ export function createGraph({
           for (const card of page) {
             // A missing key may be a partial list response. An explicit null is a known empty link.
             const keys = new Set(Object.keys(card).map(lower));
-            if (mapping.listFields.length && mapping.listFields.every(name => keys.has(name))) {
+            if (!mapping.manual && mapping.listFields.length && mapping.listFields.every(name => keys.has(name))) {
               loaded.seed(mapping.className, cardId(card), card);
             }
           }

@@ -4,28 +4,135 @@ info:
   version: 1.0.0
   description: Внутренний API. Для браузера используется только BFF на порту 5090.
 servers:
+  - url: /
+    description: Относительно выбранного внутреннего сервиса. Не публиковать во внешнюю сеть.
+x-internal-servers:
   - url: http://cmdbdependencies2kafka:8080
   - url: http://127.0.0.1:5084
 security:
   - adminToken: []
 paths:
+  /admin/manual/search:
+    post:
+      summary: Создать выборку (admin); чтение под сервисной учётной записью
+      x-information-flow: OAPI11
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [initiator, expectedRevision, className, expression, fields, onlyEmptyMainHostId]
+              properties:
+                initiator: { type: string, description: Логин из сессии BFF }
+                className: { type: string }
+                fields: { type: object, additionalProperties: { type: string }, description: 'Ключ поля → полный cmdbPath' }
+                expression: { type: object, description: 'Условие по модели when.expression' }
+                onlyEmptyMainHostId: { type: boolean }
+                expectedRevision: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 активного файла правил }
+      responses:
+        '202': { $ref: '#/components/responses/ManualAccepted' }
+        '400': { $ref: '#/components/responses/DependencyError' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '409': { $ref: '#/components/responses/DependencyError' }
+  /admin/manual/search/{id}/{command}:
+    post:
+      summary: Страница выборки, выбор карточек или подтверждение запуска (admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: command, required: true, schema: { type: string, enum: [page, select, start] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                initiator: { type: string, description: Логин из сессии BFF }
+                offset: { type: integer, minimum: 0 }
+                selection: { type: integer, description: 'Версия выделения для select и start' }
+                selected: { type: boolean }
+                all: { type: boolean }
+                cardId: { type: string }
+                count: { type: integer, description: 'Подтверждаемое число КЕ при start' }
+                confirm: { type: boolean }
+                approveBulk: { type: boolean }
+      responses:
+        '200':
+          description: "page возвращает status, scanned, matched, selected, selection, approvalRequired, error и до 50 items с id, code, description, hostId, values, selected. select возвращает ok."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManualCommand' }
+        '202': { $ref: '#/components/responses/ManualAccepted' }
+        '400': { $ref: '#/components/responses/DependencyError' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '409': { $ref: '#/components/responses/DependencyError' }
+  /admin/manual/operations:
+    get:
+      summary: Журнал ручных заданий (editor, admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500 } }
+        - { in: query, name: offset, schema: { type: integer, minimum: 0 } }
+      responses:
+        '200':
+          description: "items, total. Операция включает initiator, revision, error, filter, scanned, matched, found (выбрано), processed, applied, ignored, failed, cancelled и durationMs."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperationPage' }
+        '400': { $ref: '#/components/responses/DependencyError' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '409': { $ref: '#/components/responses/DependencyError' }
+  /admin/manual/operations/{id}:
+    get:
+      summary: Детали ручного задания (editor, admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: query, name: limit, schema: { type: integer, minimum: 1, maximum: 500 } }
+        - { in: query, name: offset, schema: { type: integer, minimum: 0 } }
+      responses:
+        '200':
+          description: "items, total. Результаты КЕ с partial, reason, retryReason, recalculationId и profiles (profile, requestId, status, reason)."
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaskPage' }
+        '400': { $ref: '#/components/responses/DependencyError' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '409': { $ref: '#/components/responses/DependencyError' }
+  /admin/manual/operations/{id}/{action}:
+    post:
+      summary: Управление ручным заданием (admin)
+      x-information-flow: OAPI11
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+        - { in: path, name: action, required: true, schema: { type: string, enum: [pause, resume, cancel, retry] } }
+      responses:
+        '200': { $ref: '#/components/responses/CommandAccepted' }
+        '400': { $ref: '#/components/responses/DependencyError' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '409': { $ref: '#/components/responses/DependencyError' }
   /health:
     get:
       x-information-flow: H1
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
-        '200': { description: Процесс работает. Возвращает status=ok и идентичность сборки. }
+        '200': { $ref: '#/components/responses/Probe' }
   /ready:
     get:
       x-information-flow: H1
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
-        '200': { description: Обработка выключена либо есть соединение с Kafka и индекс готов. }
-        '503': { description: Индекс или Kafka недоступны. }
+        '200': { $ref: '#/components/responses/Probe' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /metrics:
     get:
       x-information-flow: M1
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
         '200':
           description: Метрики dependency_* в формате Prometheus.
@@ -42,9 +149,9 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AdminStatus' }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
-        '409': { description: 'stale_operation: операция больше не доступна.' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
+        '409': { $ref: '#/components/responses/DependencyError' }
   /admin/operations:
     get:
       summary: Журнал операций
@@ -58,8 +165,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OperationPage' }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
   /admin/operations/{id}:
     get:
       summary: Операция и её задачи
@@ -74,8 +181,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/TaskPage' }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
   /admin/settings:
     put:
       summary: Изменение настроек
@@ -86,9 +193,9 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/Settings' }
       responses:
-        '200': { description: Операция принята. Выполнение проверяется по журналу. }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '200': { $ref: '#/components/responses/CommandAccepted' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
   /admin/decisions:
     put:
       summary: Решения по связанным классам
@@ -103,6 +210,7 @@ paths:
               properties:
                 decisions:
                   type: array
+                  maxItems: 1000
                   minItems: 1
                   items:
                     type: object
@@ -112,25 +220,25 @@ paths:
                       signature: { type: string }
                       enabled: { type: boolean }
       responses:
-        '200': { description: Операция принята. Выполнение проверяется по журналу. }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '200': { $ref: '#/components/responses/CommandAccepted' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
   /admin/sync:
     post:
       summary: Синхронизация индекса
       x-information-flow: OAPI11
       responses:
-        '200': { description: Операция принята. Выполнение проверяется по журналу. }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '200': { $ref: '#/components/responses/CommandAccepted' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
   /admin/rebuild:
     post:
       summary: Перестроение индекса
       x-information-flow: OAPI11
       responses:
-        '200': { description: Операция принята. Выполнение проверяется по журналу. }
-        '401': { description: Требуется авторизация. }
-        '400': { description: Некорректный запрос. }
+        '200': { $ref: '#/components/responses/CommandAccepted' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
   /admin/operations/{id}/{action}:
     post:
       summary: Управление операцией
@@ -140,9 +248,9 @@ paths:
         - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
         - { in: path, name: action, required: true, schema: { type: string, enum: [start, pause, resume, cancel, retry] } }
       responses:
-        '200': { description: Операция принята. Выполнение проверяется по журналу. }
-        '401': { description: Требуется авторизация. }
-        '400': { description: 'invalid_request: неверный UUID или действие.' }
+        '200': { $ref: '#/components/responses/CommandAccepted' }
+        '401': { $ref: '#/components/responses/DependencyError' }
+        '400': { $ref: '#/components/responses/DependencyError' }
         '409':
           description: 'stale_operation: обновите журнал. При невозможности повтора возвращается retryBlockedReason.'
           content:
@@ -154,7 +262,90 @@ paths:
                   message: { type: string }
                   retryBlockedReason: { $ref: '#/components/schemas/RetryBlock' }
 components:
+  responses:
+    DependencyError:
+      description: Отказ операции. Код ошибки без диагностических данных подключения.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/DependencyError' }
+    CommandAccepted:
+      description: Команда принята. Актуальное состояние читать отдельно.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/CommandAccepted' }
+    ManualAccepted:
+      description: Идентификатор выборки или подтверждённого задания.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ManualAccepted' }
+    Probe:
+      description: Процесс работает. Для readiness обработка выключена или индекс и Kafka готовы.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Probe' }
+    Unavailable:
+      description: При включённой обработке недоступен индекс или Kafka.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Probe' }
   schemas:
+    Probe:
+      type: object
+      required: [status, applicationVersion, gitRevision, buildProvenance, sourceState]
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+        applicationVersion: { type: string }
+        gitRevision: { type: string }
+        buildProvenance: { type: string }
+        sourceState: { type: string }
+    DependencyError:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        message: { type: string }
+        retryBlockedReason: { $ref: '#/components/schemas/RetryBlock' }
+    CommandAccepted:
+      type: object
+      required: [ok]
+      properties:
+        ok: { type: boolean, enum: [true] }
+    ManualAccepted:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+    ManualCommand:
+      oneOf:
+        - $ref: '#/components/schemas/CommandAccepted'
+        - $ref: '#/components/schemas/ManualPage'
+    ManualPage:
+      type: object
+      required: [id, status, scanned, matched, selected, selection, approvalRequired, items]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string }
+        scanned: { type: integer, minimum: 0 }
+        matched: { type: integer, minimum: 0 }
+        selected: { type: integer, minimum: 0 }
+        selection: { type: integer, minimum: 0 }
+        approvalRequired: { type: boolean }
+        bulk: { type: boolean }
+        expires: { type: integer, format: int64 }
+        error: { type: string, nullable: true }
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [id, selected]
+            properties:
+              id: { type: string }
+              code: { type: string }
+              description: { type: string }
+              hostId: { type: string, nullable: true }
+              values: { type: object }
+              selected: { type: boolean }
     RetryBlock:
       type: string
       enum: [processing_disabled, index_not_ready, class_disabled, root_missing, revision_changed]
@@ -177,20 +368,22 @@ components:
         attempts: { type: integer, minimum: 1, maximum: 50, default: 5 }
         retrySeconds: { type: integer, minimum: 1, maximum: 3600, default: 5 }
         lagThreshold: { type: integer, minimum: 1, maximum: 10000000, default: 1000 }
-        excludedFields: { type: array, items: { type: string, minLength: 1, maxLength: 128 } }
+        excludedFields: { type: array, maxItems: 512, items: { type: string, minLength: 1, maxLength: 128 } }
     AdminStatus:
       type: object
       required: [available, settings, candidates, cycles, index]
       properties:
         available: { type: boolean, enum: [true] }
+        manual: { type: object, description: 'Независимые от индекса active, queued, waiting, applied, failed, skipped, lastDurationSeconds и error.' }
         settings:
           allOf:
             - $ref: '#/components/schemas/Settings'
             - type: object
               required: [enabled, debounceSeconds, maxDelaySeconds, batchSize, rate, concurrency, bulkThreshold, approvalThreshold, retentionDays, syncMinutes, rebuildHours, attempts, retrySeconds, lagThreshold, excludedFields]
-        cycles: { type: array, items: { type: string } }
+        cycles: { type: array, maxItems: 10000, items: { type: string } }
         candidates:
           type: array
+          maxItems: 10000
           items:
             type: object
             required: [className, signature, enabled, status, roots, paths]
@@ -199,8 +392,8 @@ components:
               signature: { type: string }
               enabled: { type: boolean }
               status: { type: string, enum: [new, changed, enabled, rejected, unused] }
-              roots: { type: array, items: { type: string } }
-              paths: { type: array, items: { type: string } }
+              roots: { type: array, maxItems: 10000, items: { type: string } }
+              paths: { type: array, maxItems: 10000, items: { type: string } }
         index: { $ref: '#/components/schemas/IndexStatus' }
     IndexStatus:
       type: object
@@ -225,19 +418,19 @@ components:
         error: { type: string, nullable: true }
         consumerReady: { type: boolean }
         dlqError: { type: string, nullable: true, example: kafka_dlq_failed }
-        exclusionWarnings: { type: array, items: { type: string } }
+        exclusionWarnings: { type: array, maxItems: 512, items: { type: string } }
     OperationPage:
       type: object
       required: [items, total]
       properties:
         total: { type: integer, minimum: 0 }
-        items: { type: array, items: { $ref: '#/components/schemas/Operation' } }
+        items: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/Operation' } }
     TaskPage:
       type: object
       required: [items, total]
       properties:
         total: { type: integer, minimum: 0 }
-        items: { type: array, items: { $ref: '#/components/schemas/Task' } }
+        items: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/Task' } }
     Operation:
       type: object
       required: [id, className, cardId, eventType, correlationId, reason, control, status, time, finished, createdAt, durationMs, bulk, found, processed, failed, merged, ignored, processing, sent, converted, partial, manualRetries]
@@ -277,7 +470,8 @@ components:
         reason: { type: string, nullable: true }
         partial: { type: boolean, description: 'Сохраняется до подтверждения повторной публикации.' }
         manualRetries: { type: integer, minimum: 0 }
-        reasons: { type: array, items: { type: string, pattern: '^[a-z_]{1,64}$' } }
+        retryReason: { type: string, nullable: true }
+        reasons: { type: array, maxItems: 10000, items: { type: string, pattern: '^[a-z_]{1,64}$' } }
         correlationId: { type: string, pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$' }
         recalculationId: { type: string, format: uuid, nullable: true }
         attemptId: { type: string, pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$', nullable: true, description: UUID принятой сводки или null до её получения. }

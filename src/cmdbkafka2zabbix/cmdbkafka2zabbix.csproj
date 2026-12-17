@@ -3,6 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>cmdbkafka2zabbix</AssemblyName>
+    <UserSecretsId>cmdb2monitoring-converter-fbc8d242-0068-47d2-8d81-719b9ee5103f</UserSecretsId>
     <RootNamespace>CmdbKafka2Zabbix</RootNamespace>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

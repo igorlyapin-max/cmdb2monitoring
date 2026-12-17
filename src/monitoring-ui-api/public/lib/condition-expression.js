@@ -192,7 +192,7 @@ export function conditionFields(condition = {}) {
 }
 
 export function ruleMayApplyToClass(rule = {}, className, options = {}) {
-  return expressionMayApplyToClass(conditionExpression(rule.when), className, options);
+  return expressionMayApplyToClass(conditionExpression(rule.when), className, options) !== false;
 }
 
 export function conditionExactValues(condition = {}, fieldName) {
@@ -211,8 +211,8 @@ export function replaceConditionField(condition, oldField, newField, options = {
   return changed;
 }
 
-export function conditionSummary(condition = {}, fieldLabel = field => field) {
-  return expressionSummary(conditionExpression(condition), fieldLabel) || 'некорректное условие';
+export function conditionSummary(condition = {}, fieldLabel = field => field, language = 'ru') {
+  return expressionSummary(conditionExpression(condition), fieldLabel, language === 'en') || (language === 'en' ? 'Invalid condition' : 'некорректное условие');
 }
 
 export function matchesConditionExpression(condition, readField) {
@@ -518,22 +518,19 @@ function replaceExpressionField(expression, oldField, newField) {
 }
 
 function expressionMayApplyToClass(expression, className, options) {
-  if (!expression || typeof expression !== 'object') {
-    return true;
-  }
+  if (!expression || typeof expression !== 'object') return null;
   const operator = normalizeOperator(expression.operator);
-  if (operator === 'all') {
-    return (expression.items ?? []).every(item => expressionMayApplyToClass(item, className, options));
-  }
-  if (operator === 'any') {
-    return (expression.items ?? []).some(item => expressionMayApplyToClass(item, className, options));
+  if (operator === 'always') return true;
+  if (operator === 'all' || operator === 'any') {
+    const decisive = operator === 'any';
+    const matches = (expression.items ?? []).map(item => expressionMayApplyToClass(item, className, options));
+    return matches.includes(decisive) ? decisive : matches.includes(null) ? null : !decisive;
   }
   if (operator === 'not') {
-    return true;
+    const match = expressionMayApplyToClass(expression.items?.[0], className, options);
+    return match === null ? null : !match;
   }
-  if (!sameField(expression.field, 'className')) {
-    return true;
-  }
+  if (!sameField(expression.field, 'className') || String(expression.value ?? expression.pattern ?? '').includes('${')) return null;
   if (operator === 'equals') {
     return sameValue(expression.value, className, options);
   }
@@ -554,7 +551,7 @@ function expressionMayApplyToClass(expression, className, options) {
       return true;
     }
   }
-  return true;
+  return null;
 }
 
 function matchesExpression(expression, readField) {
@@ -616,20 +613,20 @@ function matchesExpression(expression, readField) {
   return false;
 }
 
-function expressionSummary(expression, fieldLabel) {
+function expressionSummary(expression, fieldLabel, english) {
   if (!expression || typeof expression !== 'object') {
     return '';
   }
   const operator = normalizeOperator(expression.operator);
   if (operator === 'always') {
-    return 'Всегда';
+    return english ? 'Always' : 'Всегда';
   }
   if (operator === 'all' || operator === 'any') {
-    const separator = operator === 'all' ? ' И ' : ' ИЛИ ';
-    return `(${(expression.items ?? []).map(item => expressionSummary(item, fieldLabel)).filter(Boolean).join(separator)})`;
+    const separator = operator === 'all' ? (english ? ' AND ' : ' И ') : (english ? ' OR ' : ' ИЛИ ');
+    return `(${(expression.items ?? []).map(item => expressionSummary(item, fieldLabel, english)).filter(Boolean).join(separator)})`;
   }
   if (operator === 'not') {
-    return `НЕ (${expressionSummary(expression.items?.[0], fieldLabel)})`;
+    return `${english ? 'NOT' : 'НЕ'} (${expressionSummary(expression.items?.[0], fieldLabel, english)})`;
   }
   const field = fieldLabel(expression.field || '?');
   if (isIPv4Operator(operator)) return `${field} ${expression.operator} ${expression.value ?? ''}`;
@@ -638,8 +635,8 @@ function expressionSummary(expression, fieldLabel) {
     notequals: `${field} != ${expression.value ?? ''}`,
     regex: `${field} regex ${expression.pattern ?? ''}`,
     notregex: `${field} not regex ${expression.pattern ?? ''}`,
-    exists: `${field} заполнено`,
-    empty: `${field} пусто`
+    exists: `${field} ${english ? 'is set' : 'заполнено'}`,
+    empty: `${field} ${english ? 'is empty' : 'пусто'}`
   }[operator] ?? '';
 }
 

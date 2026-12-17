@@ -1901,3 +1901,87 @@ async function onceExit(child) {
     await new Promise(resolvePromise => child.once('exit', resolvePromise));
   }
 }
+
+test('manual CMDBuild operations: isolate filters, preview selected cards, confirm and restrict editor',async t=>{
+  const directory=await testDirectory('.manual-');
+  const port=await reservePort();
+  const path=join(directory,'rules.json');
+  const rules=JSON.parse(await readFile(join(repositoryRoot,'rules/cmdbuild-to-zabbix-host-create.production-empty.json')));
+  rules.eventRoutingRules.find(r=>r.eventType==='update').publish=true;
+  rules.source.entityClasses=['ARM'];
+  rules.hostProfiles=[{name:'main',when:{expression:{field:'className',operator:'equals',value:'ARM'}}}];
+  await writeFile(path,JSON.stringify(rules));
+  const server=startServer(port,directory,path);
+  t.after(async()=>{server.kill('SIGTERM');await onceExit(server);await rm(directory,{recursive:true,force:true});});
+  await waitForReady(port,server);
+  const browser=await chromium.launch({headless:true,executablePath:chromeExecutable,args:['--no-sandbox']});
+  t.after(()=>browser.close());
+  for (const role of ['admin','editor']) {
+    const page=await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const errors=[],writes=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    const catalog=browserTestCmdbuildCatalog();
+    await mockApi(page,rules,catalog,browserTestZabbixCatalog(),{role});
+    let selected=true,firstPage=true;
+    await page.route('**/api/dependencies/manual/**',route=>{
+      const request=route.request(),url=new URL(request.url());
+      if (request.method()==='GET') return route.fulfill({json:{items:[],total:0,error:'kafka_connect_failed'}});
+      const body=request.postDataJSON();
+      const cmd=url.pathname.split('/').at(-1);
+      writes.push({cmd,body});
+      if (cmd==='select') selected=body.selected;
+      if (cmd==='search' && !firstPage) return route.fulfill({status:503,json:{error:'dependencies_unavailable'}});
+      if (cmd==='page' && firstPage) {
+        firstPage=false;
+        return route.fulfill({json:{status:'scanning',scanned:1}});
+      }
+      if (cmd==='page') return route.fulfill({json:{status:'ready',selection:1,matched:2,selected:selected?2:1,
+        items:['1','2'].map(id=>({id,code:'ARM-'+id,values:{Network:'192.0.2.9'},selected:id==='1'||selected}))}});
+      return route.fulfill({json:{id:'job'}});
+    });
+    await page.goto('http://127.0.0.1:'+port,{waitUntil:'networkidle'});
+    await page.click('[data-view=cmdbuild]');
+    await page.locator('#manualJobs').getByText('Нет записей').waitFor();
+    assert.equal(await page.locator('#cmdbuildLookupBulkForm').count(),0);
+    await page.locator('#manualHistoryStatus').getByText(/Нет подключения к Kafka/).waitFor();
+    assert.equal(await page.isVisible('#manualSearch'),role==='admin');
+    if (role!=='admin') continue;
+    await page.click('[data-view=mapping]');
+    await page.click('[data-view=cmdbuild]');
+    catalog.attributes[0].items.push({name:'NewField',type:'string'});
+    await page.route('**/api/cmdbuild/catalog/sync',route=>route.fulfill({json:{status:'succeeded'}}));
+    await page.click('#syncCmdbuild');
+    await page.locator('#cmdbAttributes').getByText('3',{exact:true}).waitFor({state:'attached'});
+    await page.selectOption('#manualClass','ARM');
+    await page.selectOption('#manualConditions [data-condition-property=operator]','ipv4In');
+    assert.equal(await page.locator('#manualConditions [data-condition-property=field] option[value="NewField"]').count(),1);
+    await page.selectOption('#manualConditions [data-condition-property=field]','Network');
+    await page.fill('#manualConditions input','192.0.2.0/24');
+    await page.click('#manualFind');
+    await page.locator('#manualStatus').getByText(/Проверено: 1/).waitFor();
+    assert.ok(await page.isDisabled('#manualFind'));
+    assert.equal(writes[0].body.expectedRevision,'a'.repeat(64));
+    await page.getByRole('checkbox',{name:'ARM-2'}).uncheck();
+    await page.locator('#manualStatus').getByText(/Выбрано: 1/).waitFor();
+    assert.deepEqual(writes[0].body.fields,{Network:'ARM.Network'});
+    assert.equal(writes[0].body.expression.value,'192.0.2.0/24');
+    assert.equal(writes[0].body.onlyEmptyMainHostId,true);
+    await page.click('#manualFind');
+    await page.locator('#manualStatus').getByText(/Сервис пересчёта недоступен/).waitFor();
+    assert.equal(await page.getByRole('checkbox',{name:'ARM-2'}).isChecked(),false);
+    for (const width of [1366,390]) {
+      await page.setViewportSize({width,height:850});
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+    }
+    page.once('dialog',d=>d.dismiss());
+    await page.getByText('Запустить пересчёт',{exact:true}).click();
+    assert.ok(writes.every(w=>w.cmd!=='start'));
+    page.once('dialog',d=>d.accept());
+    await page.getByText('Запустить пересчёт',{exact:true}).click();
+    await page.locator('#manualStatus').getByText(/Задание создано/).waitFor();
+    assert.equal(writes.at(-1).body.count,1);
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+});

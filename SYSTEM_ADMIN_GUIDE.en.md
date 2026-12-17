@@ -2,6 +2,15 @@
 
 This guide describes how to prepare and operate `cmdb2monitoring` from the system administrator side: service settings, CMDBuild, Zabbix, webhooks, reverse bindings, and common human-factor failure scenarios.
 
+## ASPM rollout
+
+Rotate any previously tracked development credentials still in use at the CMDBuild or Zabbix server.
+Production retains separate `CMDBUILD_PASSWORD` and `CMDBUILD_WRITEBACK_PASSWORD` or Indeed PAM references.
+Update or roll back Compose together with both Node images: older images lack `/app/scripts/ready.mjs`.
+The probe checks `127.0.0.1:$PORT/ready` in four seconds without redirects; dashboard endpoints still use service DNS.
+Request limits: 1000 class decisions, 512 excluded fields, 256 groups per role, 1000 authorization sync codes,
+4096 changed fields per event. Split large webhook syncs into batches using `codes`.
+
 ## Responsibilities
 
 Standard Compose starts `cmdbdependencies2kafka` even when recalculation is off. Supply a separate mandatory `DEPENDENCIES_ADMIN_TOKEN` to the BFF and worker before deployment. On upgrade migrate overrides from `dependencies.env` to `production.env` without the profile selector. Validate the effective deployment. Do not log rendered Compose JSON: it contains secrets.
@@ -295,3 +304,19 @@ Practical consequences:
 9. On the Dashboard, compare the microservice rules version and the UI source version.
 10. Check Events: CMDBuild event -> Zabbix request -> Zabbix response -> binding event.
 11. For new classes, verify that `zabbix_main_hostid` or `ZabbixHostBinding` is filled after successful create/update.
+
+### CMDBuild operations: manual recalculation
+
+1. As admin, load the catalog and choose a class with an active profile and a published `update → host.update` route. No webhook, reverse index or automatic processing required.
+2. Only CIs without a primary Host ID are included by default. Clear the checkbox to update existing hosts. Combine AND/OR/NOT, lookup codes, reference/domain fields, `${Code}`, regex and IPv4 operations. For example: status equals `active` AND `Office.IP` belongs to `192.0.2.0/24`. An unrestricted search covers the whole class.
+3. Search uses the worker account. Grant read access to cards, attributes, lookups and relations. Read errors block incomplete searches. Select individual CIs or all pages. The preview expires after 30 minutes. Repeat the search after a filter, source or rules change.
+4. Confirm the selection, twice above `approvalThreshold`. The worker rechecks the selected CIs and skips missing or no longer matching cards. All matching profiles run. No card is modified to trigger processing; normal host creation and binding writeback still apply. The bulk lookup operation has been removed.
+5. Inspect progress and per-profile results in the history. Editors can view history and cache. Pause and cancel do not undo sent requests. Retry rechecks all profiles of failed CIs only.
+
+**Confirmation and recovery.** The UI sends `expectedRevision`, the SHA-256 of the active JSON file bytes. The worker checks the revision at search, start and dispatch. The converter checks `rulesRevision` against the same snapshot it uses for conversion. Even reformatting changes this revision. On `manual_rules_changed`, reload the UI rules and repeat the search. Pending dispatch stops; requests already applied in Zabbix are not rolled back.
+
+The empty main Host ID filter also considers the main profile's explicit `zabbixHostIdField`. Unreadable inputs and incomplete relations are not empty values. Check the catalog and worker permissions on read failure. A retry that did not dispatch retains the original failure and profile results and reports `retryReason`. On restart paused jobs remain paused, cancelled unsent tasks release their CIs and sent tasks await confirmation. When both queues are busy they alternate dispatch batches.
+
+Drain manual runs before upgrading. Update the converter, then the worker and UI. Older manual messages without a revision are unsupported. ID token groups require the `openid` scope. Environment overrides belonging to inactive providers do not block a change of sign-in method.
+
+Upgrade the converter before the worker and UI. Keep the SQLite volume for automatic schema migration. Protect the preview and journal data; completed runs expire according to `retentionDays`. With automatic processing off, manual jobs require Kafka Write on `CMDB_WEBHOOKS_TOPIC` and `DEPENDENCIES_DLQ_TOPIC`, Read on `DEPENDENCY_RESULTS_TOPIC` and `ZABBIX_RESPONSES_TOPIC`, group access to `DEPENDENCIES_GROUP_ID` and topic metadata. The BFF uses the worker API. Card write access is not required to initiate a run.

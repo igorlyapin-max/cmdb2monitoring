@@ -17,5 +17,25 @@ exceptions:
   - findingIds: [93585, 93586]
     scope: deploy/compose.production.yml and deploy/dockerfiles/monitoring-ui-api.Dockerfile
     platformStatus: pending
-    rationale: The wget request is a same-container readiness self-check to 127.0.0.1 and does not cross a network boundary.
+    rationale: Historical wget finding. Both Node images now ship a shared loopback-only readiness probe.
     verification: Healthcheck target remains loopback-only and external service probes use Compose DNS through Services.HealthEndpoints.
+  - findingIds: [128634, 128635, 128636]
+    scope: rules/cmdbuild-to-zabbix-host-create*.json, zabbix.auth.loginConfigKeys.password
+    platformStatus: pending
+    rationale: This specific value is the name of the Zabbix configuration key, not its content.
+    verification: Only the exact Zabbix:Password key is covered. Do not exclude any file from scanning.
+  - findingIds: [141073]
+    scope: scripts/dependencies-log-sink.test.mjs, invalid configuration test cases
+    platformStatus: pending
+    rationale: Invalid secret references must be rejected by the deployment validator. They do not supply credentials.
+    verification: Run the production template validator and inspect the negative cases for incomplete references.
+  - findingIds: [128615, 128616, 128617, 140220]
+    scope: Explicit security overrides with x-access-reason in the webhook, health, BFF and worker OpenAPI contracts
+    platformStatus: pending
+    rationale: Probes are internal to the operational network. Sign-in and federation callbacks precede a session.
+    verification: Check the service network boundary and run the OpenAPI access tests. No admin, webhook ingestion or data operation is exempt.
+  - findingIds: [141056]
+    scope: aa/openapi/indeed-pam-dependencies.consumed.openapi.yaml, applicationBasic
+    platformStatus: pending
+    rationale: The external AAPM contract supports Basic as an alternative to the application token. Transport must use verified HTTPS.
+    verification: Run the worker PAM tests for TLS, redirect refusal and credential selection. Confirm TLS termination with the deployment owner.

@@ -121,8 +121,12 @@ not need host-side `dotnet publish` or `npm run build`.
 
 Customer base-image assumptions:
 
-- The Node base image preserves the Alpine family (`node:22-alpine`). `node:22-bookworm-slim`
-  cannot replace it in the current Dockerfile because that Dockerfile uses `apk`.
+- The default is `node:22-alpine`. Prepared `node:22-bookworm-slim` images with
+  `groupadd`, `useradd` and `/usr/sbin/nologin` work for both the BFF and worker.
+  Missing user tools require `apk` and the Alpine `shadow` package; preinstall the tools
+  on other bases. The worker requires Node.js 22.13 or newer with `node:sqlite`.
+  Use the same base during installation and runtime. Probes no longer need `wget`.
+  The runner needs `openssl` for disposable CMDBuild settings during image smoke tests.
 - .NET requires separate compatible SDK and ASP.NET runtime images.
 - The base image already contains root and intermediate CA certificates without a private key,
   has an updated OS trust store, and the Node image sets `NODE_EXTRA_CA_CERTS` to the prepared

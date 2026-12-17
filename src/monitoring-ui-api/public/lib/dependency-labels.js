@@ -1,4 +1,5 @@
 const messages = {
+  manual: ['Ручной пересчёт: в очереди {queued}, ожидают ответа {waiting}, ошибок {failed}', 'Manual jobs: {queued} queued, {waiting} awaiting result, {failed} failed'],
   journal: ['Журнал пересчётов', 'Recalculation journal'],
   index: ['Индекс зависимостей', 'Dependency index'],
   recalculation: ['Пересчёт зависимостей', 'Dependency recalculation'],

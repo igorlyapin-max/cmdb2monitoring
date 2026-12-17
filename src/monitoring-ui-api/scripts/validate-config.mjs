@@ -66,7 +66,9 @@ if (config.Auth?.UseIdp || config.Idp?.Enabled) {
     const oauth = config.Idp.OAuth2 ?? {};
     if (oauth.GroupsSource === 'userInfo') required(config, 'Idp.OAuth2.UserInfoUrl');
     else if (oauth.GroupsSource !== 'idToken') errors.push('Invalid Idp.OAuth2.GroupsSource');
-    if (oauth.GroupsSource === 'idToken' || String(oauth.Scopes).split(/\s+/).includes('openid')) {
+    const openid = typeof oauth.Scopes === 'string' && oauth.Scopes.split(/\s+/).includes('openid');
+    if (oauth.GroupsSource === 'idToken' && !openid) errors.push('Idp.OAuth2.Scopes must include openid for idToken');
+    if (oauth.GroupsSource === 'idToken' || openid) {
       required(config, 'Idp.OAuth2.Issuer');
       required(config, 'Idp.OAuth2.JwksUrl');
     }

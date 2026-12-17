@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -69,16 +70,22 @@ const bindingClass = env.CMDBUILD_BINDING_CLASS || 'ZabbixHostBinding';
 const graph = createGraph({baseUrl:env.CMDBUILD_BASE_URL,credentials:credentials.cmdb,bindingClass,
   mainHostIdAttribute:env.CMDBUILD_MAIN_HOST_ID_ATTRIBUTE || 'zabbix_main_hostid'});
 const engine = new Engine({store,graph,transport,source:env.CMDBUILD_SOURCE_ID,bindingClass,log,
-  rules:async()=>{
-    try { return JSON.parse(await readFile(env.RULES_PATH,'utf8')); }
+  readSnapshot:async()=>{
+    try {
+      const bytes=await readFile(env.RULES_PATH);
+      return {rules:JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,'')),
+        revision:createHash('sha256').update(bytes).digest('hex')};
+    }
     catch (err) { throw Error(err instanceof SyntaxError?'rules_invalid':'rules_unreadable'); }
   }});
 engine.deliveryCounters = counters;
+if (store.recovered) log('Info','queue_recovered',{count:store.recovered});
 const api = createApi(engine,env);
 api.listen(Number(env.PORT || 5084),env.HOST || '127.0.0.1',()=>log('Info','service_started'));
 let stopping=false;
 function stop() {
   stopping=true;
+  engine.manual.stopping=true;
   api.close();
   engine.epoch++;
 }
@@ -87,22 +94,26 @@ process.once('SIGINT',stop);
 
 let connection;
 while (!stopping) {
-  if (engine.settings.enabled && !transport.connected && !connection && Date.now()>=transport.nextTry) {
-    connection = prepareKafka().then(()=>transport.connect((...args)=>engine.receive(...args))).catch(error=>{
+  const manualOnly=!engine.settings.enabled;
+  const needed=!manualOnly || engine.manual.needsKafka() || Boolean(store.get('SELECT 1 FROM dead LIMIT 1'));
+  if (!connection && transport.consumer && (!needed || manualOnly!==transport.manualOnly)) {
+    await transport.disconnect();
+    transport.error=null;
+  }
+  if (needed && !transport.connected && !connection && Date.now()>=transport.nextTry) {
+    connection = prepareKafka().then(()=>transport.connect((...args)=>engine.receive(...args),manualOnly)).catch(error=>{
       transport.error = ['pam_config_invalid','pam_unavailable'].includes(error.message) ? error.message : 'kafka_connect_failed';
       transport.nextTry=Date.now()+15000;
     }).finally(()=>{
       if (transport.error) log('Error','connection_failed',{code:transport.error});
       connection=null;
     });
-  } else if (!engine.settings.enabled && !connection && transport.consumer) {
-    await transport.disconnect();
-    transport.error=null;
   }
-  await engine.tick();
+  if (!transport.connected || manualOnly===transport.manualOnly) await engine.tick();
   await wait(50);
 }
 await connection;
+await engine.manual.inFlight;
 await engine.deadSending;
 await transport.disconnect();
 await Promise.allSettled(pendingLogs);

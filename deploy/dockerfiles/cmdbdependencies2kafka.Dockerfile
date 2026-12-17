@@ -17,12 +17,14 @@ RUN if ! command -v groupadd >/dev/null || ! command -v useradd >/dev/null; then
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY src/cmdbdependencies2kafka/package*.json src/cmdbdependencies2kafka/*.mjs ./
+COPY deploy/dockerfiles/node-ready.mjs ./scripts/ready.mjs
+COPY src/monitoring-ui-api/public/lib/condition-expression.js src/monitoring-ui-api/public/lib/ipv4-set.js /monitoring-ui-api/public/lib/
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8080 STATE_DIR=/app/state \
     LOGS_ENABLED=false DEBUG_ENABLED=false DEBUG_LEVEL=Basic
 EXPOSE 8080
 USER appuser
 RUN node --check server.mjs && node -e 'require("kafkajs"); require("node:sqlite")' && test -w /app/state
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["node", "-e", "fetch('http://127.0.0.1:8080/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["node", "/app/scripts/ready.mjs"]
 CMD ["node", "server.mjs"]
 
 FROM runtime AS gkm-runtime-canonical

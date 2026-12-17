@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { digest,edgeRevision,uuid } from './store.mjs';
+import { ManualRuns } from './manual.mjs';
 
 const iso = time => time ? new Date(time).toISOString() : null;
 const safeError = error => typeof error?.message==='string' &&
@@ -7,8 +8,13 @@ const safeError = error => typeof error?.message==='string' &&
   ? error.message : 'index_sync_failed';
 
 export class Engine {
-  constructor({store, graph, transport, rules, source, bindingClass, log = () => {}, clock = Date.now}) {
+  constructor({store, graph, transport, rules, readSnapshot, source, bindingClass, log = () => {}, clock = Date.now}) {
     Object.assign(this,{store,graph,transport,rules,source,bindingClass,log,clock});
+    this.readSnapshot=readSnapshot ?? (async()=>{
+      const document=await this.rules();
+      return {rules:document,revision:digest(document)};
+    });
+    if (readSnapshot) this.rules=async()=>(await readSnapshot()).rules;
     this.counters = {events:0,merged:0,ignored:0,cycles:0,runs:0,duration:0,retries:0,dlqFailures:0};
     this.nextDead = 0;
     this.dlqError = store.meta('dlqError');
@@ -16,6 +22,7 @@ export class Engine {
     this.epoch = 0;
     this.requested = null;
     this.error = store.meta('error');
+    this.manual = new ManualRuns(this);
   }
   get settings() { return this.store.settings; }
   get options() { return {excludedFields:this.settings.excludedFields, concurrency:this.settings.concurrency}; }
@@ -39,7 +46,7 @@ export class Engine {
     const state = this.scanning || this.requested ? 'building' : !this.settings.enabled ? 'disabled'
       : error ? 'error' : !lastSync ? 'missing' : !this.plan || this.requested ||
         this.clock()-lastSync>this.settings.syncMinutes*120000 ? 'stale' : 'ready';
-    return {available:true, settings:this.settings,candidates:db.candidates(),cycles:db.meta('cycles',[]),
+    return {available:true,manual:this.manual.status(), settings:this.settings,candidates:db.candidates(),cycles:db.meta('cycles',[]),
       index:{state,...db.stats(),lastSync:iso(lastSync),lastBuild:iso(db.meta('lastBuild')),error,
         consumerReady:this.transport.connected,dlqError:this.dlqError,
         exclusionWarnings:db.meta('exclusionWarnings',[]),
@@ -120,7 +127,11 @@ export class Engine {
     const db = this.store;
     const now = this.clock();
     if (kind==='summary' || kind==='result') {
-      if (uuid(value?.recalculationId)) db.outcome(value.recalculationId,value,kind==='summary',now);
+      if (uuid(value?.recalculationId)) {
+        db.outcome(value.recalculationId,value,kind==='summary',now);
+        if (kind==='summary' && value.reasons?.includes?.('manual_rules_changed'))
+          this.log('Error','manual_revision_conflict',{recalculationId:value.recalculationId});
+      }
       return;
     }
     this.counters.events++;
@@ -335,8 +346,10 @@ export class Engine {
       const db = this.store;
       const now = this.clock();
       const cfg = this.settings;
+      if (!cfg.enabled || this.manualTurn!==false || !this.plan || this.error || this.requested)
+        await this.manual.tick();
+      if (this.transport.connected) this.flushDead();
       if (!cfg.enabled && !this.requested) return;
-      if (cfg.enabled && this.transport.connected) this.flushDead();
       if (cfg.enabled && now>=this.nextCleanup) {
         db.expire(now);
         db.clean(now);
@@ -355,7 +368,8 @@ export class Engine {
       const epoch = this.epoch;
       const rate = this.transport.lag>cfg.lagThreshold ? Math.max(1,Math.floor(cfg.rate/4)) : cfg.rate;
       const items = db.claim(this.clock(),Math.min(cfg.concurrency,cfg.batchSize,rate));
-      if (!items.length) return;
+      if (!items.length) return await this.manual.tick();
+      this.manualTurn=true;
       this.nextDispatch = this.clock()+Math.ceil(1000*items.length/rate);
       const enabled = this.active();
       await Promise.all(items.map(item=>this.dispatch(item,enabled,epoch)));

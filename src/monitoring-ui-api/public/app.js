@@ -1,3 +1,4 @@
+import { createManualUi } from './lib/manual.js';
 import {
   canonicalSourceField,
   classHasHostProfile,
@@ -131,8 +132,6 @@ const languageCookieName = 'c2m_lang';
 const defaultEventMaxMessages = 5;
 const defaultQueueMonitorRefreshMs = 5000;
 const defaultConversionRulesFilePath = 'rules/cmdbuild-to-zabbix-host-create.json';
-const cmdbuildLookupBulkBatchSize = 10;
-const cmdbuildLookupBulkNetworkRetryAttempts = 6;
 const helpShowDelayMs = 900;
 const largeMappingSectionLimit = 500;
 const roleViews = {
@@ -667,19 +666,6 @@ const translations = {
     'zabbixMetadata.conflictRuleHelp': 'Назначение конфликтующих templates заблокировано метаданными Zabbix. Добавьте или исправьте templateConflictRules, чтобы явно очистить несовместимый template перед отправкой в Zabbix.',
     'zabbixMetadata.conflictEditor': 'Несовместимые Zabbix templates: {message}',
     'catalog.cmdbuildSummary': 'Получено: {syncedAt}. Classes: {classes}. Attributes: {attributes}. Domains: {domains}. Lookups: {lookups}.',
-    'catalog.lookupBulkTitle': 'Массовое изменение lookup',
-    'catalog.lookupBulkClass': 'Класс CMDBuild',
-    'catalog.lookupBulkAttribute': 'Lookup атрибут',
-    'catalog.lookupBulkApply': 'Поменять все значения карточек класса',
-    'catalog.lookupBulkOnlyEmptyMainHostId': 'Только где пустой zabbix_main_hostid',
-    'catalog.lookupBulkSelectClass': 'Выберите класс',
-    'catalog.lookupBulkSelectAttribute': 'Выберите lookup атрибут',
-    'catalog.lookupBulkNoAttributes': 'У выбранного класса нет writable lookup-атрибутов.',
-    'catalog.lookupBulkReady': 'Будет выполнен поштучный PUT карточек: текущее значение lookup заменяется следующим активным значением справочника, пустое - первым.',
-    'catalog.lookupBulkConfirm': 'Будут изменены lookup-значения карточек класса {className} в атрибуте {attributeName}. Текущее значение заменится следующим активным значением справочника. Фильтр zabbix_main_hostid: {mainHostIdFilter}. Продолжить?',
-    'catalog.lookupBulkFilterEmpty': 'только пустой',
-    'catalog.lookupBulkFilterAll': 'все карточки',
-    'catalog.lookupBulkDone': 'Готово: в CMDBuild {cmdbuildTotal}, обработано уникальных {total}, отфильтровано {filtered}, изменено {changed}, пропущено {skipped}, ошибок {failed}.',
     'catalog.diagnosticsDetails': 'Диагностика cache CMDBuild',
     'catalog.notLoaded': 'Каталог еще не загружен.',
     'settings.kafkaEvents': 'Kafka Events',
@@ -1607,19 +1593,6 @@ const translations = {
     'zabbixMetadata.conflictRuleHelp': 'The Zabbix metadata blocks assignment of conflicting templates. Add or fix templateConflictRules so the incompatible template is cleared before sending data to Zabbix.',
     'zabbixMetadata.conflictEditor': 'Incompatible Zabbix templates: {message}',
     'catalog.cmdbuildSummary': 'Obtained: {syncedAt}. Classes: {classes}. Attributes: {attributes}. Domains: {domains}. Lookups: {lookups}.',
-    'catalog.lookupBulkTitle': 'Bulk lookup change',
-    'catalog.lookupBulkClass': 'CMDBuild class',
-    'catalog.lookupBulkAttribute': 'Lookup attribute',
-    'catalog.lookupBulkApply': 'Change all card values in class',
-    'catalog.lookupBulkOnlyEmptyMainHostId': 'Only where zabbix_main_hostid is empty',
-    'catalog.lookupBulkSelectClass': 'Select a class',
-    'catalog.lookupBulkSelectAttribute': 'Select a lookup attribute',
-    'catalog.lookupBulkNoAttributes': 'The selected class has no writable lookup attributes.',
-    'catalog.lookupBulkReady': 'The action will run per-card PUT calls: each lookup value is replaced with the next active lookup value, empty values with the first one.',
-    'catalog.lookupBulkConfirm': 'This will change lookup values for cards in class {className}, attribute {attributeName}. The current value will be replaced with the next active lookup value. zabbix_main_hostid filter: {mainHostIdFilter}. Continue?',
-    'catalog.lookupBulkFilterEmpty': 'empty only',
-    'catalog.lookupBulkFilterAll': 'all cards',
-    'catalog.lookupBulkDone': 'Done: CMDBuild total {cmdbuildTotal}, unique processed {total}, filtered {filtered}, changed {changed}, skipped {skipped}, failed {failed}.',
     'catalog.diagnosticsDetails': 'CMDBuild cache diagnostics',
     'catalog.notLoaded': 'Catalog is not loaded yet.',
     'settings.kafkaEvents': 'Kafka Events',
@@ -2195,7 +2168,7 @@ const viewDescriptions = {
     systemAudit: 'Готовит CMDBuild model для аудита постановки на мониторинг и запускает быстрый read-only аудит расхождений CMDBuild/Zabbix.',
     profiles: 'Создает, изменяет и удаляет monitoring profiles. Профиль задает CMDBuild-класс и адресный leaf для отдельного жизненного цикла Zabbix host.',
     webhooks: 'Webhook объектов мониторинга и связанных карточек применяются в CMDBuild раздельно. Отмена в редакторе не откатывает применённые изменения.',
-    cmdbuild: 'Административные операции CMDBuild: массовое изменение lookup-атрибута карточек и просмотр загруженного cache при диагностике.',
+    cmdbuild: 'Ручной пересчёт мониторинга и диагностика кэша CMDBuild.',
     authSettings: 'Один способ входа: локальный, MS AD / LDAP или IdP. Роли определяются группами выбранного провайдера.',
     runtimeSettings: 'Содержит runtime-настройки подключений, хранилище аудита, Zabbix API key и Kafka Events.',
     gitSettings: 'Настройка микросервиса по конвертации, который использует файл конвертации, не зависит от настроек ниже, здесь управляется только копиями, размещение которых в продуктивных местах хранение лежит в области ответственности администратора системы.',
@@ -2208,7 +2181,7 @@ const viewDescriptions = {
     systemAudit: 'Prepares the CMDBuild model for monitoring audit and runs read-only quick discrepancy checks between CMDBuild and Zabbix.',
     profiles: 'Creates, edits, and deletes monitoring profiles. A profile defines the CMDBuild class and address leaf for a separate Zabbix host lifecycle.',
     webhooks: 'Monitored object and related card webhooks are applied separately in CMDBuild. Undo in the editor does not reverse applied changes.',
-    cmdbuild: 'CMDBuild administration operations: bulk lookup changes for cards and loaded cache inspection for diagnostics.',
+    cmdbuild: 'Manual recalculation and CMDBuild cache diagnostics.',
     authSettings: 'One sign-in method: local, MS AD / LDAP or IdP. External roles use only the selected provider’s groups.',
     runtimeSettings: 'Contains runtime connection settings, audit storage, Zabbix API key, and Kafka Events.',
     gitSettings: 'Converter microservice settings, which use the conversion file, do not depend on the settings below; this page only manages copies, and production placement of those copies is the system administrator responsibility.',
@@ -2220,6 +2193,16 @@ const viewDescriptions = {
 let authCheckVersion = 0;
 let verifiedCheckId = '';
 let authCheckExpiry;
+let authDraftDirty = false;
+
+const manual = createManualUi({
+  api, el, t, currentRole, setActionStatus, state, ruleClassConditions,
+  fieldsFor: name => mappingEditorCatalogFieldOptions(name, {}),
+  renderTree: renderMappingConditionNode,
+  changeTree: handleMappingConditionBuilderChange,
+  clickTree: handleMappingConditionBuilderClick,
+  inputTree: handleMappingConditionBuilderInput
+});
 
 const dependencies = createDependenciesUi({
   api, el, t, tf, setActionStatus, currentRole, canView,
@@ -2297,7 +2280,8 @@ function bindNavigation() {
         await loadGitSettings();
       }
       if (button.dataset.view === 'authSettings') {
-        await loadAuthSettings();
+        if (authDraftDirty) updateAuthSaveGate();
+        else await loadAuthSettings();
       }
     });
   });
@@ -2437,6 +2421,7 @@ function showView(viewId) {
   $$('.view').forEach(view => view.classList.toggle('active', view.id === targetView));
   updateViewDescription(targetView);
   dependencies.onView(targetView);
+  manual.onView(targetView);
   syncQueueMonitorPolling();
 }
 
@@ -2602,6 +2587,7 @@ function setLanguage(value) {
 
 function applyLanguage() {
   document.documentElement.lang = state.language;
+  manual.language();
   const selector = $('#interfaceLanguage');
   if (selector && selector.value !== state.language) {
     selector.value = state.language;
@@ -2963,13 +2949,7 @@ function bindForms() {
   $('#webhooksClear')?.addEventListener('click', () => setWebhookOperationsSelection(false));
   bindAction('#syncCmdbuild', syncCmdbuild);
   bindAction('#loadCmdbuild', loadCmdbuild);
-  $('#cmdbuildLookupBulkClass')?.addEventListener('change', updateCmdbuildLookupBulkAttributes);
-  $('#cmdbuildLookupBulkAttribute')?.addEventListener('change', updateCmdbuildLookupBulkAttributes);
-  bindAction('#cmdbuildLookupBulkApply', applyCmdbuildLookupBulkChange, {
-    restoreDisabled: true,
-    success: false,
-    statusSelector: '#cmdbuildLookupBulkStatus'
-  });
+  manual.bind();
   bindAction('#loadRuntimeSettings', loadRuntimeSettingsFromButton, { success: false });
   bindAction('#loadAuthSettings', loadAuthSettings);
   bindAction('#saveRuntimeSettings', saveRuntimeSettings, { success: false });
@@ -2978,9 +2958,13 @@ function bindForms() {
   bindAction('#saveGitSettings', saveGitSettings, { success: false });
   bindAction('#saveIdp', saveIdp, { restoreDisabled: false });
   bindAction('#testIdp', testIdp);
-  $('#idpForm')?.addEventListener('input', resetAuthCheck);
+  $('#idpForm')?.addEventListener('input', () => {
+    authDraftDirty = true;
+    resetAuthCheck();
+  });
   $('#idpForm')?.addEventListener('submit', event => event.preventDefault());
   $('#idpForm')?.addEventListener('change', event => {
+    authDraftDirty = true;
     resetAuthCheck();
     if (event.target.matches('select')) {
       updateIdpUiState();
@@ -3847,14 +3831,6 @@ function cmdbuildCatalogSyncProgressText(job) {
     : `CMDBuild catalog sync: ${phase}`;
 }
 
-function isFetchNetworkError(error) {
-  const message = String(error?.message ?? error ?? '').toLowerCase();
-  return error instanceof TypeError
-    || message.includes('networkerror')
-    || message.includes('failed to fetch')
-    || message.includes('load failed');
-}
-
 function delay(ms) {
   return new Promise(resolve => window.setTimeout(resolve, ms));
 }
@@ -3869,7 +3845,8 @@ async function loadCmdbuild() {
 function renderCmdbuild(catalog) {
   state.cmdbuildCatalog = catalog;
   renderCmdbuildCatalogSummary(catalog);
-  renderCmdbuildLookupBulkForm(catalog);
+  state.mappingCmdbuildCatalog = catalog;
+  manual.refreshClasses();
   renderRows($('#cmdbClasses'), catalog.classes ?? [], item => [
     item.name,
     item.active === false ? 'false' : 'true',
@@ -3885,189 +3862,6 @@ function renderCmdbuild(catalog) {
     cmdbDomainEndpointClass(item, 'source'),
     cmdbDomainEndpointClass(item, 'destination')
   ]);
-}
-
-function renderCmdbuildLookupBulkForm(catalog = {}) {
-  const classSelect = $('#cmdbuildLookupBulkClass');
-  if (!classSelect) {
-    return;
-  }
-
-  const previousClass = classSelect.value;
-  const classes = (catalog.classes ?? [])
-    .filter(item => item?.name && item.active !== false)
-    .sort((left, right) => String(left.name).localeCompare(String(right.name)));
-  classSelect.replaceChildren(el('option', '', t('catalog.lookupBulkSelectClass')));
-  classSelect.options[0].value = '';
-  for (const item of classes) {
-    const option = el('option', '', catalogClassDisplayName(catalog, item));
-    option.value = item.name;
-    classSelect.append(option);
-  }
-  if ([...classSelect.options].some(option => option.value === previousClass)) {
-    classSelect.value = previousClass;
-  }
-
-  updateCmdbuildLookupBulkAttributes();
-}
-
-function updateCmdbuildLookupBulkAttributes() {
-  const catalog = state.cmdbuildCatalog ?? {};
-  const className = $('#cmdbuildLookupBulkClass')?.value ?? '';
-  const attributeSelect = $('#cmdbuildLookupBulkAttribute');
-  const button = $('#cmdbuildLookupBulkApply');
-  const status = $('#cmdbuildLookupBulkStatus');
-  if (!attributeSelect || !button) {
-    return;
-  }
-
-  const previousAttribute = attributeSelect.value;
-  const classItem = className ? findCatalogClass(catalog, className) : null;
-  const attributes = classItem
-    ? catalogAttributesForClass(catalog, classItem)
-      .filter(isWritableLookupAttribute)
-      .sort((left, right) => String(left.name).localeCompare(String(right.name)))
-    : [];
-  attributeSelect.replaceChildren(el('option', '', t('catalog.lookupBulkSelectAttribute')));
-  attributeSelect.options[0].value = '';
-  for (const attribute of attributes) {
-    const option = el('option', '', `${attribute.name} (${lookupAttributeTypeName(attribute)})`);
-    option.value = attribute.name;
-    attributeSelect.append(option);
-  }
-  if ([...attributeSelect.options].some(option => option.value === previousAttribute)) {
-    attributeSelect.value = previousAttribute;
-  }
-
-  const hasClass = hasText(className);
-  const hasAttribute = hasText(attributeSelect.value);
-  button.disabled = !hasClass || !hasAttribute || attributes.length === 0;
-  if (!hasClass) {
-    status.textContent = t('catalog.lookupBulkSelectClass');
-  } else if (attributes.length === 0) {
-    status.textContent = t('catalog.lookupBulkNoAttributes');
-  } else if (!hasAttribute) {
-    status.textContent = t('catalog.lookupBulkSelectAttribute');
-  } else {
-    status.textContent = t('catalog.lookupBulkReady');
-  }
-}
-
-function isWritableLookupAttribute(attribute) {
-  return isLookupAttribute(attribute)
-    && !equalsIgnoreCase(attribute.type, 'lookupArray')
-    && !equalsIgnoreCase(attribute.mode, 'read')
-    && attribute._can_update !== false
-    && attribute.writable !== false
-    && attribute.hidden !== true;
-}
-
-async function applyCmdbuildLookupBulkChange() {
-  const className = $('#cmdbuildLookupBulkClass')?.value ?? '';
-  const attributeName = $('#cmdbuildLookupBulkAttribute')?.value ?? '';
-  const onlyEmptyMainHostId = $('#cmdbuildLookupBulkOnlyEmptyMainHostId')?.checked === true;
-  if (!hasText(className) || !hasText(attributeName)) {
-    throw new Error(t('catalog.lookupBulkSelectAttribute'));
-  }
-  const confirmed = window.confirm(tf('catalog.lookupBulkConfirm', {
-    className,
-    attributeName,
-    mainHostIdFilter: onlyEmptyMainHostId ? t('catalog.lookupBulkFilterEmpty') : t('catalog.lookupBulkFilterAll')
-  }));
-  if (!confirmed) {
-    return { cancelled: true };
-  }
-
-  const result = {
-    className,
-    attributeName,
-    total: 0,
-    changed: 0,
-    skipped: 0,
-    failed: 0,
-    filteredOutByMainHostId: 0,
-    duplicateCardsSkipped: 0,
-    paginationStopped: false,
-    failures: [],
-    samples: []
-  };
-  let offset = 0;
-  let cmdbuildReportedTotal = null;
-  let batchIndex = 0;
-  const operationId = `lookup-bulk-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  while (true) {
-    const batchBody = {
-      className,
-      attributeName,
-      onlyEmptyMainHostId,
-      maxCards: cmdbuildLookupBulkBatchSize,
-      offset,
-      batchId: `${operationId}-${batchIndex}`
-    };
-    const batch = await applyCmdbuildLookupBulkBatch(batchBody);
-    batchIndex += 1;
-    cmdbuildReportedTotal = batch.cmdbuildReportedTotal ?? cmdbuildReportedTotal;
-    result.lookupType = batch.lookupType ?? result.lookupType;
-    result.total += batch.total ?? 0;
-    result.changed += batch.changed ?? 0;
-    result.skipped += batch.skipped ?? 0;
-    result.failed += batch.failed ?? 0;
-    result.filteredOutByMainHostId += batch.filteredOutByMainHostId ?? 0;
-    result.duplicateCardsSkipped += batch.duplicateCardsSkipped ?? 0;
-    result.paginationStopped ||= Boolean(batch.paginationStopped);
-    result.failures.push(...(batch.failures ?? []).slice(0, Math.max(0, 50 - result.failures.length)));
-    result.samples.push(...(batch.samples ?? []).slice(0, Math.max(0, 20 - result.samples.length)));
-
-    offset = batch.nextOffset ?? (offset + (batch.total ?? 0));
-    result.cmdbuildReportedTotal = cmdbuildReportedTotal;
-    const progressTotal = cmdbuildReportedTotal ?? '?';
-    setActionStatus(
-      $('#cmdbuildLookupBulkStatus'),
-      `${t('common.running')} ${Math.min(offset, cmdbuildReportedTotal ?? offset)} / ${progressTotal}`,
-      'running'
-    );
-
-    if ((batch.total ?? 0) === 0
-      || result.paginationStopped
-      || (cmdbuildReportedTotal !== null && offset >= cmdbuildReportedTotal)) {
-      break;
-    }
-  }
-  const message = tf('catalog.lookupBulkDone', {
-    cmdbuildTotal: cmdbuildReportedTotal ?? '-',
-    total: result.total ?? 0,
-    filtered: result.filteredOutByMainHostId ?? 0,
-    changed: result.changed ?? 0,
-    skipped: result.skipped ?? 0,
-    failed: result.failed ?? 0
-  });
-  setActionStatus($('#cmdbuildLookupBulkStatus'), message, result.failed || result.paginationStopped ? 'warning' : 'success');
-  toast(message);
-  return result;
-}
-
-async function applyCmdbuildLookupBulkBatch(body) {
-  for (let attempt = 0; attempt < cmdbuildLookupBulkNetworkRetryAttempts; attempt += 1) {
-    try {
-      return await api('/api/cmdbuild/catalog/lookup-bulk-change', {
-        method: 'POST',
-        body
-      });
-    } catch (error) {
-      if (!isFetchNetworkError(error) || attempt + 1 >= cmdbuildLookupBulkNetworkRetryAttempts) {
-        throw error;
-      }
-
-      setActionStatus(
-        $('#cmdbuildLookupBulkStatus'),
-        `${t('common.running')} ${body.offset ?? 0} / ?`,
-        'running'
-      );
-      await delay(1000 + attempt * 2000);
-    }
-  }
-
-  throw new Error('CMDBuild lookup bulk batch failed.');
 }
 
 function renderCmdbuildCatalogSummary(catalog = {}) {
@@ -6153,7 +5947,7 @@ function renderMappingConditionBuilder() {
   container.append(renderMappingConditionNode(mappingConditionExpression(), 'root', true));
 }
 
-function renderMappingConditionNode(node, path, isRoot = false) {
+function renderMappingConditionNode(node, path, isRoot = false, editorContext) {
   const operator = String(node?.operator ?? 'always').toLowerCase();
   const group = ['all', 'any', 'not'].includes(operator);
   const wrapper = document.createElement('div');
@@ -6174,7 +5968,7 @@ function renderMappingConditionNode(node, path, isRoot = false) {
 
     const children = document.createElement('div');
     children.className = 'mapping-condition-children';
-    (node.items ?? []).forEach((item, index) => children.append(renderMappingConditionNode(item, `${path}/${index}`)));
+    (node.items ?? []).forEach((item, index) => children.append(renderMappingConditionNode(item, `${path}/${index}`, false, editorContext)));
     wrapper.append(children);
 
     if (operator !== 'not') {
@@ -6199,7 +5993,7 @@ function renderMappingConditionNode(node, path, isRoot = false) {
     field.dataset.conditionPath = path;
     field.dataset.conditionProperty = 'field';
     field.setAttribute('aria-label', t('mapping.conditionField'));
-    const fields = mappingConditionFields(node.field);
+    const fields = editorContext?.fields ?? mappingConditionFields(node.field);
     for (const item of fields) {
       const option = document.createElement('option');
       option.value = item.value;
@@ -6214,14 +6008,14 @@ function renderMappingConditionNode(node, path, isRoot = false) {
     value.type = 'text';
     value.dataset.conditionPath = path;
     value.dataset.conditionProperty = operator.includes('regex') ? 'pattern' : 'value';
-    value.value = mapAttributeTokens(String(node[value.dataset.conditionProperty] ?? ''), mappingAttributeName);
+    value.value = mapAttributeTokens(String(node[value.dataset.conditionProperty] ?? ''), editorContext ? key => key : mappingAttributeName);
     value.placeholder = isIPv4Operator(operator) ? 'IPv4 / CIDR' : operator.includes('regex') ? 'regex' : t('mapping.conditionValue');
     value.setAttribute('aria-label', operator.includes('regex')
       ? t('mapping.conditionPattern')
       : t('mapping.conditionValue'));
     const editor = el('div', 'host-name-editor', '');
     const list = el('div', 'host-name-options hidden', '');
-    list.id = 'condition-options-' + path.replaceAll('/', '-');
+    list.id = (editorContext ? 'manual-options-' : 'condition-options-') + path.replaceAll('/', '-');
     list.setAttribute('role', 'listbox');
     value.autocomplete = 'off';
     value.setAttribute('role', 'combobox');
@@ -6229,7 +6023,7 @@ function renderMappingConditionNode(node, path, isRoot = false) {
     value.setAttribute('aria-expanded', 'false');
     value.setAttribute('aria-controls', list.id);
     editor.append(value, list);
-    bindAttributeEditor(value, mappingConditionAttributes, list);
+    bindAttributeEditor(value, editorContext?.attributes ?? mappingConditionAttributes, list);
     line.append(editor);
   }
   line.append(conditionButton(t('mapping.conditionDelete'), 'remove', path));
@@ -6361,41 +6155,41 @@ function isMappingConditionFieldAllowedForCurrentContext(field) {
     && isMappingSourceFieldCompatibleWithClass(scope.className, field, fieldRule, currentMappingRules());
 }
 
-function conditionNodeByPath(path) {
-  let node = mappingConditionExpression();
+function conditionNodeByPath(path, context) {
+  let node = context?.expression ?? mappingConditionExpression();
   for (const segment of String(path).split('/').slice(1)) {
     node = node?.items?.[Number(segment)];
   }
   return node;
 }
 
-function conditionParentByPath(path) {
+function conditionParentByPath(path, context) {
   const parts = String(path).split('/');
   if (parts.length <= 1) {
     return null;
   }
   const index = Number(parts.pop());
-  return { parent: conditionNodeByPath(parts.join('/')), index };
+  return { parent: conditionNodeByPath(parts.join('/'), context), index };
 }
 
-function handleMappingConditionBuilderClick(event) {
+function handleMappingConditionBuilderClick(event, context) {
   const button = event.target.closest('[data-condition-action]');
   if (!button) {
     return;
   }
   const action = button.dataset.conditionAction;
   const path = button.dataset.conditionPath;
-  const node = conditionNodeByPath(path);
+  const node = conditionNodeByPath(path, context);
   if (action === 'remove') {
-    const parent = conditionParentByPath(path);
+    const parent = conditionParentByPath(path, context);
     if (parent?.parent?.items) {
       parent.parent.items.splice(parent.index, 1);
       if (parent.parent.operator === 'not' && parent.parent.items.length === 0) {
-        parent.parent.items.push(conditionLeaf(mappingConditionDefaultField(), 'exists'));
+        parent.parent.items.push(conditionLeaf((context?.fields[0]?.value ?? mappingConditionDefaultField()), 'exists'));
       }
     }
   } else if (node && ['all', 'any'].includes(String(node.operator).toLowerCase())) {
-    const field = mappingConditionDefaultField();
+    const field = (context?.fields[0]?.value ?? mappingConditionDefaultField());
     node.items ??= [];
     if (action === 'add-leaf') {
       node.items.push(conditionLeaf(field, 'exists'));
@@ -6405,25 +6199,26 @@ function handleMappingConditionBuilderClick(event) {
       node.items.push({ operator: 'not', items: [conditionLeaf(field, 'exists')] });
     }
   }
+  if (context) return context.changed(event.type === 'click' || event.target.dataset.conditionProperty === 'operator');
   state.mappingEditorConditionAuto = false;
-  renderMappingConditionBuilder();
+  if (!context) renderMappingConditionBuilder();
   handleMappingEditorLeafChange();
 }
 
-function handleMappingConditionBuilderChange(event) {
+function handleMappingConditionBuilderChange(event, context) {
   const control = event.target;
   const property = control.dataset.conditionProperty;
   if (!property) {
     return;
   }
-  const node = conditionNodeByPath(control.dataset.conditionPath);
+  const node = conditionNodeByPath(control.dataset.conditionPath, context);
   if (!node) {
     return;
   }
   if (property === 'operator') {
     const next = control.value;
     if (['all', 'any', 'not'].includes(next)) {
-      const first = node.items?.[0] ?? conditionLeaf(mappingConditionDefaultField(), 'exists');
+      const first = node.items?.[0] ?? conditionLeaf((context?.fields[0]?.value ?? mappingConditionDefaultField()), 'exists');
       node.operator = next;
       node.items = next === 'not' ? [first] : (node.items?.length ? node.items : [first]);
       delete node.field;
@@ -6435,35 +6230,37 @@ function handleMappingConditionBuilderChange(event) {
       delete node.field;
       delete node.value;
       delete node.pattern;
-      renderMappingConditionBuilder();
+      if (!context) renderMappingConditionBuilder();
     } else {
       node.operator = next;
       node.items = undefined;
       if (!node.field) {
-        node.field = mappingConditionDefaultField();
+        node.field = (context?.fields[0]?.value ?? mappingConditionDefaultField());
       }
       delete node.value;
       delete node.pattern;
     }
-    renderMappingConditionBuilder();
+    if (!context) renderMappingConditionBuilder();
   } else {
-    node[property] = mappingConditionInput(control);
+    node[property] = context ? control.value : mappingConditionInput(control);
   }
+  if (context) return context.changed(event.type === 'click' || event.target.dataset.conditionProperty === 'operator');
   state.mappingEditorConditionAuto = false;
   handleMappingEditorLeafChange();
 }
 
-function handleMappingConditionBuilderInput(event) {
+function handleMappingConditionBuilderInput(event, context) {
   const control = event.target;
   const property = control.dataset.conditionProperty;
   if (!property || property === 'operator') {
     return;
   }
-  const node = conditionNodeByPath(control.dataset.conditionPath);
+  const node = conditionNodeByPath(control.dataset.conditionPath, context);
   if (!node) {
     return;
   }
-  node[property] = mappingConditionInput(control);
+  node[property] = context ? control.value : mappingConditionInput(control);
+  if (context) return context.changed(event.type === 'click' || event.target.dataset.conditionProperty === 'operator');
   state.mappingEditorConditionAuto = false;
   handleMappingEditorLeafChange();
 }
@@ -14366,7 +14163,9 @@ async function saveRuntimeSettings() {
 }
 
 async function loadAuthSettings() {
+  const version = authCheckVersion;
   const result = await api('/api/settings/idp');
+  if (version !== authCheckVersion) return;
   state.idp = result;
   state.auth = {
     ...(state.auth ?? {}),
@@ -15018,6 +14817,7 @@ async function saveIdp() {
     const result = await api('/api/settings/idp', {
       method: 'PUT', body: { ...idpDraft(), checkId: verifiedCheckId }
     });
+    authDraftDirty = false;
     if (result.signInRequired) {
       resetAuthCheck();
       window.location.reload();
@@ -15031,6 +14831,7 @@ async function saveIdp() {
 
 function fillIdpForm(idp) {
   const form = $('#idpForm');
+  authDraftDirty = false;
   const provider = normalizeIdpProvider(idp.provider ?? 'saml2');
   form.elements.authMode.value = !idp.enabled ? 'local' : provider === 'ldap' ? 'msad' : 'idp';
   form.elements.provider.value = provider === 'ldap' ? 'saml2' : provider;

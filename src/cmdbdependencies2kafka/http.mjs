@@ -16,10 +16,17 @@ async function body(req) {
 }
 
 export function metrics(engine) {
-  const {index} = engine.status();
+  const {index,manual} = engine.status();
   const c = engine.counters;
   const age = timestamp => timestamp ? Math.max(0,(engine.clock()-new Date(timestamp).getTime())/1000) : 0;
   return Object.entries({
+    manual_revision_conflicts_total:engine.store.meta('manualConflicts',0),
+    manual_stopped_total:engine.store.meta('manualStopped',0),
+    manual_read_failures_total:engine.store.meta('manualReadFailures',0),
+    queue_recovered_total:engine.store.meta('queueRecovered',0),
+    queue_recovery_errors_total:engine.store.meta('queueRecoveryErrors',0),
+    manual_queue:manual.queued,manual_waiting:manual.waiting,manual_applied:manual.applied,
+    manual_failed:manual.failed,manual_skipped:manual.skipped,manual_last_duration_seconds:manual.lastDurationSeconds,
     index_ready:Number(index.state==='ready'),index_entities:index.entities,index_edges:index.edges,
     index_age_seconds:age(index.lastSync),events_total:c.events,events_merged_total:c.merged,
     events_ignored_total:c.ignored,cycles_total:c.cycles,queue_depth:index.queued,
@@ -60,24 +67,49 @@ export function createApi(engine,env) {
       if (!token || !timingSafeEqual(hash(req.headers.authorization || ''),hash('Bearer '+token)))
         return json(401,{error:'unauthorized'});
       if (req.method==='GET' && path==='/admin/status') return json(200,engine.status());
-      const journal = path.match(/^\/admin\/operations(?:\/([^/]*))?$/);
+      const manual=engine.manual;
+      if (path==='/admin/manual/search' && req.method==='POST') {
+        const input=await body(req);
+        if (!/^[a-f0-9]{64}$/.test(input?.expectedRevision)) invalid('Invalid rules revision');
+        return json(202,await manual.create(input));
+      }
+      const preview=path.match(/^\/admin\/manual\/search\/([a-f0-9-]+)\/(page|select|start)$/);
+      if (preview && req.method==='POST') {
+        const [,id,command]=preview;
+        const input=await body(req);
+        if (command==='start') return json(202,await manual.start(id,input));
+        if (command==='select') return json(200,manual.select(id,input));
+        const offset=input.offset ?? 0;
+        if (!Number.isSafeInteger(offset) || offset<0) invalid('Invalid page');
+        return json(200,manual.page(id,input.initiator,50,offset));
+      }
+      const control=path.match(/^\/admin\/manual\/operations\/([a-f0-9-]+)\/(pause|resume|cancel|retry)$/);
+      if (control && req.method==='POST') return json(200,await manual.action(control[1],control[2]));
+      const journal = path.match(/^\/admin\/(manual\/)?operations(?:\/([^/]*))?$/);
       if (req.method==='GET' && journal) {
         const limit = Number(searchParams.get('limit') ?? 50);
         const offset = Number(searchParams.get('offset') ?? 0);
         if (!Number.isSafeInteger(limit) || limit<1 || limit>500 || !Number.isSafeInteger(offset) || offset<0)
           invalid('Некорректные параметры страницы');
-        return json(200,engine.store.journal(journal[1],limit,offset,engine.clock(),engine.retryContext()));
+        if (journal[1]) return json(200,manual.journal(journal[2],limit,offset));
+        if (journal[2] && engine.store.get("SELECT 1 FROM ops WHERE id=? AND reason='manual'",journal[2]))
+          return json(404,{error:'not_found'});
+        return json(200,engine.store.journal(journal[2],limit,offset,engine.clock(),engine.retryContext()));
       }
       const action = path.match(/^\/admin\/operations\/([^/]*)\/([^/]*)$/);
       if (req.method==='PUT' && path==='/admin/settings') engine.configure(await body(req));
       else if (req.method==='PUT' && path==='/admin/decisions') engine.decide((await body(req))?.decisions);
       else if (req.method==='POST' && ['/admin/sync','/admin/rebuild'].includes(path)) engine.request(path.split('/').pop());
-      else if (req.method==='POST' && action) engine.store.action(action[1],action[2],engine.clock(),engine.retryContext());
+      else if (req.method==='POST' && action) {
+        if (engine.store.get("SELECT 1 FROM ops WHERE id=? AND reason='manual'",action[1])) return json(404,{error:'not_found'});
+        engine.store.action(action[1],action[2],engine.clock(),engine.retryContext());
+      }
       else if (req.method==='POST' && journal) invalid('Не указано действие операции');
       else return json(404,{error:'not_found'});
       engine.log('Info','admin_operation',{operation:action?.[2] || path.split('/').pop(),operationId:action?.[1]});
       json(200,{ok:true});
     } catch (error) {
+      if (/^manual_[a-z_]+$/.test(error.code)) return json(error.status,{error:error.code});
       if (error.status===400) return json(400,{error:'invalid_request',message:error.message});
       if (error.status===409) {
         if (error.retryBlockedReason)

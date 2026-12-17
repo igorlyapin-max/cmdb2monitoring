@@ -96,6 +96,10 @@ public sealed class ZabbixRequestPublisher(
                 recalculationId,
                 attemptId = attempt.AttemptId,
                 requestIds = attempt.RequestIds,
+                profiles = results.Where(result => result.ShouldPublish)
+                    .Select((result, index) => new { profile = result.ProfileName, requestId = (Guid?)attempt.RequestIds[index], reason = (string?)null })
+                    .Concat(skipped.Select(result => new { profile = result.ProfileName, requestId = (Guid?)null, reason = (string?)result.SafeSkipReason }))
+                    .ToArray(),
                 correlationId,
                 published = attempt.RequestIds.Count,
                 skipped = skipped.Length,

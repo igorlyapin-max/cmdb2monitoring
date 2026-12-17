@@ -2383,3 +2383,32 @@ th {
   }
 
 }
+
+#cmdbuild, #manualSearch, #manualHistory, #manualFilters { min-width: 0; }
+#manualFilters {
+  display: grid;
+  gap: 14px;
+  padding: 0;
+  margin: 14px 0;
+  border: none;
+}
+#manualFilters h3 { margin: 0; font-size: 15px; }
+#manualFind { justify-self: start; }
+#manualConditions[hidden], #manualSearch[hidden] { display: none; }
+#manualHistory { border-top: 1px solid #d8e0e7; margin: 20px 0; padding-top: 18px; }
+.manual-controls { display: flex; align-items: end; gap: 12px 24px; flex-wrap: wrap; }
+.manual-controls label:first-child { flex: 0 1 400px; min-width: 0; }
+.manual-controls .manual-check { display: flex; align-items: center; gap: 8px; min-height: 38px; }
+.manual-table { max-width: 100%; overflow: auto; max-height: 540px; margin: 12px 0; }
+.manual-table table { min-width: 100%; width: max-content; table-layout: auto; }
+.manual-table th, .manual-table td { max-width: 310px; overflow-wrap: anywhere; white-space: normal; }
+.manual-table small, .manual-table progress { display: block; margin-top: 5px; }
+.manual-table .actions { flex-wrap: wrap; }
+.manual-table input[type=checkbox], .manual-check input[type=checkbox] { width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
+.manual-pager { justify-content: flex-end; margin-bottom: 10px; }
+#manualDetails h3 { overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  #manualConditions .mapping-condition-leaf-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  #manualConditions select, #manualConditions .host-name-editor { min-width: 0; width: 100%; }
+  #manualConditions .mapping-condition-children { padding-left: 4px; }
+}

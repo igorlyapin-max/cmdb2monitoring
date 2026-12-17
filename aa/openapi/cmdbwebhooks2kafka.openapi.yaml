@@ -8,6 +8,9 @@ info:
     carry numeric ids; leaf interpretation is driven by conversion rules
     metadata in downstream cmdbkafka2zabbix.
 servers:
+  - url: https://webhooks.example.local
+    description: Пример HTTPS-адреса внешнего reverse proxy.
+x-internal-servers:
   - url: http://localhost:5080
     description: Dev server from host
   - url: http://cmdbwebhooks2kafka:8080
@@ -20,6 +23,7 @@ paths:
       summary: Health check
       operationId: getHealth
       security: []
+      x-access-reason: Только эксплуатационный контур. Доступ ограничивает сеть, сессия не требуется.
       responses:
         '200':
           description: Service is healthy
@@ -105,7 +109,7 @@ components:
         triggerType: { type: string, enum: [direct] }
         TriggerType:
           description: Данные CMDBuild, не управляющий triggerType. Сохраняется в payload прямого события.
-        changedFields: { type: array, items: { type: string } }
+        changedFields: { type: array, maxItems: 4096, items: { type: string } }
         source:
           type: string
           example: cmdbuild

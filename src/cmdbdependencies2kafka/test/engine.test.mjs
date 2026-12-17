@@ -51,6 +51,15 @@ function fixture(t) {
     operations:()=>db.journal(null,50,0,now).items};
 }
 
+test('oversize lists are rejected before settings or decisions are stored', t => {
+  const {db} = fixture(t);
+  const before = db.settings;
+  assert.throws(() => db.configure({excludedFields: Array(513).fill('Field')}), {status:400});
+  assert.throws(() => db.decide(Array(1001).fill({})), /1000/);
+  assert.deepEqual(db.settings, before);
+  assert.deepEqual(db.meta('decisions', []), []);
+});
+
 test('default off, discovery only, changed paths require explicit new decision, obsolete class is unused',async t=>{
   const {engine,plan,start,advance,db,sent}=fixture(t);
   await advance();
@@ -899,4 +908,231 @@ test('HTTP admin authorization, settings and stale actions; no Kafka downgrade',
     KAFKA_USERNAME:'u',KAFKA_PASSWORD:'p'});
   assert.equal(config.ssl,true);
   assert.equal(config.sasl.mechanism,'scram-sha-512');
+});
+
+test('manual queue retains confirmed selection across restart and verifies exact responses with automation disabled', async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'c2m-manual-'));
+  let db,engine,now=1700000000000;
+  t.after(()=>{db.db.close();rmSync(dir,{force:true,recursive:true});});
+  const sent=[];
+  const rules={eventRoutingRules:[{eventType:'update',method:'host.update'}],hostProfiles:[{name:'main'}]};
+  const open=()=>{
+    db=new Store(join(dir,'jobs.sqlite'));
+    engine=new Engine({store:db,source:'test',rules:async()=>rules,clock:()=>now,transport:{connected:true,send:async e=>sent.push(e)},
+      graph:{discover:async()=>({roots:['CI']}),async *ids(){yield '1';yield '2';},
+        project:async(_,c,id)=>({payload:{id},preview:{code:id,values:{}}})}});
+  };
+  open();
+  engine.configure({bulkThreshold:1,approvalThreshold:1});
+  const input={initiator:'operator',className:'CI',onlyEmptyMainHostId:false,expression:{operator:'always'},fields:{}};
+  const search=async()=>{
+    const {id}=await engine.manual.create(input);
+    await engine.tick();
+    await engine.manual.inFlight;
+    return id;
+  };
+  const confirm={initiator:'operator',count:2,selection:0,confirm:true,approveBulk:true};
+  rules.eventRoutingRules[0].publish=false;
+  await assert.rejects(search,{code:'manual_update_disabled'});
+  rules.eventRoutingRules[0].publish=true;
+  const expired=await search();
+  now+=1800001;
+  await assert.rejects(engine.manual.start(expired,confirm),{code:'manual_expired'});
+  const id=await search(), concurrent=await search();
+  await assert.rejects(engine.manual.start(id,{...confirm,approveBulk:false}),{code:'manual_confirm_required'});
+  await assert.rejects(engine.manual.start(id,{...confirm,initiator:'other'}),{code:'manual_expired'});
+  rules.version=2;
+  await assert.rejects(engine.manual.start(id,confirm),{code:'manual_rules_changed'});
+  delete rules.version;
+  await engine.manual.start(id,confirm);
+  await engine.manual.start(id,confirm);
+  await assert.rejects(engine.manual.start(concurrent,confirm),{code:'manual_overlap'});
+  await engine.manual.action(id,'pause');
+  assert.equal(engine.manual.needsKafka(),false);
+  db.db.close();
+  open();
+  assert.equal(engine.manual.journal(null,10,0).items[0].status,'paused');
+  await engine.manual.action(id,'resume');
+  assert.equal(engine.manual.needsKafka(),true);
+  assert.equal(db.stats().queued,0);
+  engine.transport.connected=false;
+  engine.transport.error='kafka_connect_failed';
+  await engine.tick();
+  assert.equal(engine.manual.journal(null,10,0).error,'kafka_connect_failed');
+  assert.equal(sent.length,0);
+  engine.transport.connected=true;
+  engine.transport.error=null;
+  await engine.tick();
+  assert.equal(sent.length,2);
+  assert.equal(db.journal(null,10,0,now).total,0);
+  for (const event of sent) {
+    const summary=manifest(event,1);
+    summary.profiles=[{profile:'main',requestId:summary.requestIds[0]}];
+    engine.receive('summary','',summary);
+    engine.receive('result','',receipt(summary,0,event.entityId==='2'));
+  }
+  assert.equal(engine.manual.needsKafka(),false);
+  assert.equal(engine.manual.journal(id,10,0).items[0].profiles[0].status,'failed');
+  const previous=engine.manual.journal(id,10,0).items[0];
+  assert.equal(db.stats().failed,0);
+  await engine.manual.action(id,'retry');
+  rules.version=2;
+  now+=500;
+  await engine.tick();
+  assert.equal(sent.length,2);
+  assert.deepEqual(engine.manual.journal(id,10,0).items[0],{...previous,manualRetries:1,retryReason:'manual_rules_changed'});
+  delete rules.version;
+  await assert.rejects(engine.manual.action(id,'retry'),{code:'manual_rules_changed'});
+  assert.match(metrics(engine),/dependency_manual_revision_conflicts_total 1/);
+  assert.match(metrics(engine),/dependency_manual_applied 1/);
+  engine.receive('root','ignored',sent[0]);
+  assert.equal(engine.status().index.inbox,0);
+});
+
+test('HTTP manual preview, selection and pause are isolated from automatic operations',async t=>{
+  const {engine,db,graph}=fixture(t);
+  engine.rules=async()=>({eventRoutingRules:[{eventType:'update',method:'host.update'}],hostProfiles:[{name:'main'}]});
+  graph.ids=async function*(){yield '1';yield '2';};
+  graph.project=async(_,c,id)=>({preview:{code:id,values:{}}});
+  const api=createApi(engine,{DEPENDENCIES_ADMIN_TOKEN:'test-secret'});
+  api.listen(0,'127.0.0.1');
+  t.after(()=>api.close());
+  await once(api,'listening');
+  const url='http://127.0.0.1:'+api.address().port+'/admin/';
+  const headers={authorization:'Bearer test-secret'};
+  const post=async(path,body={},expected=200)=>{
+    const response=await fetch(url+path,{method:'POST',headers,body:JSON.stringify({initiator:'admin',...body})});
+    assert.equal(response.status,expected,path);
+    return response.json();
+  };
+  const {id}=await post('manual/search',{expectedRevision:(await engine.readSnapshot()).revision,className:'CI',fields:{},onlyEmptyMainHostId:false,expression:{operator:'always'}},202);
+  await engine.tick();
+  await engine.manual.inFlight;
+  const search='manual/search/'+id+'/';
+  const op='operations/'+id;
+  assert.equal((await post(search+'page')).selected,2);
+  await post(search+'select',{selection:0,all:true,selected:false});
+  await post(search+'select',{selection:1,cardId:'1',selected:true});
+  await post(search+'start',{selection:0,count:2,confirm:true},409);
+  await post(search+'start',{selection:2,count:1,confirm:true},202);
+  await post(op+'/pause',{},404);
+  assert.equal((await fetch(url+op,{headers})).status,404);
+  await post('manual/'+op+'/pause');
+  const details=await (await fetch(url+'manual/'+op,{headers})).json();
+  assert.deepEqual(details.items.map(item=>item.cardId),['1']);
+  const auto=db.schedule({...related,cardId:related.id},[{c:'CI',id:'1',path:'CI.IP.Code'}],engine.clock());
+  assert.equal(db.stats().queued,1);
+  assert.equal(db.claim(engine.clock()+60000,1)[0].rows[0].op,auto);
+  await post('manual/'+op+'/cancel');
+  assert.equal(engine.manual.needsKafka(),false);
+});
+
+async function manualFixture(t,ids=['1','2']) {
+  const f=fixture(t);
+  const {engine,graph,advance}=f;
+  engine.rules=async()=>({eventRoutingRules:[{eventType:'update',method:'host.update'}],hostProfiles:[{name:'main'}]});
+  graph.ids=async function*(){yield* ids;};
+  const project=graph.project;
+  graph.project=async(_,c,id)=>({...await project(_,c,id),payload:{id},preview:{code:id,values:{}}});
+  engine.configure({concurrency:1});
+  const manual=engine.manual;
+  const add=async cards=>{
+    ids=cards;
+    const {id}=await manual.create({initiator:'admin',className:'CI',fields:{},onlyEmptyMainHostId:false,expression:{operator:'always'}});
+    await advance();
+    await manual.inFlight;
+    await manual.start(id,{initiator:'admin',selection:0,count:cards.length,confirm:true});
+    return id;
+  };
+  return {...f,add,manual};
+}
+
+test('manual: resuming B while verifying A never strands processing, conflict stops remaining batch',async t=>{
+  const {engine,manual,add,advance,sent}=await manualFixture(t);
+  const b=await add(['5']);
+  await manual.action(b,'pause');
+  const a=await add(['1','2','3']);
+  await advance();
+  const original=engine.rules;
+  const hold=Promise.withResolvers();
+  engine.rules=async()=>{engine.rules=original;await hold.promise;return original();};
+  const work=advance(1000);
+  await manual.action(b,'resume');
+  hold.resolve();
+  await work;
+  assert.equal(engine.error,null);
+  assert.equal(sent.length,2);
+  assert.ok(sent.every(x=>/^[0-9a-f]{64}$/.test(x.rulesRevision)));
+  engine.receive('summary','',manifest(sent[0],0,['manual_rules_changed']));
+  assert.equal(manual.journal(a,10,0).items[2].reason,'manual_rules_changed');
+  assert.equal(manual.journal(a,10,0).items[0].status,'failed');
+});
+
+test('manual: pause during failed verification, then retry without a card retains original partial results',async t=>{
+  const {engine,manual,graph,add,advance,sent}=await manualFixture(t);
+  const a=await add(['1']);
+  const original=engine.rules;
+  const hold=Promise.withResolvers();
+  engine.rules=()=>hold.promise;
+  const tick=advance();
+  await manual.action(a,'pause');
+  hold.reject(Error('rules_unreadable'));
+  await tick;
+  assert.equal(manual.journal(a,10,0).items[0].status,'queued');
+  engine.rules=original;
+  await manual.action(a,'resume');
+  await advance();
+  const summary=manifest(sent[0],1,['host_binding_lookup_failed']);
+  engine.receive('summary','',summary);
+  engine.receive('result','',receipt(summary,0));
+  const before=manual.journal(a,10,0).items[0];
+  assert.ok(before.partial);
+  await manual.action(a,'retry');
+  graph.project=async()=>null;
+  await advance(500);
+  assert.deepEqual(manual.journal(a,10,0).items[0],{...before,manualRetries:1,retryReason:'root_missing'});
+});
+
+test('manual: cancelled in-flight task is unlocked after actual SQLite reopen',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'c2m-cancel-'));
+  const path=join(dir,'queue.sqlite');
+  let db=new Store(path);
+  t.after(()=>{db.db.close();rmSync(dir,{recursive:true,force:true});});
+  const create=()=>{
+    const id=randomUUID();
+    db.run("INSERT INTO ops VALUES(?,1,'CI','*','update',?,'manual','queued',NULL)",id,randomUUID());
+    db.run("INSERT INTO tasks(op,c,id,path,due,first,status) VALUES(?,'CI','1','manual',1,1,'queued')",id);
+    db.checkManualConflict(id);
+    return id;
+  };
+  const id=create();
+  db.run("UPDATE tasks SET status='processing',run=?",randomUUID());
+  db.action(id,'cancel',2);
+  db.db.close();
+  db=new Store(path);
+  assert.equal(db.get('SELECT status FROM tasks').status,'cancelled');
+  assert.ok(db.get('SELECT finished FROM ops').finished);
+  assert.doesNotThrow(create);
+});
+
+test('manual and automatic dispatch alternate by successful claim, not timer ticks',async t=>{
+  const {engine,db,add,start,advance,sent}=await manualFixture(t);
+  await add(Array.from({length:30},(_,i)=>String(i+10)));
+  engine.configure({rate:20,concurrency:2});
+  await start();
+  const op=db.schedule({...related,cardId:'44'},[{c:'CI',id:'1',path:'CI.IP.Code'}],engine.clock()-60000);
+  for (let i=0;i<10;i++) await advance(50);
+  assert.ok(sent.some(x=>x.triggerType==='manual'));
+  assert.notEqual(db.get('SELECT status FROM tasks WHERE op=?',op).status,'queued');
+});
+
+test('manual: missing rule data on dispatch remains diagnosable, never sent',async t=>{
+  const {manual,engine,graph,add,advance,sent}=await manualFixture(t);
+  const id=await add(['1']);
+  engine.configure({attempts:1});
+  graph.project=async()=>{throw Error('manual_field_unreadable');};
+  await advance();
+  assert.equal(sent.length,0);
+  assert.equal(manual.journal(id,1,0).items[0].reason,'manual_field_unreadable');
+  assert.match(metrics(engine),/dependency_manual_read_failures_total 1/);
 });

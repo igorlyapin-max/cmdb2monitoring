@@ -109,7 +109,8 @@ foreach (var service in services)
 
     ValidateServiceConfig(service, "base", baseConfig, repositoryRoot, errors, warnings);
     ValidateServiceConfig(service, "development", configs[(service.Name, "development")], repositoryRoot, errors, warnings);
-    ValidateNoProductionSecrets(service, baseConfig, errors);
+    ValidateNoEmbeddedSecrets(service, baseConfig, "base", errors);
+    ValidateNoEmbeddedSecrets(service, developmentConfig, "Development", errors);
 }
 
 ValidateTopicChain(configs, "base", errors);
@@ -2635,7 +2636,7 @@ static void ValidateJsonSchemaArtifact(string fullPath, string relativeFile, Lis
     RequireNonEmpty(schema, "type", relativeFile, errors);
 }
 
-static void ValidateNoProductionSecrets(ServiceDefinition service, JsonObject baseConfig, List<string> errors)
+static void ValidateNoEmbeddedSecrets(ServiceDefinition service, JsonObject config, string environment, List<string> errors)
 {
     foreach (var path in new[]
     {
@@ -2651,10 +2652,10 @@ static void ValidateNoProductionSecrets(ServiceDefinition service, JsonObject ba
         "CmdbWebhook:BearerToken"
     })
     {
-        var value = GetString(baseConfig, path);
+        var value = GetString(config, path);
         if (!string.IsNullOrWhiteSpace(value) && !IsSecretReference(value))
         {
-            errors.Add($"{service.Name}:base must not contain production secret in {path}; use env/secret storage.");
+            errors.Add($"{service.Name}:{environment} must not contain a literal secret in {path}; use env/secret storage.");
         }
     }
 }
@@ -2923,7 +2924,7 @@ internal sealed record ServiceDefinition(string Name, string RelativePath, Servi
 
 internal sealed class StatusRulesProvider(Exception? exception) : IConversionRulesProvider
 {
-    public Task<ConversionRulesDocument> GetRulesAsync(CancellationToken cancellationToken) => throw exception ?? new NotSupportedException();
+    public Task<(ConversionRulesDocument Rules, string Sha256)> GetSnapshotAsync(CancellationToken cancellationToken) => throw exception ?? new NotSupportedException();
 
     public Task<ConversionRulesStatusResult> GetStatusAsync(CancellationToken cancellationToken)
     {

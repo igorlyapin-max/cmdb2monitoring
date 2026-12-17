@@ -15,7 +15,7 @@ ENV PORT=5090
 
 EXPOSE 5090
 
-RUN apk add --no-cache shadow \
+RUN if ! command -v groupadd >/dev/null || ! command -v useradd >/dev/null; then apk add --no-cache shadow; fi \
  && groupadd --system --gid 10001 appgroup \
  && useradd --system --uid 10001 --gid appgroup --no-create-home --shell /usr/sbin/nologin appuser
 
@@ -26,9 +26,10 @@ COPY src/monitoring-ui-api/lib ./lib
 COPY src/monitoring-ui-api/config ./config
 COPY src/monitoring-ui-api/public ./public
 COPY src/monitoring-ui-api/scripts ./scripts
+COPY deploy/dockerfiles/node-ready.mjs ./scripts/ready.mjs
 RUN mkdir -p /app/state /app/data && chown -R appuser:appgroup /app
 USER appuser
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD wget -qO- http://127.0.0.1:5090/ready >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["node", "/app/scripts/ready.mjs"]
 
 CMD ["npm", "start"]
 

@@ -23,6 +23,10 @@ public sealed record CmdbWebhookEnvelope(
     {
         if (payload.ValueKind == JsonValueKind.Object)
         {
+            if (payload.TryGetProperty("changedFields", out var changedFields)
+                && changedFields.ValueKind == JsonValueKind.Array && changedFields.GetArrayLength() > 4096)
+                throw new JsonException("Too many changed fields.");
+
             // CMDBuild's TriggerType is card data, including when a direct event carries both keys.
             var triggers = payload.EnumerateObject()
                 .Where(p => !p.NameEquals("TriggerType") && p.Name.Equals("triggerType", StringComparison.OrdinalIgnoreCase))
