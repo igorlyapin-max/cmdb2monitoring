@@ -1,0 +1,16 @@
+{
+  "normalization": {
+    "hostName": {
+      "inputPriority": ["code"],
+      "prefixTemplate": "prefix-",
+      "lowercase": true,
+      "regexReplacements": [{"pattern": "[ /]", "replacement": "-"}]
+    }
+  },
+  "cases": [
+    {"code":"Host A", "hostNameTemplate":"Srv/<#= Model.Code #>", "expected":"srv-host-a"},
+    {"code":"Host A", "hostNameTemplate":"", "expected":"prefix-host-a"},
+    {"code":"NodeB", "hostNaming":{"host":"${Code}"}, "expected":"NodeB"},
+    {"code":"NodeC", "hostNameTemplate":"<#= Model.DnsName #>", "expected":"cmdb-5"}
+  ]
+}

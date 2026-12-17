@@ -69,6 +69,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
   }
 
   function errorText(error) {
+    if (error.payload?.retryBlockedReason) return diagnostic(error.payload.retryBlockedReason);
     const code = error.payload?.error ?? error.message;
     if (pamErrorCode(error)) return diagnostic(code);
     if (code === 'dependency_code_conflict') return label('collision');
@@ -422,6 +423,7 @@ export function createDependenciesUi({ api, el, t, tf, setActionStatus, currentR
   }
 
   function operationActions(item) {
+    if (item.retryBlockedReason) return el('span', 'status-warning', diagnostic(item.retryBlockedReason));
     const group = el('div', 'actions dep-row-actions', '');
     if (admin()) {
       for (const action of availableActions(item)) {

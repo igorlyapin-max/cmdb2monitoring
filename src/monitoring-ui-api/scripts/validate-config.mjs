@@ -48,22 +48,30 @@ required(config, 'ElkLogging.Kafka.MinimumLevel');
 required(config, 'ElkLogging.Kafka.ServiceName');
 required(config, 'ElkLogging.Kafka.Environment');
 required(config, 'ElkLogging.Kafka.FlushTimeoutMs');
-required(config, 'Idp.Provider');
-required(config, 'Idp.SpEntityId');
-required(config, 'Idp.AcsUrl');
-required(config, 'Idp.SloCallbackUrl');
-required(config, 'Idp.NameIdFormat');
-required(config, 'Idp.AuthnRequestBinding');
-required(config, 'Idp.OAuth2.RedirectUri');
-required(config, 'Idp.OAuth2.Scopes');
-required(config, 'Idp.OAuth2.LoginClaim');
-required(config, 'Idp.OAuth2.GroupsClaim');
-required(config, 'Idp.Ldap.Protocol');
-required(config, 'Idp.Ldap.Port');
-required(config, 'Idp.Ldap.UserFilter');
-required(config, 'Idp.Ldap.GroupFilter');
-required(config, 'Idp.Ldap.LoginAttribute');
-required(config, 'Idp.Ldap.GroupsAttribute');
+if (config.Auth?.UseIdp || config.Idp?.Enabled) {
+  required(config, 'Idp.Provider');
+  const provider = String(config.Idp?.Provider).toLowerCase();
+  const fields = {
+    saml2: ['SpEntityId', 'AcsUrl', 'AttributeMapping.Groups'],
+    oauth2: ['OAuth2.AuthorizationUrl', 'OAuth2.TokenUrl', 'OAuth2.ClientId', 'OAuth2.RedirectUri',
+      'OAuth2.GroupsClaim', 'OAuth2.GroupsSource'],
+    ldap: ['Ldap.Protocol', 'Ldap.Host', 'Ldap.Port', 'Ldap.UserFilter', 'Ldap.LoginAttribute', 'Ldap.GroupsAttribute']
+  };
+  if (!Object.hasOwn(fields, provider)) {
+    errors.push('Unsupported Idp.Provider');
+  } else {
+    for (const field of fields[provider]) required(config, 'Idp.' + field);
+  }
+  if (provider === 'oauth2') {
+    const oauth = config.Idp.OAuth2 ?? {};
+    if (oauth.GroupsSource === 'userInfo') required(config, 'Idp.OAuth2.UserInfoUrl');
+    else if (oauth.GroupsSource !== 'idToken') errors.push('Invalid Idp.OAuth2.GroupsSource');
+    if (oauth.GroupsSource === 'idToken' || String(oauth.Scopes).split(/\s+/).includes('openid')) {
+      required(config, 'Idp.OAuth2.Issuer');
+      required(config, 'Idp.OAuth2.JwksUrl');
+    }
+  }
+}
 required(config, 'Cmdbuild.BaseUrl');
 required(config, 'Cmdbuild.ApiVersion');
 required(config, 'Cmdbuild.Catalog.MaxTraversalDepth');

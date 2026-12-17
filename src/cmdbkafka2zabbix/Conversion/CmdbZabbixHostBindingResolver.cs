@@ -67,7 +67,7 @@ public sealed class CmdbZabbixHostBindingResolver(
             $"/classes/{Uri.EscapeDataString(sourceClass)}/cards/{Uri.EscapeDataString(sourceCardId)}",
             cancellationToken);
         var data = ReadDataObject(document.RootElement);
-        var hostId = ReadString(data, options.Value.MainHostIdAttributeName);
+        var hostId = ReadHostId(data, options.Value.MainHostIdAttributeName, allowEmpty: true);
         if (!string.IsNullOrWhiteSpace(hostId))
         {
             logger.LogInformation(
@@ -89,32 +89,34 @@ public sealed class CmdbZabbixHostBindingResolver(
             BuildBindingLookupPath(sourceClass, sourceCardId, hostProfile),
             cancellationToken);
 
+        string? resolved = null;
+        var outsideScope = false;
         foreach (var card in ReadDataArray(document.RootElement))
         {
             if (card.ValueKind != JsonValueKind.Object)
                 throw new JsonException("Expected a CMDBuild binding card.");
             if (!Same(ReadString(card, "OwnerClass"), sourceClass)
                 || !Same(ReadString(card, "OwnerCardId"), sourceCardId)
-                || !Same(ReadString(card, "HostProfile"), hostProfile)
-                || IsDeleted(ReadString(card, "BindingStatus")))
+                || !Same(ReadString(card, "HostProfile"), hostProfile))
             {
+                outsideScope = true;
                 continue;
             }
 
-            var hostId = ReadString(card, "ZabbixHostId");
-            if (string.IsNullOrWhiteSpace(hostId))
-            {
-                continue;
-            }
-
-            logger.LogInformation(
-                "Resolved stored Zabbix host binding from {BindingClass}, profile {HostProfile}",
-                options.Value.BindingClassName,
-                hostProfile);
-            return hostId;
+            var status = ReadString(card, "BindingStatus");
+            if (IsDeleted(status)) continue;
+            if (!Same(status, "active")) throw new JsonException("Invalid binding status.");
+            var hostId = ReadHostId(card, "ZabbixHostId", allowEmpty: false);
+            if (resolved != null && resolved != hostId) throw new JsonException("Conflicting active host bindings.");
+            resolved = hostId;
         }
 
-        return null;
+        if (resolved == null && outsideScope)
+            throw new JsonException("Binding lookup returned unrelated cards without a confirmed active match.");
+        if (resolved != null)
+            logger.LogInformation("Resolved stored Zabbix host binding from {BindingClass}, profile {HostProfile}",
+                options.Value.BindingClassName, hostProfile);
+        return resolved;
     }
 
     private string BuildBindingLookupPath(string sourceClass, string sourceCardId, string hostProfile)
@@ -200,6 +202,16 @@ public sealed class CmdbZabbixHostBindingResolver(
         throw new JsonException("Expected CMDBuild card data.");
     }
 
+    private static string? ReadHostId(JsonElement card, string field, bool allowEmpty)
+    {
+        var value = ReadString(card, field)?.Trim();
+        if (allowEmpty && string.IsNullOrEmpty(value)) return null;
+        if (!ulong.TryParse(value, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var id) || id == 0)
+            throw new JsonException("Invalid CMDBuild binding host ID.");
+        return value;
+    }
+
     private static string? ReadString(JsonElement element, string propertyName)
     {
         if (element.ValueKind != JsonValueKind.Object)
@@ -223,7 +235,7 @@ public sealed class CmdbZabbixHostBindingResolver(
             };
         }
 
-        return null;
+        throw new JsonException("Missing required CMDBuild binding attribute.");
     }
 
     private static bool Same(string? left, string? right)

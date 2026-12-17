@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/cmdbkafka2zabbix/cmdbkafka2zabbix.csproj" />
+    <None Include="../host-name-cases.json" Link="host-name-cases.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

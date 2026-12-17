@@ -49,7 +49,7 @@ async function check(model, expected, ...args) {
 test('standard deployment requires an unconditional worker and a dedicated shared admin token', async () => {
   const model = compose({LOGS_ENABLED:'true'});
   const ui = model.services['monitoring-ui-api'].environment;
-  for (const token of ['', ' ', 'REPLACE_TOKEN', 'mismatched']) {
+  for (const token of ['', ' ', 'REPLACE_TOKEN', 'secret://org.admin', ' AAPM://org.admin', 'mismatched']) {
     ui.DEPENDENCIES_ADMIN_TOKEN = token;
     await check(model);
     model.services[worker].environment.DEPENDENCIES_ADMIN_TOKEN = token;

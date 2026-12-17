@@ -14,8 +14,8 @@
 | EV-010 | AAPI2 | zabbixrequests2api | Response опубликован | Information | topic, partition, offset, success |
 | EV-011 | IF1 | Все сервисы | State загружен/записан | Information | entityId, offset, processedAt |
 | EV-012 | OAPI2 | monitoring-ui-api | Local login/logout | Information/Warning | authMethod, user, result |
-| EV-013 | OAPI3 | monitoring-ui-api | Authorization login/ACS/callback/LDAP bind | Information/Warning/Error | mode, provider, issuer/nameID/login, roleMapping, result |
-| EV-014 | OAPI3, IF3 | monitoring-ui-api | Authorization settings updated | Information | mode, provider, metadataUrl set, oauth2 configured, ldap configured, cert flags |
+| EV-013 | OAPI3 | monitoring-ui-api | Authorization login/ACS/callback/LDAP bind | Information/Warning/Error | provider, statusCode, roleCount / groupCount |
+| EV-014 | OAPI3, IF3 | monitoring-ui-api | Authorization settings updated | Information | provider |
 | EV-015 | IF2 | monitoring-ui-api | Rules validate/upload/dry-run | Information/Warning | rules path, valid, user |
 | EV-016 | OAPI5, IF3 | monitoring-ui-api | Zabbix catalog sync | Information/Error | endpoint, counts, error |
 | EV-017 | OAPI4, IF3 | monitoring-ui-api | CMDBuild catalog sync | Information/Error | endpoint, counts, error |
@@ -27,7 +27,7 @@
 | EV-023 | OAPI9 | zabbixbindings2cmdbuild | Binding applied to CMDBuild | Information/Error | sourceClass, sourceCardId, hostProfile, bindingStatus, zabbixHostId |
 | EV-024 | L1, IF5 | cmdbdependencies2kafka | service_started, index_synchronized, index_error, index_corrupt_quarantined | Info/Basic/Error | full, cycles, classes, code |
 | EV-025 | L1, AAPI5, AAPI6 | cmdbdependencies2kafka | related_event, recalculation_sent, recalculation_failed | Basic/Warn/Verbose/Error | operationId, correlationId, recalculationId, edges, merged |
-| EV-026 | L1, OAPI11 | cmdbdependencies2kafka | admin_operation, admin_operation_failed | Info/Error | operation, operationId |
+| EV-026 | L1, OAPI11 | cmdbdependencies2kafka | admin_operation, admin_operation_failed, admin_retry_blocked | Info/Error | operation, operationId; code при отказе в повторе |
 | EV-027 | L1 | cmdbdependencies2kafka | connection_failed, log_publish_failed | Error | code для connection_failed, без секретов и исходного payload |
 | EV-028 | L1, AAPI8 | cmdbdependencies2kafka | dlq_publish_failed | Error | code=kafka_dlq_failed; запись остаётся в SQLite до успешной отправки |
 | EV-029 | L0, AAPI7 | cmdbkafka2zabbix | Published dependency conversion summary | Basic | recalculationId, topic; для сверки с AAPI2 использовать attemptId и requestIds из сводки, requestId из JSON ответа |

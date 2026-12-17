@@ -14,6 +14,7 @@ var tests = new (string Name, Func<Task> Run)[]
 {
     ("update rereads lookup values when ttl disabled", UpdateRereadsLookupValuesWhenTtlDisabled),
     ("failed binding lookup is not an absent ID", FailedBindingLookup),
+    ("host naming matches the UI preview fixtures", HostNameCases),
     ("lookup values cache honors ttl", LookupValuesCacheHonorsTtl),
     ("update rereads reference leaf cards", UpdateRereadsReferenceLeafCards),
     ("update skips foreign class-prefixed cmdb paths", UpdateSkipsForeignClassPrefixedCmdbPaths),
@@ -800,6 +801,28 @@ static async Task ConverterSkipsEmptyAssignments()
     }
 }
 
+static async Task HostNameCases()
+{
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+    var path = Path.Combine(AppContext.BaseDirectory, "host-name-cases.json");
+    var fixtures = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+    var converter = CreateConverter();
+    foreach (var item in fixtures["cases"]!.AsArray())
+    {
+        var rules = JsonSerializer.SerializeToNode(ProfileSelectionFixture(), options)!;
+        rules["normalization"] = fixtures["normalization"]!.DeepClone();
+        var profile = rules["hostProfiles"]![0]!;
+        profile["hostNameTemplate"] = item!["hostNameTemplate"]?.GetValue<string>() ?? "";
+        profile["hostNaming"] = item["hostNaming"]?.DeepClone();
+        var source = UpdateEvent(new() { ["id"] = "5", ["className"] = "Server" })
+            with { EventType = "create", Code = item["code"]!.GetValue<string>(), EntityId = "5" };
+        var result = await converter.ConvertAsync(source, rules.Deserialize<ConversionRulesDocument>(options)!, CancellationToken.None);
+        var expected = item["expected"]!.GetValue<string>();
+        var actual = JsonNode.Parse(result.Single().Value ?? "{}")?["params"]?["host"]?.GetValue<string>();
+        if (actual != expected) throw new InvalidOperationException($"Expected {expected}, got {actual}.");
+    }
+}
+
 static async Task ConverterAppliesProfileScopedSelections()
 {
     var converter = CreateConverter();
@@ -985,7 +1008,8 @@ static CmdbSourceFieldResolver CreateResolver(FakeCmdbuild cmdb, int lookupCache
 static async Task FailedBindingLookup()
 {
     var options = Options.Create(new ConversionRulesOptions { SourceId = "test-cmdb" });
-    using var client = new HttpClient(new FakeCmdbuild());
+    var cmdb = new FakeCmdbuild();
+    using var client = new HttpClient(cmdb);
     var resolver = new CmdbZabbixHostBindingResolver(client, Options.Create(new CmdbuildOptions
     {
         BaseUrl = "https://fixture.invalid", Username = "test", Password = "test"
@@ -1001,6 +1025,34 @@ static async Task FailedBindingLookup()
     var result = (await converter.ConvertAsync(source, rules, CancellationToken.None)).Single();
     AssertEqual("host_binding_lookup_failed", result.SkipReason, "Binding lookup failure");
     AssertEqual(false, result.ShouldPublish, "Binding lookup must not cause a create");
+    async Task CheckBinding(bool main, string data, string? expected, bool invalid = false)
+    {
+        cmdb.BindingData = data;
+        try
+        {
+            var value = await resolver.ResolveHostIdAsync(source, "main", main, CancellationToken.None);
+            if (invalid) throw new Exception("Invalid binding accepted: " + data);
+            AssertEqual(expected, value, "Resolved host ID");
+        }
+        catch (HostBindingLookupException) when (invalid) { }
+    }
+    await CheckBinding(true, "{}", null, true);
+    await CheckBinding(true, """{"zabbix_main_hostid":null}""", null);
+    await CheckBinding(true, """{"zabbix_main_hostid":""}""", null);
+    await CheckBinding(true, """{"zabbix_main_hostid":321}""", "321");
+    await CheckBinding(true, """{"zabbix_main_hostid":"invalid"}""", null, true);
+    await CheckBinding(false, "[]", null);
+    const string card = """{"OwnerClass":"Server","OwnerCardId":"server-1","HostProfile":"main","BindingStatus":"active"}""";
+    string Binding(string id) => card[..^1] + ",\"ZabbixHostId\":" + id + "}";
+    await CheckBinding(false, "[" + card + "]", null, true);
+    await CheckBinding(false, "[" + Binding("321").Replace("Server", "Other") + "]", null, true);
+    await CheckBinding(false, "[" + card.Replace("active", "deleted") + "]", null);
+    await CheckBinding(false, "[" + Binding("null") + "]", null, true);
+    await CheckBinding(false, "[" + Binding("321") + "]", "321");
+    await CheckBinding(false, "[" + Binding("321") + "," + Binding("456") + "]", null, true);
+    cmdb.BindingData = "{}";
+    AssertEqual("host_binding_lookup_failed", (await converter.ConvertAsync(source, rules, CancellationToken.None))
+        .Single().SkipReason, "Missing field must block automatic creation");
 }
 
 static CmdbToZabbixConverter CreateConverter()
@@ -1181,6 +1233,7 @@ static void AssertMainProfileMetadata(IReadOnlyList<ZabbixConversionResult> resu
 
 sealed class FakeCmdbuild : HttpMessageHandler
 {
+    public string? BindingData { get; set; }
     public int Revision { get; set; } = 1;
 
     public List<string> RequestPaths { get; } = [];
@@ -1191,6 +1244,8 @@ sealed class FakeCmdbuild : HttpMessageHandler
         RequestPaths.Add(path);
         var json = path switch
         {
+            "/classes/Server/cards/server-1" or "/classes/ZabbixHostBinding/cards" when BindingData != null =>
+                "{\"success\":true,\"data\":" + BindingData + "}",
             "/classes/Server/cards/server-1" => """{"success":false,"data":{}}""",
             "/classes/Server/attributes" => DataArray(
                 new { name = "addressRef", type = "reference", targetClass = "Address" }),

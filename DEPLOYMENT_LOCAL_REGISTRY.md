@@ -464,7 +464,9 @@ MS AD/LDAP/IdP:
 | Кто обращается | Минимальные права |
 | --- | --- |
 | `monitoring-ui-api` LDAP/MS AD | Bind от имени service account, чтение user attributes и group membership attributes, используемых в `Idp:Ldap:*` и `Idp:RoleMapping` |
-| `monitoring-ui-api` SAML2/OAuth2 | Зарегистрированный service provider/client, redirect/ACS URL UI, чтение claims login/email/displayName/groups или возможность lookup групп через LDAP |
+| `monitoring-ui-api` SAML2/OAuth2 | Зарегистрированный SP/client и redirect/ACS URL. Группы из атрибута SAML, UserInfo или проверенного ID token. Для OIDC нужны Issuer и JWKS URL; LDAP при входе через IdP не используется. |
+
+В production задайте в `MONITORING_UI_OUTBOUND_ALLOWED_HOSTS` имена серверов выбранного провайдера. Для LDAP используйте LDAPS и доверенный сертификат. В `production.env` необязательны `SAML2_GROUPS_ATTRIBUTE`, `OAUTH2_GROUPS_SOURCE`, `OAUTH2_GROUPS_CLAIM`, `OAUTH2_ISSUER`, `OAUTH2_JWKS_URL`, `OAUTH2_CLIENT_SECRET`, `LDAP_BIND_PASSWORD`. Непустые значения имеют приоритет над UI. [Порядок проверки и применения](SYSTEM_ADMIN_GUIDE.md).
 
 ## State, rules и volume
 

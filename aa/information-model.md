@@ -13,7 +13,7 @@
 | IF0 | cmdbkafka2zabbix `:5081` | Git working copy | файл `rules/cmdbuild-to-zabbix-host-create.json` | Rules и T4 templates |
 | IF1 | Микросервисы `:5080/:5081/:5082/:5083` | Local FS | `state/*.json` | Последний обработанный объект |
 | OAPI2 | Browser | monitoring-ui-api `:5090` | HTTP UI/API | Session, dashboard, rules actions, catalog actions |
-| OAPI3 | monitoring-ui-api `:5090` | IdP/SAML2/OAuth2 и MS AD LDAP/LDAPS `:443/:80/:636/:389` | Redirect/POST SAML2, OAuth2 Authorization Code, LDAP bind/search | AuthnRequest, SAMLResponse, metadata, OAuth2 code/token/userinfo, LDAP user/groups |
+| OAPI3 | monitoring-ui-api `:5090` | IdP/SAML2/OAuth2 или MS AD LDAP/LDAPS `:443/:80/:636/:389` | Redirect/POST SAML2, OAuth2 Authorization Code, LDAP bind/search | AuthnRequest, SAMLResponse, metadata, OAuth2 code/PKCE, UserInfo или ID token, JWKS, LDAP user/groups |
 | OAPI4 | monitoring-ui-api `:5090` | CMDBuild REST API `:8090` | HTTP | Classes, attributes, lookup types, optional session credentials |
 | OAPI5 | monitoring-ui-api `:5090` | Zabbix API `:8081` | HTTP JSON-RPC | Templates, host groups, template groups, known tags, template item keys/LLD/inventory metadata, existing host templates |
 | IF2 | monitoring-ui-api | Git working copy | файл rules JSON | Rules validate, dry-run, upload |
@@ -147,6 +147,7 @@ Zabbix template metadata из OAPI5 хранится рядом с catalog cache
 Поля:
 - `authMethod`: `local`, `saml2`, `oauth2` или `ldap`;
 - `roles`: `admin`, `editor`, `viewer`;
+- `authRevision`: версия настроек входа. Изменение провайдера или маппинга требует повторного входа. Внешний пользователь без сопоставленных групп сессию не получает;
 - `identity`: login/email/displayName/groups для IdP или local user;
 - optional `oauth2`: token metadata без записи в state-файл;
 - `cmdbuild`: base URL и session-only credentials, если они уже запрошены;

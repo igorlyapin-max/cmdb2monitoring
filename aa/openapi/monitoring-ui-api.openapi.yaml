@@ -149,7 +149,7 @@ paths:
                 $ref: "#/components/schemas/HealthResponse"
   /api/auth/status:
     get:
-      summary: Read current authentication status and authorization public settings
+      summary: Read session status and active sign-in method (full redacted settings only for admins)
       security: []
       responses:
         "200":
@@ -181,6 +181,12 @@ paths:
                 $ref: "#/components/schemas/AuthStatus"
         "400":
           $ref: "#/components/responses/Error"
+        "401":
+          description: Invalid credentials.
+        "403":
+          description: No LDAP group mapped to a role.
+        "409":
+          description: Redirect sign-in is active.
   /api/auth/logout:
     post:
       summary: Destroy current server-side session
@@ -269,14 +275,17 @@ paths:
               type: object
               required:
                 - SAMLResponse
+                - RelayState
               properties:
                 SAMLResponse:
                   type: string
                 RelayState:
                   type: string
       responses:
+        "200":
+          description: Completed administrator check, no new session.
         "302":
-          description: Session created, browser redirected to RelayState or root.
+          description: Session created, browser redirected to a local return path.
           headers:
             Set-Cookie:
               schema:
@@ -286,6 +295,8 @@ paths:
                 type: string
         "401":
           $ref: "#/components/responses/Error"
+        "403":
+          description: No mapped group in the selected SAML attribute.
   /auth/saml2/logout:
     get:
       summary: Destroy local session and optionally start IdP SLO
@@ -339,6 +350,8 @@ paths:
           schema:
             type: string
       responses:
+        "200":
+          description: Completed administrator check, no new session.
         "302":
           description: Session created, browser redirected to returnUrl or root.
           headers:
@@ -350,6 +363,8 @@ paths:
                 type: string
         "401":
           $ref: "#/components/responses/Error"
+        "403":
+          description: No mapped group in the selected claim source.
   /api/services/health:
     get:
       summary: Read configured microservice health endpoints
@@ -834,6 +849,51 @@ paths:
           $ref: "#/components/responses/Error"
         "428":
           $ref: "#/components/responses/Error"
+  /api/settings/idp/test:
+    post:
+      summary: Verify admin access with draft settings without changing authentication or creating a session
+      description: Admin and CSRF required. Use username/password only for LDAP or local sign-in.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [settings]
+              properties:
+                settings:
+                  type: object
+                  description: Same draft as PUT /api/settings/idp without checkId.
+                username:
+                  type: string
+                password:
+                  type: string
+                  writeOnly: true
+      responses:
+        "200":
+          description: checkId, expires, expiresInSeconds (relative TTL) and either redirectUrl with pending=true or source, login, groups and roles.
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "403":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+    get:
+      summary: Read a check result for the initiating administrator session
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Pending status, identity error or source, login, groups and roles. No tokens. Includes expires and expiresInSeconds.
+        "409":
+          description: Changed configuration, expired check or different session.
   /api/settings/idp:
     get:
       summary: Read authorization settings with SAML2/OAuth2 and MS AD LDAP secrets redacted
@@ -847,12 +907,46 @@ paths:
                 additionalProperties: true
     put:
       summary: Save authorization mode, SAML2/OAuth2/MS AD LDAP settings, and role-to-group mapping
+      description: Requires an admin checkId for the unchanged draft, including the secret reference, resolved value and verified local administrator when switching to local. Changing settings invalidates current sessions.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              required: [enabled, checkId]
+              properties:
+                enabled:
+                  type: boolean
+                provider:
+                  type: string
+                  enum: [saml2, oauth2, ldap]
+                checkId:
+                  type: string
+                  format: uuid
+                roleMapping:
+                  type: object
+                  additionalProperties:
+                    type: array
+                    items:
+                      type: string
+                attributeMapping:
+                  type: object
+                  properties:
+                    Groups:
+                      type: string
+                oauth2:
+                  type: object
+                  properties:
+                    groupsSource:
+                      type: string
+                      enum: [userInfo, idToken]
+                    groupsClaim:
+                      type: string
+                    issuer:
+                      type: string
+                    jwksUrl:
+                      type: string
               additionalProperties: true
       responses:
         "200":
@@ -862,6 +956,10 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        "403":
+          description: No verified administrator for this draft.
+        "409":
+          description: A new verification is required (expired check or changed local account) or deployment overrides these settings.
   /api/settings/runtime:
     get:
       summary: Read runtime settings shown on Runtime settings page

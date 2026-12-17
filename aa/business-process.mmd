@@ -1,7 +1,7 @@
 flowchart TD
     user[Пользователь CMDBuild] --> ui[CMDBuild Web UI]
     operator[Оператор интеграции] -->|HTTP :5090| monui[monitoring-ui-api :5090]
-    monui -->|SAML2/OAuth2 + LDAP groups :443/:80/:636/:389| idp[IdP / MS AD]
+    monui -->|SAML2/OIDC claims or LDAP groups :443/:80/:636/:389| idp[IdP / MS AD]
     monui -->|CMDB REST catalog :8090| cmdb
     monui -->|Zabbix JSON-RPC catalog :8081| zabbix
     monui -->|local FS rules validate/upload| rules[(Git rules JSON)]

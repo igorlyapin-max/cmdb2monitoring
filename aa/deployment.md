@@ -106,7 +106,8 @@ node scripts/validate-dependencies-runtime.mjs
 - для `monitoring-ui-api` не задаются постоянные CMDBuild/Zabbix login/password; при необходимости оператор вводит их на сессию, либо задается read-only `ZABBIX_API_TOKEN`;
 - публичный URL `monitoring-ui-api` должен совпадать с SAML2 `AcsUrl`/`SloCallbackUrl` и OAuth2 `RedirectUri`, если включены эти провайдеры;
 - IdP должен знать SP metadata из `/auth/saml2/metadata` для SAML2 или OAuth2 client redirect URI для OAuth2/OIDC;
-- при режиме `MS AD` и при IdP-роли через AD-группы должна быть сетевая связность от `monitoring-ui-api` к domain controllers по `:389` или `:636`; bind DN/password задаются через secret/env или меню `Авторизация`;
+- только при режиме `MS AD` должна быть сетевая связность от `monitoring-ui-api` к domain controllers по `:389` или `:636`; bind DN/password задаются через secret/env или меню `Авторизация`;
+- для IdP не требуется LDAP. Для OIDC нужны JWKS и token endpoints, для источника UserInfo также UserInfo endpoint. Укажите разрешённые имена хостов в `MONITORING_UI_OUTBOUND_ALLOWED_HOSTS`.
 - выделенный ELK endpoint.
 
 ## Сетевая связность

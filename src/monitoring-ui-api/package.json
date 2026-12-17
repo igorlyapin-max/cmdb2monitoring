@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.mjs",
     "dev": "NODE_ENV=Development node server.mjs",
-    "test": "npm run test:config && npm run test:event-browser && npm run test:event-browser-reader && npm run test:health-endpoints && npm run test:outbound-endpoints && npm run test:active-rules && npm run test:rules-publish-api && npm run test:cmdbuild-credentials && npm run test:conditions && npm run test:mapping && npm run test:webhooks && npm run test:browser",
+    "test": "npm run test:config && node --test test/authorization*.test.mjs && npm run test:event-browser && npm run test:event-browser-reader && npm run test:health-endpoints && npm run test:outbound-endpoints && npm run test:active-rules && npm run test:rules-publish-api && npm run test:cmdbuild-credentials && npm run test:conditions && npm run test:mapping && npm run test:webhooks && npm run test:browser",
     "test:config": "node scripts/validate-config.mjs",
     "test:event-browser": "node test/event-browser-config.test.mjs",
     "test:event-browser-reader": "node test/event-browser-reader.test.mjs",
@@ -25,11 +25,13 @@
   },
   "dependencies": {
     "@node-saml/node-saml": "^5.1.0",
+    "jose": "^6.2.12",
     "kafkajs": "^2.2.4",
     "ldapts": "^8.1.7",
     "xml2js": "^0.6.2"
   },
   "devDependencies": {
-    "playwright": "^1.55.1"
+    "playwright": "^1.55.1",
+    "xml-crypto": "^6.1.2"
   }
 }

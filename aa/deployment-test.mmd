@@ -23,7 +23,7 @@ flowchart TB
     end
 
     browser[Browser] -->|HTTP :5090| monui
-    monui -->|SAML2/OAuth2 + LDAP groups :443/:80/:636/:389| idp
+    monui -->|SAML2/OIDC claims or LDAP groups :443/:80/:636/:389| idp
     monui -->|CMDB REST :8090| cmdb
     monui -->|Zabbix JSON-RPC :8081| zbx
     monui -->|Kafka read-only :9092| kafka

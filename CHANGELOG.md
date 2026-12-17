@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 00.00.00.22 - 2026-12-17
+
+### Changed
+
+- UI authorization uses one active provider and one role mapping. IdP sign-ins no longer query LDAP. External access, including viewer, requires a matching group. Verify administrator access before changing settings; existing sessions expire on change.
+- Before upgrading OIDC, configure the group source, issuer and JWKS URL. LDAP and LDAPS now use the selected transport.
+
+### Fixed
+
+- Serialize UI settings writes. Require fresh administrator verification if credentials or secret references change. Block sign-in changes while another section has unsaved edits.
+- An incomplete CMDBuild binding lookup no longer implies a missing host. Preview and quick audit normalize template names the same way as the converter.
+- Preserve partial failures until retry publication and show blocked retry reasons in the journal. Both services reject PAM references as the dedicated `DEPENDENCIES_ADMIN_TOKEN`.
+
 ## 00.00.00.21 - 2026-12-17
 
 ### Changed

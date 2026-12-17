@@ -60,7 +60,11 @@ The rule developer is responsible for rules-file content: source fields, `cmdbPa
    - `viewer`: Dashboard and Events.
    - `editor`: rule, catalog, webhook, and audit work sections without admin settings.
    - `admin`: all menus, including Authorization, Runtime settings, and Git Settings.
-   - When `MS AD` or `IdP` is enabled, roles are assigned through groups; local users remain a fallback/service mechanism.
+   - Select one method: local, MS AD / LDAP, or IdP (SAML2, OAuth2/OIDC). External sign-in disables local login.
+   - Before upgrading IdP deployments, provision groups in the provider and check `Idp:RoleMapping`, including `viewer`. LDAP enrichment and implicit viewer access are removed. Active OIDC requires `Issuer`, `JwksUrl` and a group source before startup.
+   - Under System → Authorization, enter the [provider settings](PROJECT_DOCUMENTATION.en.md) and one group per line. Choose Verify access. Supply administrator credentials for LDAP or switching back to local; sign in through the popup for IdP. Check the source, groups and roles. Saving requires a verified `admin` in the same session with unchanged settings (default: ten minutes). All users must sign in again after saving.
+   - Before switching sign-in methods, save or discard other drafts listed by the UI. The server controls verification expiry. Verify again after changing the local administrator credentials or the active provider secret, including a different PAM reference with the same value. Runtime, Git and authorization settings are serialized within a single BFF process.
+   - For emergency recovery set `MONITORING_UI_USE_IDP=false` in the BFF environment, recreate the BFF and sign in as a local administrator. Remove the override before reactivating external login.
 
 ## Minimum Permissions
 
@@ -242,6 +246,12 @@ The `update` route handles card changes independently of `create`, including dep
 For `host_binding_not_found`, check the stored ID and the service account's access to the Zabbix host. For `host_binding_lookup_failed`, check converter access to the source card or `ZabbixHostBinding`. Update the card again after fixing the issue.
 
 **Partial failure.** For `host_binding_lookup_failed`, check CMDBuild binding read access before taking any action in Zabbix. The worker waits for all declared replies or timeout, then marks the CI `failed`. `partial=true` indicates at least one confirmed success. After fixing the issue, retry from the journal. Only failed CIs are repeated, with **all profiles** evaluated again for each. No automatic retry for this failure. On HTTP 409 (`stale_operation`), review available actions in the refreshed journal.
+
+If the main CI response omits the Host ID field or an active additional binding lacks a valid ID, the converter returns `host_binding_lookup_failed`. An explicitly empty main field or no additional binding row means no binding exists. Preview and quick audit apply replacements and case normalization to `hostNameTemplate` without adding a prefix. The `hostNaming` builder passes the name through unchanged.
+
+When a retry is blocked, the journal explains why: processing disabled, index or Kafka not ready, class disabled, CI missing or dependency revision superseded. HTTP 409 does not increment the retry counter. The previous reasons, `partial` flag and attempt identifiers remain available until the new publication is confirmed.
+
+Inject the same dedicated random secret into both services as `DEPENDENCIES_ADMIN_TOKEN`. A `secret://` or `aapm://` reference here prevents startup. This does not affect PAM support for Kafka and CMDBuild.
 
 Merge with manual Zabbix changes:
 - `groups[]`, `templates[]`, `tags[]`, `macros[]`, and `inventory` are applied as a merge with the current host state;

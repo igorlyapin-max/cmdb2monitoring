@@ -135,7 +135,7 @@ function production() {
     const env = services[worker].environment;
     const token = env?.DEPENDENCIES_ADMIN_TOKEN;
     const ui = services[bff]?.environment;
-    if (!configured(token) || token !== ui?.DEPENDENCIES_ADMIN_TOKEN ||
+    if (!configured(token) || reference.test(token.trim()) || token !== ui?.DEPENDENCIES_ADMIN_TOKEN ||
         [ui.CMDBUILD_WEBHOOK_BEARER_TOKEN, ui.MONITORING_UI_RULES_RELOAD_TOKEN, ui.MONITORING_UI_RULES_STATUS_TOKEN].includes(token)) {
       console.error('ERROR: set the same dedicated DEPENDENCIES_ADMIN_TOKEN on the worker and BFF.');
       process.exitCode = 1;

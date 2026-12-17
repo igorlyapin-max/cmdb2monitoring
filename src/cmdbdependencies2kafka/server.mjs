@@ -10,6 +10,9 @@ import { createGraph } from './graph.mjs';
 import { createCredentials } from './pam.mjs';
 
 const env = process.env;
+if (/^(secret|aapm):\/\//i.test(process.env.DEPENDENCIES_ADMIN_TOKEN?.trim())) {
+  throw new Error('DEPENDENCIES_ADMIN_TOKEN requires a dedicated token, not a PAM reference.');
+}
 const transport = new Transport({...env});
 const counters = {pamFailures:0,logFailures:0};
 const credentials = createCredentials(env,counters);

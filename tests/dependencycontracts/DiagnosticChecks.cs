@@ -42,7 +42,7 @@ static class DiagnosticChecks
             var bindings = new CmdbZabbixHostBindingResolver(http, options, logs.CreateLogger<CmdbZabbixHostBindingResolver>());
             var host = await bindings.ResolveHostIdAsync(source, "main", true, default);
             if (result.SourceFields["level"] != "private-output" || result.SourceFields["broken"] != "private-input"
-                || host != "private-host") throw new Exception("Test did not exercise actual CMDBuild values");
+                || host != "89001234567") throw new Exception("Test did not exercise actual CMDBuild values");
 
             var fixture = new ConversionFixture { Debug = debug, Logs = logs };
             var body = ConversionFixture.Event();
@@ -57,7 +57,7 @@ static class DiagnosticChecks
                 || !text.Contains("Failed to resolve CMDBuild") || !text.Contains("Resolved stored Zabbix")
                 || !text.Contains("Committed CMDBuild Kafka event")
                 || text.Contains("CMDBuild GET returned") != (level == "Verbose")
-                || text.Contains("private-") || text.Contains("SourceValue") || text.Contains("ResolvedValue"))
+                || text.Contains("private-") || text.Contains("89001234567") || text.Contains("SourceValue") || text.Contains("ResolvedValue"))
                 throw new Exception($"Unsafe or incomplete diagnostics at {level}");
         }
     }
@@ -71,7 +71,7 @@ static class DiagnosticChecks
             if (++calls == 1 || path.Contains("private-broken")) throw new HttpRequestException("private-failure " + path);
             var json = path.Contains("private-lookup")
                 ? """{"data":[{"_id":"private-input","code":"private-output"}]}"""
-                : path.EndsWith("/relations") ? """{"data":[]}""" : """{"data":{"zabbix_main_hostid":"private-host"}}""";
+                : path.EndsWith("/relations") ? """{"data":[]}""" : """{"data":{"zabbix_main_hostid":"89001234567"}}""";
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) });
         }
     }

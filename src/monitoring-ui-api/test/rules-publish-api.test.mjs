@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { testDirectory, passwordHash, startServer, reservePort, listen, close, waitForReady, request, onceExit } from './api-test-server.mjs';
 import test from 'node:test';
 
 const serviceRoot = resolve(new URL('..', import.meta.url).pathname);
 const repositoryRoot = resolve(serviceRoot, '../..');
 
 test('publish rejects a stale active-rules revision without overwriting the file', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-publish-'));
+  const directory = await testDirectory('.monitoring-ui-api-publish-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -172,7 +172,7 @@ test('publish rejects a stale active-rules revision without overwriting the file
 });
 
 test('server write policy blocks publication and reload even for an admin', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-read-only-'));
+  const directory = await testDirectory('.monitoring-ui-api-read-only-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -209,7 +209,7 @@ test('server write policy blocks publication and reload even for an admin', asyn
 });
 
 test('route publication requires the converter to confirm the saved artifact', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-rules-mismatch-'));
+  const directory = await testDirectory('.monitoring-ui-api-rules-mismatch-');
   const port = await reservePort();
   const converterPort = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
@@ -357,7 +357,7 @@ test('route publication requires the converter to confirm the saved artifact', a
 });
 
 test('health exposes a specific non-secret rules verification reason for each failed artifact state', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-rules-verification-'));
+  const directory = await testDirectory('.monitoring-ui-api-rules-verification-');
   const port = await reservePort();
   const converterPort = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
@@ -478,7 +478,7 @@ test('health exposes a specific non-secret rules verification reason for each fa
 });
 
 test('production permits a blank CMDBuild webhook target but rejects unsafe runtime values', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-webhook-target-'));
+  const directory = await testDirectory('.monitoring-ui-api-webhook-target-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -571,7 +571,7 @@ test('production permits a blank CMDBuild webhook target but rejects unsafe runt
 });
 
 test('fails startup with a clear error when persisted UI settings are invalid JSON', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-invalid-settings-'));
+  const directory = await testDirectory('.monitoring-ui-api-invalid-settings-');
   const port = await reservePort();
   const settingsPath = join(directory, 'settings.json');
   let process = null;
@@ -592,7 +592,7 @@ test('fails startup with a clear error when persisted UI settings are invalid JS
 });
 
 test('Event Browser API returns a diagnostic id that is written to structured logs', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-event-browser-'));
+  const directory = await testDirectory('.monitoring-ui-api-event-browser-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -639,7 +639,7 @@ test('Event Browser API returns a diagnostic id that is written to structured lo
 });
 
 test('profile dry-run renders firstMatch from the converter interface and publish rejects ambiguous scopes', async t => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.profile-scope-'));
+  const directory = await testDirectory('.profile-scope-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -701,6 +701,17 @@ test('profile dry-run renders firstMatch from the converter interface and publis
   const explicit = await post('dry-run', { rules, payload: { ...payload, hostProfile: 'ASSET-DNS', managementDns: '' } });
   assert.equal(explicit.body.results.length, 1);
   assert.equal(explicit.body.result.inventory[0].value, payload.ipAddress);
+
+  await t.test('host naming matches the converter fixtures', async () => {
+    const { normalization, cases } = JSON.parse(await readFile(join(repositoryRoot, 'tests/host-name-cases.json')));
+    for (const { code, hostNameTemplate, hostNaming, expected } of cases) {
+      const result = await post('dry-run', {
+        rules: { ...rules, normalization, hostProfiles: [{ ...ipProfile, hostNameTemplate, hostNaming }] },
+        payload: { ...payload, code }
+      });
+      assert.equal(result.body.result?.host, expected, JSON.stringify(result.body.summary));
+    }
+  });
 
   await t.test('create keeps only profiles with an effective template', async () => {
     const invalid = await post('dry-run', {
@@ -798,7 +809,7 @@ test('profile dry-run renders firstMatch from the converter interface and publis
 });
 
 test('production rules starter validates as a safe no-op', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-production-starter-'));
+  const directory = await testDirectory('.monitoring-ui-api-production-starter-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -873,7 +884,7 @@ test('production rules starter validates as a safe no-op', async () => {
 });
 
 test('production rejects an insecure SAML metadata endpoint before settings are saved', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-production-saml-'));
+  const directory = await testDirectory('.monitoring-ui-api-production-saml-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const usersPath = join(directory, 'users.json');
@@ -955,45 +966,8 @@ test('production rejects an insecure SAML metadata endpoint before settings are 
   }
 });
 
-function passwordHash(password) {
-  const salt = randomBytes(16).toString('hex');
-  return {
-    algorithm: 'pbkdf2-sha256',
-    iterations: 210000,
-    keyLength: 32,
-    digest: 'sha256',
-    salt,
-    hash: pbkdf2Sync(password, salt, 210000, 32, 'sha256').toString('hex')
-  };
-}
-
-function startServer(port, directory, activeRulesPath, usersPath, overrides = {}) {
-  const child = spawn(process.execPath, ['server.mjs'], {
-    cwd: serviceRoot,
-    env: {
-      ...process.env,
-      NODE_ENV: 'Development',
-      PORT: String(port),
-      MONITORING_UI_HOST: '127.0.0.1',
-      MONITORING_UI_SETTINGS_FILE: join(directory, 'settings.json'),
-      MONITORING_UI_USERS_FILE: usersPath,
-      MONITORING_UI_EVENTS_ENABLED: 'false',
-      MONITORING_UI_LOGS_ENABLED: 'false',
-      RULES_ACTIVE_BASE_DIRECTORY: directory,
-      RULES_ACTIVE_FILE_PATH: activeRulesPath,
-      RULES_ACTIVE_WRITE_ENABLED: 'true',
-      ...overrides
-    },
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  child.output = '';
-  child.stdout.on('data', chunk => { child.output += chunk.toString(); });
-  child.stderr.on('data', chunk => { child.output += chunk.toString(); });
-  return child;
-}
-
 test('dependency API: server-owned token, viewer redaction, editor read only, admin requires CSRF', async t => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.dependency-api-'));
+  const directory = await testDirectory('.dependency-api-');
   const port = await reservePort();
   const workerPort = await reservePort();
   const usersPath = join(directory, 'users.json');
@@ -1054,47 +1028,6 @@ test('dependency API: server-owned token, viewer redaction, editor read only, ad
   assert.ok(calls.every(([,path,auth]) => auth && !path.includes('token=')));
 });
 
-async function reservePort() {
-  const server = createServer();
-  await new Promise((resolvePromise, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolvePromise);
-  });
-  const { port } = server.address();
-  await new Promise(resolvePromise => server.close(resolvePromise));
-  return port;
-}
-
-async function listen(server, port) {
-  await new Promise((resolvePromise, reject) => {
-    server.once('error', reject);
-    server.listen(port, '127.0.0.1', resolvePromise);
-  });
-}
-
-async function close(server) {
-  await new Promise(resolvePromise => server.close(resolvePromise));
-}
-
-async function waitForReady(port, child) {
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    if (child.exitCode !== null) {
-      throw new Error('monitoring-ui-api exited before readiness: ' + child.output);
-    }
-    try {
-      const response = await fetch('http://127.0.0.1:' + port + '/ready');
-      if (response.ok && (await response.json()).ready === true) {
-        return;
-      }
-    } catch {
-      // Retry while the spawned BFF initializes its local state.
-    }
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 100));
-  }
-
-  throw new Error('monitoring-ui-api did not become ready: ' + child.output);
-}
-
 function productionRuntimeOverrides() {
   return {
     NODE_ENV: 'Production',
@@ -1136,27 +1069,4 @@ async function waitFor(predicate, timeoutMs = 3000) {
     }
     await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
   }
-}
-
-async function request(port, path, options = {}) {
-  const response = await fetch('http://127.0.0.1:' + port + path, {
-    method: options.method ?? 'GET',
-    headers: {
-      ...(options.headers ?? {}),
-      ...(options.body ? { 'content-type': 'application/json' } : {})
-    },
-    body: options.body ? JSON.stringify(options.body) : undefined
-  });
-  return {
-    status: response.status,
-    headers: response.headers,
-    body: await response.json()
-  };
-}
-
-async function onceExit(child) {
-  if (child.exitCode !== null) {
-    return;
-  }
-  await new Promise(resolvePromise => child.once('exit', resolvePromise));
 }

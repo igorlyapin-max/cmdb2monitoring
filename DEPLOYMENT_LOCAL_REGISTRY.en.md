@@ -465,7 +465,9 @@ MS AD/LDAP/IdP:
 | Caller | Minimum permissions |
 | --- | --- |
 | `monitoring-ui-api` LDAP/MS AD | Bind as a service account, read user attributes and group membership attributes used by `Idp:Ldap:*` and `Idp:RoleMapping` |
-| `monitoring-ui-api` SAML2/OAuth2 | Registered service provider/client, UI redirect/ACS URL, login/email/displayName/groups claims or LDAP group lookup capability |
+| `monitoring-ui-api` SAML2/OAuth2 | Registered SP/client and redirect/ACS URL. Groups come from the SAML attribute, UserInfo or a verified ID token. OIDC requires issuer and JWKS URL. No LDAP access for IdP. |
+
+Set `MONITORING_UI_OUTBOUND_ALLOWED_HOSTS` to include the selected provider hosts. Use LDAPS with a trusted certificate for LDAP. Non-empty `SAML2_GROUPS_ATTRIBUTE`, `OAUTH2_GROUPS_SOURCE`, `OAUTH2_GROUPS_CLAIM`, `OAUTH2_ISSUER`, `OAUTH2_JWKS_URL`, `OAUTH2_CLIENT_SECRET`, and `LDAP_BIND_PASSWORD` in `production.env` override UI settings. See the [verification and activation procedure](SYSTEM_ADMIN_GUIDE.en.md).
 
 ## State, Rules, And Volumes
 

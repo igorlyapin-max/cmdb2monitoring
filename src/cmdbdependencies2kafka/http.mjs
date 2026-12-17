@@ -66,20 +66,24 @@ export function createApi(engine,env) {
         const offset = Number(searchParams.get('offset') ?? 0);
         if (!Number.isSafeInteger(limit) || limit<1 || limit>500 || !Number.isSafeInteger(offset) || offset<0)
           invalid('Некорректные параметры страницы');
-        return json(200,engine.store.journal(journal[1],limit,offset,engine.clock()));
+        return json(200,engine.store.journal(journal[1],limit,offset,engine.clock(),engine.retryContext()));
       }
       const action = path.match(/^\/admin\/operations\/([^/]*)\/([^/]*)$/);
       if (req.method==='PUT' && path==='/admin/settings') engine.configure(await body(req));
       else if (req.method==='PUT' && path==='/admin/decisions') engine.decide((await body(req))?.decisions);
       else if (req.method==='POST' && ['/admin/sync','/admin/rebuild'].includes(path)) engine.request(path.split('/').pop());
-      else if (req.method==='POST' && action) engine.store.action(action[1],action[2],engine.clock());
+      else if (req.method==='POST' && action) engine.store.action(action[1],action[2],engine.clock(),engine.retryContext());
       else if (req.method==='POST' && journal) invalid('Не указано действие операции');
       else return json(404,{error:'not_found'});
       engine.log('Info','admin_operation',{operation:action?.[2] || path.split('/').pop(),operationId:action?.[1]});
       json(200,{ok:true});
     } catch (error) {
       if (error.status===400) return json(400,{error:'invalid_request',message:error.message});
-      if (error.status===409) return json(409,{error:'stale_operation',message:error.message});
+      if (error.status===409) {
+        if (error.retryBlockedReason)
+          engine.log('Info','admin_retry_blocked',{code:error.retryBlockedReason});
+        return json(409,{error:'stale_operation',message:error.message,retryBlockedReason:error.retryBlockedReason});
+      }
       engine.log('Error','admin_operation_failed');
       json(500,{error:'operation_failed'});
     }

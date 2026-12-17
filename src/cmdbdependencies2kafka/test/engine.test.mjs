@@ -446,6 +446,35 @@ test('technical conversion failures are not business skips, including with zero 
   }
 });
 
+test('a disabled initiating class cannot erase a partial failure before retry or before dispatch',async t=>{
+  const {engine,db,start,decide,advance,sent}=fixture(t);
+  await start();
+  const op=db.schedule({...related,cardId:'44'},[{c:'CI',id:'1',path:'CI.IP.Code'}],engine.clock());
+  const {run}=db.claim(engine.clock()+5000,1)[0];
+  const summary=manifest({recalculationId:run},1,['host_binding_lookup_failed']);
+  db.outcome(run,summary,true,engine.clock());
+  db.outcome(run,receipt(summary,0),false,engine.clock());
+  const task=()=>db.journal(op,1,0,engine.clock()).items[0];
+  const retry=()=>db.action(op,'retry',engine.clock(),engine.retryContext());
+  const original=task();
+  retry();
+  assert.deepEqual(task(),{...original,status:'queued',manualRetries:1});
+  engine.decide([{...db.candidates()[0],enabled:false}]);
+  await advance(6000);
+  assert.equal(sent.length,0);
+  assert.deepEqual(task(),{...original,manualRetries:1});
+  assert.throws(retry,{status:409,retryBlockedReason:'class_disabled'});
+  assert.equal(db.journal(null,1,0,engine.clock(),engine.retryContext()).items[0].retryBlockedReason,'class_disabled');
+  assert.equal(db.meta('manualRetries'),1);
+  await decide();
+  retry();
+  await advance(6000);
+  assert.equal(sent.length,1);
+  assert.notEqual(task().recalculationId,run);
+  assert.equal(task().partial,false);
+  assert.equal(task().status,'sent');
+});
+
 test('mixed profiles await the exact manifest; retry re-evaluates only the failed CI',async t=>{
   const {engine,start,cards,db,advance,sent,operations}=fixture(t);
   cards.set('2',projection('2'));
@@ -817,7 +846,7 @@ test('an unavailable DLQ does not stall delivery or invalidate the index',async 
 });
 
 test('HTTP admin authorization, settings and stale actions; no Kafka downgrade',async t=>{
-  const {engine,db}=fixture(t);
+  const {engine,db,start}=fixture(t);
   const api=createApi(engine,{DEPENDENCIES_ADMIN_TOKEN:'test-secret'});
   api.listen(0,'127.0.0.1');
   t.after(()=>api.close());
@@ -856,6 +885,11 @@ test('HTTP admin authorization, settings and stale actions; no Kafka downgrade',
   const details=await (await fetch(url+'/admin/operations/'+op,{headers})).json();
   assert.deepEqual(details.items[0].reasons,summary.reasons);
   assert.equal(details.items[0].partial,true);
+  const denied=await fetch(url+'/admin/operations/'+op+'/retry',{method:'POST',headers});
+  assert.equal(denied.status,409);
+  assert.equal((await denied.json()).retryBlockedReason,'processing_disabled');
+  assert.equal(db.meta('manualRetries',0),0);
+  await start();
   await command(op+'/retry',200);
   await command(op+'/retry',409);
   assert.equal((await fetch(url+'/admin/operations/invalid',{headers})).status,400);

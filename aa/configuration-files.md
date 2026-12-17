@@ -339,8 +339,11 @@ Base config не содержит пароль; `Development` config может 
 | `Idp:SloCallbackUrl` | SP logout callback | При смене внешнего URL UI |
 | `Idp:SpCertificate` / `Idp:SpPrivateKey` | SP cert/key | Если нужно подписывать requests или расшифровывать assertions |
 | `Idp:OAuth2:*` | Authorization/token/userinfo URL, client id/secret, redirect URI, scopes и claim names | Для OAuth2/OIDC provider |
-| `Idp:Ldap:*` | LDAP/LDAPS host, port, Base DN, bind DN/password, user/group filters и AD attributes | Для режима MS AD и для чтения AD-групп в режиме IdP |
-| `Idp:RoleMapping` | Маппинг групп AD/IdP в роли UI | При смене групп доступа |
+| `Idp:AttributeMapping:Groups` | Точное имя атрибута SAML, например `groups` | Только SAML2 |
+| `Idp:OAuth2:GroupsSource`, `GroupsClaim` | `userInfo` (по умолчанию) или `idToken`; точное имя claim | Только выбранный источник |
+| `Idp:OAuth2:Issuer`, `JwksUrl` | Издатель и адрес открытых ключей для проверки ID token | Обязательны для OIDC (`openid`), включая UserInfo |
+| `Idp:Ldap:*` | LDAP/LDAPS host, port, Base DN, bind DN/password, user/group filters и AD attributes | Только для режима MS AD |
+| `Idp:RoleMapping` | Одна таблица для всех провайдеров, массив групп на роль. Не назначает viewer по умолчанию | При смене групп доступа |
 | `Cmdbuild:ApiVersion` | Обязательное значение `v4`; legacy REST v3 не поддерживается | Не менять |
 | `Cmdbuild:BaseUrl` | CMDBuild REST v4 base URL | Для каждого окружения |
 | `Cmdbuild:Catalog:*` | Cache и validation настроек CMDBuild catalog | При смене cache policy |
@@ -389,6 +392,10 @@ Base config не содержит пароль; `Development` config может 
 | `OAUTH2_EMAIL_CLAIM` | `Idp:OAuth2:EmailClaim` |
 | `OAUTH2_DISPLAY_NAME_CLAIM` | `Idp:OAuth2:DisplayNameClaim` |
 | `OAUTH2_GROUPS_CLAIM` | `Idp:OAuth2:GroupsClaim` |
+| `OAUTH2_GROUPS_SOURCE` | `Idp:OAuth2:GroupsSource` |
+| `OAUTH2_ISSUER` | `Idp:OAuth2:Issuer` |
+| `OAUTH2_JWKS_URL` | `Idp:OAuth2:JwksUrl` |
+| `SAML2_GROUPS_ATTRIBUTE` | `Idp:AttributeMapping:Groups` |
 | `LDAP_PROTOCOL` | `Idp:Ldap:Protocol` |
 | `LDAP_HOST` | `Idp:Ldap:Host` |
 | `LDAP_PORT` | `Idp:Ldap:Port` |
@@ -470,7 +477,9 @@ OAuth2/OIDC endpoints:
 Авторизация в UI имеет три режима:
 - `Локальная`: `Auth:UseIdp=false`, вход по users-файлу;
 - `MS AD`: `Auth:UseIdp=true`, `Idp:Provider=LDAP`, общий endpoint `POST /api/auth/login` проверяет login/password через LDAP bind и назначает роли по AD-группам;
-- `IdP`: `Auth:UseIdp=true`, `Idp:Provider=SAML2` или `OAuth2`, IdP выполняет идентификацию, а BFF при настроенном LDAP service bind ищет login в MS AD и назначает роли по AD-группам. Если AD lookup не настроен, используется fallback по group claims из IdP.
+- `IdP`: `Auth:UseIdp=true`, `Idp:Provider=SAML2` или `OAuth2`. Только атрибут SAML или выбранный claim UserInfo / проверенного ID token. LDAP и альтернативные поля не используются.
+
+Администратор выполняет `POST /api/settings/idp/test`, при редиректе проверяет результат через `GET /api/settings/idp/test?id=...` и передаёт `checkId` в `PUT /api/settings/idp`. Проверка без создания сессии: нужны роль admin, неизменный черновик и текущая сессия. TTL задаёт `Auth:RequestStateTimeoutSeconds` (600 по умолчанию). После применения сессии отзываются. Для Redis хранилища SAML/OAuth2 нужен GETDEL (Redis 6.2+).
 
 Локальные UI-пользователи хранятся в `Auth:UsersFilePath` рядом с `UiSettings:FilePath`; при первом старте создается локальный `admin` с PBKDF2-SHA256 hash/salt пароля. Одноразовый bootstrap password пишется в локальный state-файл `bootstrap-admin-password.txt` рядом с users-файлом и не выводится в логи. Для deployment начальные UI-пароли меняются после первого входа или через заранее подготовленный/mounted users-файл.
 Если выбран режим `MS AD` или `IdP`, блок локальных пользователей в UI неактивен; роли внешних пользователей назначаются по таблице соответствия группам.
@@ -563,13 +572,15 @@ IDP_PROVIDER=OAuth2
 OAUTH2_AUTHORIZATION_URL=https://idp.example/oauth2/authorize
 OAUTH2_TOKEN_URL=https://idp.example/oauth2/token
 OAUTH2_USERINFO_URL=https://idp.example/oauth2/userinfo
+OAUTH2_GROUPS_SOURCE=userInfo
+OAUTH2_GROUPS_CLAIM=groups
+OAUTH2_ISSUER=https://idp.example
+OAUTH2_JWKS_URL=https://idp.example/oauth2/jwks
 OAUTH2_CLIENT_ID=cmdb2monitoring
 OAUTH2_CLIENT_SECRET=<secret>
 OAUTH2_REDIRECT_URI=https://cmdb2monitoring.example/auth/oauth2/callback
 MONITORING_UI_KAFKA_BOOTSTRAP_SERVERS=kafka:29092
 MONITORING_UI_EVENTS_TOPICS=cmdbuild.webhooks,zabbix.host.requests,zabbix.host.responses,zabbix.host.bindings
-SAML2_METADATA_URL=https://idp.example/metadata
-SAML2_IDP_CERT_PATH=/run/secrets/idp-signing.crt
 ZABBIX_API_TOKEN=<secret>
 ```
 

@@ -887,10 +887,12 @@
               <h1 data-i18n="nav.authSettings">Authorization</h1>
               <div class="actions">
                 <button id="loadAuthSettings" type="button" data-i18n="common.load">Load</button>
-                <button id="saveIdp" type="button" data-i18n="settings.saveAuth">Save authorization</button>
+                <button id="testIdp" type="button" data-i18n="settings.testIdp">Verify access</button>
+                <button id="saveIdp" disabled type="button" data-i18n="settings.saveAuth">Save authorization</button>
               </div>
             </div>
             <p id="authSettingsStatus" class="mapping-editor-status action-status" aria-live="polite"></p>
+            <p id="authUnsavedSections" class="mapping-reference-warning" aria-live="polite" hidden></p>
             <form id="idpForm" class="surface settings-stack">
               <h2 data-i18n="settings.authModeTitle">Режим авторизации</h2>
               <div class="settings-grid">
@@ -922,6 +924,7 @@
                   <label><span>SLO callback URL</span><input name="sloCallbackUrl"></label>
                   <label><span>NameID format</span><input name="nameIdFormat"></label>
                   <label><span>Authn binding</span><input name="authnRequestBinding"></label>
+                  <label><span data-i18n="settings.samlGroups">Groups attribute</span><input name="samlGroupsAttribute"></label>
                   <label class="check-row">
                     <input name="requireSignedResponses" type="checkbox">
                     <span>Require signed responses</span>
@@ -940,6 +943,14 @@
                 <div class="settings-grid">
                   <label><span>Authorization URL</span><input name="oauth2AuthorizationUrl"></label>
                   <label><span>Token URL</span><input name="oauth2TokenUrl"></label>
+                  <label><span data-i18n="settings.groupsSource">Groups source</span>
+                    <select name="oauth2GroupsSource">
+                      <option value="userInfo">UserInfo</option>
+                      <option value="idToken" data-i18n="settings.idToken">Verified ID token</option>
+                    </select>
+                  </label>
+                  <label><span>Issuer</span><input name="oauth2Issuer"></label>
+                  <label><span>JWKS URL</span><input name="oauth2JwksUrl"></label>
                   <label><span>UserInfo URL</span><input name="oauth2UserInfoUrl"></label>
                   <label><span>Client ID</span><input name="oauth2ClientId"></label>
                   <label><span>Client secret</span><input name="oauth2ClientSecret" type="password"></label>
@@ -992,12 +1003,17 @@
                     </tr>
                   </thead>
                   <tbody>
-                    <tr><td>Администрирование</td><td><input name="roleAdminGroups"></td></tr>
-                    <tr><td>Редактирование правил</td><td><input name="roleEditorGroups"></td></tr>
-                    <tr><td>Просмотр</td><td><input name="roleViewerGroups"></td></tr>
+                    <tr><td>Администрирование</td><td><textarea name="roleAdminGroups" rows="2"></textarea></td></tr>
+                    <tr><td>Редактирование правил</td><td><textarea name="roleEditorGroups" rows="2"></textarea></td></tr>
+                    <tr><td>Просмотр</td><td><textarea name="roleViewerGroups" rows="2"></textarea></td></tr>
                   </tbody>
                 </table>
               </div>
+              <div class="settings-grid hidden" id="authCheckCredentials">
+                <label><span data-i18n="settings.checkLogin">Administrator login</span><input name="checkLogin" autocomplete="off"></label>
+                <label><span data-i18n="settings.checkPassword">Password</span><input name="checkPassword" type="password" autocomplete="new-password"></label>
+              </div>
+              <output id="authCheckResult" aria-live="polite"></output>
             </form>
             <form id="userAdminForm" class="surface settings-stack">
               <h2 data-i18n="settings.users">Локальные пользователи и роли</h2>

@@ -1,7 +1,8 @@
+import { testDirectory } from './api-test-server.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { pbkdf2Sync, randomBytes } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import test from 'node:test';
@@ -10,7 +11,7 @@ const serviceRoot = resolve(new URL('..', import.meta.url).pathname);
 const repositoryRoot = resolve(serviceRoot, '../..');
 
 test('CMDBuild credentials are validated before they are saved and distinguish 401 from 403', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-api-cmdbuild-credentials-'));
+  const directory = await testDirectory('.monitoring-ui-api-cmdbuild-credentials-');
   const cmdbuild = await startCmdbuildStub();
   const port = await reservePort();
   const usersPath = join(directory, 'users.json');
@@ -490,7 +491,7 @@ async function configureWebhookReceiver(call, webhookTargetUrl) {
 }
 
 async function withWebhookAuthorizationFixture(overrides, records, run) {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.monitoring-ui-webhook-'));
+  const directory = await testDirectory('.monitoring-ui-webhook-');
   const cmdbuild = await startCmdbuildStub(records);
   const port = await reservePort();
   const usersPath = join(directory, 'users.json');

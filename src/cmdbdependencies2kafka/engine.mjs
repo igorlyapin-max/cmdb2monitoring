@@ -20,6 +20,17 @@ export class Engine {
   get settings() { return this.store.settings; }
   get options() { return {excludedFields:this.settings.excludedFields, concurrency:this.settings.concurrency}; }
   active() { return new Set(this.store.candidates().filter(c=>c.enabled).map(c=>c.className)); }
+  retryContext() {
+    if (!this.settings.enabled) return {blocked:'processing_disabled'};
+    if (!this.plan || this.error || this.scanning || this.requested || !this.transport.connected ||
+        this.clock()-this.store.meta('lastSync',0)>this.settings.syncMinutes*120000)
+      return {blocked:'index_not_ready'};
+    const roots=new Map();
+    for (const item of this.store.candidates()) {
+      if (item.enabled) roots.set(item.className,new Set(item.roots.filter(root=>this.plan.roots.includes(root))));
+    }
+    return {roots};
+  }
   status() {
     const db = this.store;
     const lastSync = db.meta('lastSync');
@@ -215,7 +226,8 @@ export class Engine {
     }
   }
   async dispatch(item,enabled,epoch) {
-    const {run,c,id,rows} = item;
+    const {run,c,id} = item;
+    let {rows} = item;
     const db = this.store;
     const start = this.clock();
     const stop = () => {
@@ -231,12 +243,25 @@ export class Engine {
       return true;
     };
     try {
+      if (rows.some(row=>row.previousRun!=null)) {
+        const context=this.retryContext();
+        rows=db.tx(()=>rows.filter(row=>{
+          if (row.previousRun==null || !db.retryBlock(row,context)) return true;
+          db.restoreRetries(run,this.clock(),row.op);
+          return false;
+        }));
+        if (!rows.length) return;
+      }
       const active = rows.filter(row=> (row.causes ? JSON.parse(row.causes) : [row.className])
         .some(name=>enabled.has(name)));
       if (!active.length || !this.plan.roots.includes(c))
         return db.setRun(run,'skipped','class_disabled',this.clock());
       const projection = await this.graph.project(this.plan,c,id,this.options);
       if (stop()) return;
+      if (rows.some(row=>row.previousRun!=null)) {
+        if (digest([await this.rules(),this.settings.excludedFields])!==db.meta('revision')) this.request('sync');
+        if (stop()) return;
+      }
       const observed=db.get('SELECT hash FROM roots WHERE c=? AND id=?',c,id);
       const revision=projection && edgeRevision(projection);
       if (projection && observed && observed.hash!==revision && active.some(row=>row.version)) {
@@ -250,7 +275,7 @@ export class Engine {
       // class must not turn a host-id writeback into a recalculation.
       const changed = active.some(row=>{
         if (row.version) return row.version===revision;
-        if (row.eventType==='sync' || ['manual_retry','relation_changed'].includes(row.reason)) return true;
+        if (row.previousRun!=null || row.eventType==='sync' || ['manual_retry','relation_changed'].includes(row.reason)) return true;
         const previous = db.all('SELECT path,hash FROM edges WHERE c=? AND id=? AND related=? AND rid=? ORDER BY path',
           c,id,row.className,row.cardId);
         const current = (projection?.edges || []).filter(e=>e.className===row.className && String(e.id)===row.cardId);
@@ -259,6 +284,7 @@ export class Engine {
       });
       if (!projection || !changed) {
         if (!projection) db.tx(()=>db.replaceRoot(c,id,null));
+        db.tx(()=>db.restoreRetries(run,this.clock()));
         return db.setRun(run,'skipped',projection?'unchanged':'root_missing',this.clock());
       }
       const correlationId = active[0].correlationId;
@@ -268,17 +294,17 @@ export class Engine {
       db.tx(()=>{
         db.replaceRoot(c,id,projection);
         db.run(`UPDATE tasks SET status=CASE WHEN status='processing' THEN 'sent' ELSE status END,
-          reason=NULL,due=? WHERE run=? AND status IN ('processing','sent','converted')`,this.clock(),run);
+          reason=NULL,previousRun=NULL,partial=0,due=? WHERE run=? AND status IN ('processing','sent','converted')`,this.clock(),run);
       });
       this.log('Verbose','recalculation_sent',{recalculationId:run,correlationId,merged:rows.length-1});
     } catch {
       if (stop()) return;
-      if (!db.failure(item,this.clock())) return;
+      if (!db.failure({...item,rows},this.clock())) return;
       this.counters.retries++;
       this.log('Error','recalculation_failed',{recalculationId:run});
     } finally {
       this.counters.runs++;
-      this.counters.merged+=rows.length-1;
+      this.counters.merged+=Math.max(0,rows.length-1);
       this.counters.duration+=(this.clock()-start)/1000;
     }
   }

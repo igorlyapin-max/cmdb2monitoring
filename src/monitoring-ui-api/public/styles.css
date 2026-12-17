@@ -1777,6 +1777,14 @@ fieldset.settings-stack {
   font-weight: 700;
 }
 
+#roleMappingBlock textarea {
+  min-height: 54px;
+}
+
+#authCheckResult {
+  overflow-wrap: anywhere;
+}
+
 .idp-provider-block {
   margin-top: 12px;
 }

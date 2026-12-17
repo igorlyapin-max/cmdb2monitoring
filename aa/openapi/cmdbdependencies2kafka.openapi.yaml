@@ -143,9 +143,21 @@ paths:
         '200': { description: Операция принята. Выполнение проверяется по журналу. }
         '401': { description: Требуется авторизация. }
         '400': { description: 'invalid_request: неверный UUID или действие.' }
-        '409': { description: 'stale_operation: обновите журнал перед повторной попыткой.' }
+        '409':
+          description: 'stale_operation: обновите журнал. При невозможности повтора возвращается retryBlockedReason.'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string, enum: [stale_operation] }
+                  message: { type: string }
+                  retryBlockedReason: { $ref: '#/components/schemas/RetryBlock' }
 components:
   schemas:
+    RetryBlock:
+      type: string
+      enum: [processing_disabled, index_not_ready, class_disabled, root_missing, revision_changed]
     Settings:
       type: object
       description: Частичное обновление. maxDelaySeconds >= debounceSeconds; approvalThreshold >= bulkThreshold.
@@ -248,6 +260,7 @@ components:
         failed: { type: integer, minimum: 0 }
         partial: { type: integer, minimum: 0, description: Ошибочные КЕ с подтверждённым частичным применением. }
         manualRetries: { type: integer, minimum: 0 }
+        retryBlockedReason: { $ref: '#/components/schemas/RetryBlock' }
         merged: { type: integer, minimum: 0 }
         ignored: { type: integer, minimum: 0 }
         processing: { type: integer, nullable: true, enum: [0, 1, null] }
@@ -262,7 +275,7 @@ components:
         path: { type: string }
         status: { type: string, enum: [queued, processing, sent, converted, applied, skipped, failed, cancelled] }
         reason: { type: string, nullable: true }
-        partial: { type: boolean }
+        partial: { type: boolean, description: 'Сохраняется до подтверждения повторной публикации.' }
         manualRetries: { type: integer, minimum: 0 }
         reasons: { type: array, items: { type: string, pattern: '^[a-z_]{1,64}$' } }
         correlationId: { type: string, pattern: '^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$' }
@@ -272,4 +285,4 @@ components:
     adminToken:
       type: http
       scheme: bearer
-      description: DEPENDENCIES_ADMIN_TOKEN обязателен в production Compose. При пустом значении все запросы к admin отклоняются.
+      description: DEPENDENCIES_ADMIN_TOKEN обязателен в production Compose. Нужен отдельный токен, ссылки PAM не поддерживаются. При пустом значении все запросы к admin отклоняются.

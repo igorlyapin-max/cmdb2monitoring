@@ -687,13 +687,25 @@ const translations = {
     'settings.authModeTitle': 'Режим авторизации',
     'settings.authMode': 'Режим авторизации',
     'settings.authModeLocal': 'Локальная',
-    'settings.authModeMsad': 'MS AD',
+    'settings.authModeMsad': 'MS AD / LDAP',
     'settings.authModeIdp': 'IdP',
     'settings.saveAuth': 'Сохранить авторизацию',
     'settings.saveRuntime': 'Сохранить runtime',
     'settings.idpProvider': 'Протокол IdP',
     'settings.roleMapping': 'Соответствие ролей группам',
-    'settings.groupsColumn': 'Группы IdP / AD',
+    'settings.groupsColumn': 'Группы (по одной на строку)',
+    'settings.groupsSource': 'Источник групп',
+    'settings.idToken': 'Проверенный ID token',
+    'settings.samlGroups': 'Атрибут групп SAML',
+    'settings.testIdp': 'Проверить доступ',
+    'settings.checkLogin': 'Логин администратора',
+    'settings.checkPassword': 'Пароль',
+    'settings.checkRequired': 'Для сохранения подтвердите доступ администратора. После применения потребуется повторный вход.',
+    'settings.unsavedSections': 'Сначала сохраните или отмените изменения: {sections}.',
+    'settings.checkResult': 'Источник: {source}. Пользователь: {login}. Группы: {groups}. Роли: {roles}.',
+    'settings.noAdmin': 'Нет роли admin. Сохранение недоступно.',
+    'settings.noWindow': 'Разрешите открытие окна входа.',
+    'settings.checkFailed': 'Не удалось подтвердить вход. Повторите проверку.',
     'settings.users': 'Локальные пользователи и роли',
     'settings.localUsersActive': 'Локальные пользователи активны',
     'settings.resetUser': 'Пользователь',
@@ -1097,7 +1109,7 @@ const translations = {
     'session.notAuthenticated': 'не авторизован',
     'help.general.title': 'Общий принцип',
     'help.general.1': 'Браузер работает только с monitoring-ui-api; прямых подключений из браузера к CMDBuild, Zabbix или Kafka нет.',
-    'help.general.2': 'Адреса, Zabbix API key, Kafka topics, параметры чтения Events и хранилище аудита настраиваются во внешних конфигурационных файлах или через Runtime-настройки. Авторизация настраивается отдельно: локальная, MS AD или IdP с группами AD для ролей.',
+    'help.general.2': 'Адреса, Zabbix API key, Kafka topics, параметры чтения Events и хранилище аудита настраиваются во внешних конфигурационных файлах или через Runtime-настройки. Авторизация настраивается отдельно: локальная, MS AD или IdP с группами из ответа провайдера.',
     'help.general.3': 'Всплывающие подсказки показываются при наведении или фокусе на элементе интерфейса.',
     'help.dashboard.title': 'Панель и события',
     'help.dashboard.1': 'Панель показывает доступность cmdbwebhooks2kafka, cmdbkafka2zabbix, zabbixrequests2api и самого BFF.',
@@ -1147,7 +1159,7 @@ const translations = {
     'help.catalogs.title': 'Каталоги и настройки',
     'help.catalogs.1': 'Zabbix Catalog загружает templates, host groups, template groups, tags и расширенные справочники Zabbix.',
     'help.catalogs.2': 'CMDBuild Catalog загружает классы, атрибуты, domains и lookup-значения.',
-    'help.catalogs.3': 'Runtime-настройки сохраняют подключения, параметры хранилища аудита и Events Kafka browser; Настройка git сохраняет параметры файла правил; Авторизация сохраняет локальный режим, MS AD, IdP/SAML2/OAuth2 и привязку AD-групп к ролям.',
+    'help.catalogs.3': 'Runtime-настройки сохраняют подключения, параметры хранилища аудита и Events Kafka browser; Настройка git сохраняет параметры файла правил; Авторизация сохраняет локальный режим, MS AD, IdP/SAML2/OAuth2 и привязку групп выбранного провайдера к ролям.',
     'help.catalogs.4': 'Справочники источников лучше менять в CMDBuild/Zabbix, а правила конвертации менять в JSON rules.',
     'help.catalogs.5': 'Для тестовой системы rules читаются с диска из rules/cmdbuild-to-zabbix-host-create.json; если включено чтение из git, этот файл ожидается внутри repository по тому же пути.',
     'help.catalogs.6': 'Галки Динамическое расширение Zabbix из CMDBuild leaf разрешают создавать или расширять только Tags и Host groups по значениям выбранного leaf. Эту функцию нужно применять ответственно: перед включением проанализируйте разнообразие содержимого атрибутов, по которым выполняется mapping, потому что неконтролируемые изменения этих атрибутов в CMDBuild дадут такой же объем динамических изменений в Zabbix. Для Host groups микросервис Zabbix writer дополнительно должен разрешать создание групп в своей конфигурации; созданный или найденный groupid подставляется в тот же host.create/host.update payload.',
@@ -1615,13 +1627,25 @@ const translations = {
     'settings.authModeTitle': 'Authorization mode',
     'settings.authMode': 'Authorization mode',
     'settings.authModeLocal': 'Local',
-    'settings.authModeMsad': 'MS AD',
+    'settings.authModeMsad': 'MS AD / LDAP',
     'settings.authModeIdp': 'IdP',
     'settings.saveAuth': 'Save authorization',
     'settings.saveRuntime': 'Save runtime',
     'settings.idpProvider': 'IdP protocol',
     'settings.roleMapping': 'Role to groups mapping',
-    'settings.groupsColumn': 'IdP / AD groups',
+    'settings.groupsColumn': 'Groups (one per line)',
+    'settings.groupsSource': 'Groups source',
+    'settings.idToken': 'Verified ID token',
+    'settings.samlGroups': 'SAML groups attribute',
+    'settings.testIdp': 'Verify access',
+    'settings.checkLogin': 'Administrator login',
+    'settings.checkPassword': 'Password',
+    'settings.checkRequired': 'Verify administrator access to save. You will need to sign in again.',
+    'settings.unsavedSections': 'Save or discard changes first: {sections}.',
+    'settings.checkResult': 'Source: {source}. User: {login}. Groups: {groups}. Roles: {roles}.',
+    'settings.noAdmin': 'No admin role. Cannot save.',
+    'settings.noWindow': 'Allow the sign-in popup.',
+    'settings.checkFailed': 'Could not verify sign-in. Please try again.',
     'settings.users': 'Local users and roles',
     'settings.localUsersActive': 'Local users active',
     'settings.resetUser': 'User',
@@ -2025,7 +2049,7 @@ const translations = {
     'session.notAuthenticated': 'not authenticated',
     'help.general.title': 'General Principle',
     'help.general.1': 'The browser works only with monitoring-ui-api; it does not connect directly to CMDBuild, Zabbix, or Kafka.',
-    'help.general.2': 'Addresses, Zabbix API key, Kafka topics, Events read settings, and audit storage are configured externally or through Runtime settings. Authorization is configured separately: local, MS AD, or IdP with AD groups mapped to roles.',
+    'help.general.2': 'Addresses, Zabbix API key, Kafka topics, Events read settings, and audit storage are configured externally or through Runtime settings. Authorization is configured separately: local, MS AD, or IdP with provider groups mapped to roles.',
     'help.general.3': 'Tooltips are shown when you hover or focus interface elements.',
     'help.dashboard.title': 'Dashboard And Events',
     'help.dashboard.1': 'Dashboard shows availability for cmdbwebhooks2kafka, cmdbkafka2zabbix, zabbixrequests2api, and the BFF itself.',
@@ -2075,7 +2099,7 @@ const translations = {
     'help.catalogs.title': 'Catalogs And Settings',
     'help.catalogs.1': 'Zabbix Catalog loads templates, host groups, template groups, tags, and extended Zabbix catalogs.',
     'help.catalogs.2': 'CMDBuild Catalog loads classes, attributes, domains, and lookup values.',
-    'help.catalogs.3': 'Runtime settings saves connections, audit storage settings, and the Events Kafka browser; Git Settings saves rules-file parameters; Authorization saves local mode, MS AD, IdP/SAML2/OAuth2, and AD group-to-role mapping.',
+    'help.catalogs.3': 'Runtime settings saves connections, audit storage settings, and the Events Kafka browser; Git Settings saves rules-file parameters; Authorization saves local mode, MS AD, IdP/SAML2/OAuth2, and provider group-to-role mapping.',
     'help.catalogs.4': 'Source catalogs should usually be changed in CMDBuild/Zabbix, while conversion behavior is changed in JSON rules.',
     'help.catalogs.5': 'For the test system, rules are read from disk at rules/cmdbuild-to-zabbix-host-create.json; when git reading is enabled, the same file is expected inside the repository at that path.',
     'help.catalogs.6': 'The Dynamic Zabbix expansion from CMDBuild leaf switches allow creating or expanding only Tags and Host groups from selected leaf values. Use this function responsibly: before enabling it, analyze the variety of attribute contents used for mapping, because uncontrolled CMDBuild changes will produce the same amount of dynamic change in Zabbix. For Host groups, the Zabbix writer microservice must also allow group creation in its own configuration; the created or resolved groupid is substituted into the same host.create/host.update payload.',
@@ -2172,7 +2196,7 @@ const viewDescriptions = {
     profiles: 'Создает, изменяет и удаляет monitoring profiles. Профиль задает CMDBuild-класс и адресный leaf для отдельного жизненного цикла Zabbix host.',
     webhooks: 'Webhook объектов мониторинга и связанных карточек применяются в CMDBuild раздельно. Отмена в редакторе не откатывает применённые изменения.',
     cmdbuild: 'Административные операции CMDBuild: массовое изменение lookup-атрибута карточек и просмотр загруженного cache при диагностике.',
-    authSettings: 'Управляет режимом авторизации: локальная, MS AD или IdP. В IdP режиме MS AD используется для сопоставления групп с ролями.',
+    authSettings: 'Один способ входа: локальный, MS AD / LDAP или IdP. Роли определяются группами выбранного провайдера.',
     runtimeSettings: 'Содержит runtime-настройки подключений, хранилище аудита, Zabbix API key и Kafka Events.',
     gitSettings: 'Настройка микросервиса по конвертации, который использует файл конвертации, не зависит от настроек ниже, здесь управляется только копиями, размещение которых в продуктивных местах хранение лежит в области ответственности администратора системы.',
     about: 'Информация об авторстве и свободном использовании.',
@@ -2185,13 +2209,17 @@ const viewDescriptions = {
     profiles: 'Creates, edits, and deletes monitoring profiles. A profile defines the CMDBuild class and address leaf for a separate Zabbix host lifecycle.',
     webhooks: 'Monitored object and related card webhooks are applied separately in CMDBuild. Undo in the editor does not reverse applied changes.',
     cmdbuild: 'CMDBuild administration operations: bulk lookup changes for cards and loaded cache inspection for diagnostics.',
-    authSettings: 'Manages authorization mode: local, MS AD, or IdP. In IdP mode, MS AD is used for group-to-role mapping.',
+    authSettings: 'One sign-in method: local, MS AD / LDAP or IdP. External roles use only the selected provider’s groups.',
     runtimeSettings: 'Contains runtime connection settings, audit storage, Zabbix API key, and Kafka Events.',
     gitSettings: 'Converter microservice settings, which use the conversion file, do not depend on the settings below; this page only manages copies, and production placement of those copies is the system administrator responsibility.',
     about: 'Authorship and free-use information.',
     help: 'Contains help for UI sections, Conversion Rules Management, and settings.'
   }
 };
+
+let authCheckVersion = 0;
+let verifiedCheckId = '';
+let authCheckExpiry;
 
 const dependencies = createDependenciesUi({
   api, el, t, tf, setActionStatus, currentRole, canView,
@@ -2262,10 +2290,10 @@ function bindNavigation() {
         $('#controlSource option[value="draft"]').disabled = !state.mappingLoaded || !state.mappingDraftRules;
         resetRuleControl();
       }
-      if (button.dataset.view === 'runtimeSettings') {
+      if (button.dataset.view === 'runtimeSettings' && !state.runtimeSettingsDirty) {
         await loadRuntimeSettings();
       }
-      if (button.dataset.view === 'gitSettings') {
+      if (button.dataset.view === 'gitSettings' && !state.gitSettingsDirty) {
         await loadGitSettings();
       }
       if (button.dataset.view === 'authSettings') {
@@ -2281,7 +2309,7 @@ function bindNavigation() {
   });
 
   window.addEventListener('beforeunload', event => {
-    if (!dependencies.dirty() && !state.runtimeSettingsDirty && !state.gitSettingsDirty && !mappingDraftDiffersFromActiveRules()) {
+    if (!unsavedSections().length) {
       return;
     }
     event.preventDefault();
@@ -2337,7 +2365,9 @@ async function runUiAction(button, action, options = {}) {
   } finally {
     button.classList.remove('is-busy');
     button.removeAttribute('aria-busy');
-    if (options.restoreDisabled !== false || failed || cancelled) {
+    if (button.id === 'saveIdp') {
+      updateAuthSaveGate();
+    } else if (options.restoreDisabled !== false || failed || cancelled) {
       button.disabled = originalDisabled;
     }
     button.textContent = i18nKey ? t(i18nKey) : originalText;
@@ -2946,9 +2976,13 @@ function bindForms() {
   bindAction('#checkGitSettings', checkGitSettingsFromButton, { success: false });
   bindAction('#saveGitWorkingCopy', saveGitWorkingCopy, { success: false });
   bindAction('#saveGitSettings', saveGitSettings, { success: false });
-  bindAction('#saveIdp', saveIdp);
+  bindAction('#saveIdp', saveIdp, { restoreDisabled: false });
+  bindAction('#testIdp', testIdp);
+  $('#idpForm')?.addEventListener('input', resetAuthCheck);
+  $('#idpForm')?.addEventListener('submit', event => event.preventDefault());
   $('#idpForm')?.addEventListener('change', event => {
-    if (event.target.matches('[name="authMode"], [name="provider"]')) {
+    resetAuthCheck();
+    if (event.target.matches('select')) {
       updateIdpUiState();
     }
   });
@@ -14818,7 +14852,7 @@ function readRuntimeSettingsForm() {
   };
 }
 
-async function saveIdp() {
+function idpDraft() {
   const elements = $('#idpForm').elements;
   const value = name => elements[name]?.value ?? '';
   const checked = name => Boolean(elements[name]?.checked);
@@ -14828,72 +14862,171 @@ async function saveIdp() {
     : authMode === 'idp'
       ? normalizeIdpProvider(value('provider'))
       : normalizeIdpProvider(state.idp?.provider ?? value('provider') ?? 'saml2');
-  const result = await api('/api/settings/idp', {
-    method: 'PUT',
-    body: {
-      enabled: authMode !== 'local',
-      provider: provider === 'ldap' && authMode === 'idp' ? 'saml2' : provider,
-      metadataUrl: value('metadataUrl'),
-      entityId: value('entityId'),
-      ssoUrl: value('ssoUrl'),
-      sloUrl: value('sloUrl'),
-      spEntityId: value('spEntityId'),
-      acsUrl: value('acsUrl'),
-      sloCallbackUrl: value('sloCallbackUrl'),
-      nameIdFormat: value('nameIdFormat'),
-      authnRequestBinding: value('authnRequestBinding'),
-      requireSignedResponses: checked('requireSignedResponses'),
-      requireSignedAssertions: checked('requireSignedAssertions'),
-      idpX509Certificate: value('idpX509Certificate'),
-      spCertificate: value('spCertificate'),
-      spPrivateKey: value('spPrivateKey'),
-      roleMapping: {
-        admin: value('roleAdminGroups'),
-        editor: value('roleEditorGroups'),
-        viewer: value('roleViewerGroups')
-      },
-      oauth2: {
-        authorizationUrl: value('oauth2AuthorizationUrl'),
-        tokenUrl: value('oauth2TokenUrl'),
-        userInfoUrl: value('oauth2UserInfoUrl'),
-        clientId: value('oauth2ClientId'),
-        clientSecret: value('oauth2ClientSecret'),
-        redirectUri: value('oauth2RedirectUri'),
-        scopes: value('oauth2Scopes'),
-        loginClaim: value('oauth2LoginClaim'),
-        emailClaim: value('oauth2EmailClaim'),
-        displayNameClaim: value('oauth2DisplayNameClaim'),
-        groupsClaim: value('oauth2GroupsClaim')
-      },
-      ldap: {
-        protocol: value('ldapProtocol'),
-        host: value('ldapHost'),
-        port: Number(value('ldapPort')),
-        baseDn: value('ldapBaseDn'),
-        bindDn: value('ldapBindDn'),
-        bindPassword: value('ldapBindPassword'),
-        userDnTemplate: value('ldapUserDnTemplate'),
-        userSearchBase: value('ldapUserSearchBase'),
-        userFilter: value('ldapUserFilter'),
-        groupSearchBase: value('ldapGroupSearchBase'),
-        groupFilter: value('ldapGroupFilter'),
-        groupNameAttribute: value('ldapGroupNameAttribute'),
-        loginAttribute: value('ldapLoginAttribute'),
-        emailAttribute: value('ldapEmailAttribute'),
-        displayNameAttribute: value('ldapDisplayNameAttribute'),
-        groupsAttribute: value('ldapGroupsAttribute'),
-        tlsRejectUnauthorized: checked('ldapTlsRejectUnauthorized')
+  const draft = {
+    enabled: authMode !== 'local',
+    provider: provider === 'ldap' && authMode === 'idp' ? 'saml2' : provider,
+    metadataUrl: value('metadataUrl'),
+    entityId: value('entityId'),
+    ssoUrl: value('ssoUrl'),
+    sloUrl: value('sloUrl'),
+    spEntityId: value('spEntityId'),
+    acsUrl: value('acsUrl'),
+    sloCallbackUrl: value('sloCallbackUrl'),
+    nameIdFormat: value('nameIdFormat'),
+    authnRequestBinding: value('authnRequestBinding'),
+    requireSignedResponses: checked('requireSignedResponses'),
+    requireSignedAssertions: checked('requireSignedAssertions'),
+    idpX509Certificate: value('idpX509Certificate'),
+    spCertificate: value('spCertificate'),
+    spPrivateKey: value('spPrivateKey'),
+    attributeMapping: { Groups: value('samlGroupsAttribute').trim() },
+    roleMapping: {
+      admin: value('roleAdminGroups').split(/\r?\n/),
+      editor: value('roleEditorGroups').split(/\r?\n/),
+      viewer: value('roleViewerGroups').split(/\r?\n/)
+    },
+    oauth2: {
+      authorizationUrl: value('oauth2AuthorizationUrl'),
+      tokenUrl: value('oauth2TokenUrl'),
+      userInfoUrl: value('oauth2UserInfoUrl'),
+      groupsSource: value('oauth2GroupsSource'),
+      issuer: value('oauth2Issuer').trim(),
+      jwksUrl: value('oauth2JwksUrl').trim(),
+      clientId: value('oauth2ClientId'),
+      clientSecret: value('oauth2ClientSecret'),
+      redirectUri: value('oauth2RedirectUri'),
+      scopes: value('oauth2Scopes'),
+      loginClaim: value('oauth2LoginClaim'),
+      emailClaim: value('oauth2EmailClaim'),
+      displayNameClaim: value('oauth2DisplayNameClaim'),
+      groupsClaim: value('oauth2GroupsClaim')
+    },
+    ldap: {
+      protocol: value('ldapProtocol'),
+      host: value('ldapHost'),
+      port: Number(value('ldapPort')),
+      baseDn: value('ldapBaseDn'),
+      bindDn: value('ldapBindDn'),
+      bindPassword: value('ldapBindPassword'),
+      userDnTemplate: value('ldapUserDnTemplate'),
+      userSearchBase: value('ldapUserSearchBase'),
+      userFilter: value('ldapUserFilter'),
+      groupSearchBase: value('ldapGroupSearchBase'),
+      groupFilter: value('ldapGroupFilter'),
+      groupNameAttribute: value('ldapGroupNameAttribute'),
+      loginAttribute: value('ldapLoginAttribute'),
+      emailAttribute: value('ldapEmailAttribute'),
+      displayNameAttribute: value('ldapDisplayNameAttribute'),
+      groupsAttribute: value('ldapGroupsAttribute'),
+      tlsRejectUnauthorized: checked('ldapTlsRejectUnauthorized')
+    }
+  };
+  const { enabled, roleMapping, oauth2, ldap, ...saml } = draft;
+  if (!enabled) return { enabled, provider };
+  const active = provider === 'oauth2' ? { oauth2 } : provider === 'ldap' ? { ldap } : saml;
+  return { enabled, provider, roleMapping, ...active };
+}
+
+
+function unsavedSections() {
+  const sections = [];
+  if (mappingDraftDiffersFromActiveRules()) {
+    const draft = state.mappingDraftRules;
+    const active = state.currentRules.content;
+    const keys = new Set([...Object.keys(active), ...Object.keys(draft)]);
+    const views = new Set();
+    for (const key of keys) {
+      if (jsonEqual(active[key], draft[key])) continue;
+      if (key === 'hostProfiles') views.add('nav.profiles');
+      else if (key === 'eventRoutingRules') views.add('nav.eventRoutes');
+      else if (['renameExistingHosts', 'selectionStrategies'].includes(key)) views.add('nav.general');
+      else views.add('nav.mapping');
+    }
+    sections.push(...[...views].map(key => t(key)));
+    if (!views.size) sections.push(t('nav.mapping'));
+  }
+  if (state.runtimeSettingsDirty) sections.push(t('nav.runtimeSettings'));
+  if (state.gitSettingsDirty) sections.push(t('nav.gitSettings'));
+  if (dependencies.dirty()) sections.push(t('dep.recalculation'));
+  return sections;
+}
+
+function updateAuthSaveGate() {
+  const dirty = unsavedSections();
+  const warning = $('#authUnsavedSections');
+  warning.textContent = dirty.length ? tf('settings.unsavedSections', { sections: dirty.join(', ') }) : '';
+  warning.hidden = !dirty.length;
+  $('#saveIdp').disabled = !verifiedCheckId || dirty.length > 0;
+  return !$('#saveIdp').disabled;
+}
+
+function resetAuthCheck() {
+  authCheckVersion++;
+  verifiedCheckId = '';
+  clearTimeout(authCheckExpiry);
+  updateAuthSaveGate();
+  $('#authCheckResult').textContent = t('settings.checkRequired');
+}
+
+async function testIdp() {
+  resetAuthCheck();
+  const version = authCheckVersion;
+  const settings = idpDraft();
+  const redirect = settings.enabled && settings.provider !== 'ldap';
+  const popup = redirect && window.open('about:blank', '_blank');
+  if (redirect && !popup) throw new Error(t('settings.noWindow'));
+  if (popup) popup.opener = null;
+  const form = $('#idpForm').elements;
+  const body = { settings };
+  if (!redirect) {
+    body.username = form.checkLogin.value;
+    body.password = form.checkPassword.value;
+    form.checkPassword.value = '';
+  }
+  try {
+    const started = await api('/api/settings/idp/test', { method: 'POST', body });
+    if (version !== authCheckVersion) return { cancelled: true };
+    let result = started;
+    if (started.pending) {
+      popup.location.replace(started.redirectUrl);
+      while (result.pending && version === authCheckVersion) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        if (version !== authCheckVersion) return { cancelled: true };
+        result = await api('/api/settings/idp/test?id=' + encodeURIComponent(started.checkId));
+        if (result.pending && popup.closed) throw new Error(t('settings.checkFailed'));
       }
     }
-  });
-  fillIdpForm(result);
-  state.idp = result;
-  state.auth = state.auth ?? {};
-  state.auth.useIdp = Boolean(result.enabled);
-  state.auth.provider = normalizeIdpProvider(result.provider);
-  updateIdpUiState();
-  toast(t('toast.idpSaved'));
-  return result;
+    if (version !== authCheckVersion) return { cancelled: true };
+    if (result.error) throw new Error(t('settings.checkFailed'));
+    const admin = result.roles.includes('admin');
+    $('#authCheckResult').textContent = tf('settings.checkResult', {
+      source: result.source, login: result.login, groups: result.groups.join('; ') || '-',
+      roles: result.roles.join(', ') || '-'
+    }) + (admin ? '' : ' ' + t('settings.noAdmin'));
+    verifiedCheckId = admin ? started.checkId : '';
+    updateAuthSaveGate();
+    authCheckExpiry = setTimeout(resetAuthCheck, result.expiresInSeconds * 1000);
+  } finally {
+    if (popup && !popup.closed) popup.close();
+  }
+}
+
+async function saveIdp() {
+  if (!updateAuthSaveGate()) return { cancelled: true };
+  $('#saveIdp').disabled = true;
+  try {
+    const result = await api('/api/settings/idp', {
+      method: 'PUT', body: { ...idpDraft(), checkId: verifiedCheckId }
+    });
+    if (result.signInRequired) {
+      resetAuthCheck();
+      window.location.reload();
+    }
+    return result;
+  } catch (error) {
+    if (error.status === 409 || error.status === 403) resetAuthCheck();
+    throw error;
+  }
 }
 
 function fillIdpForm(idp) {
@@ -14906,6 +15039,11 @@ function fillIdpForm(idp) {
   }
   form.elements.requireSignedResponses.checked = Boolean(idp.requireSignedResponses);
   form.elements.requireSignedAssertions.checked = Boolean(idp.requireSignedAssertions);
+  resetAuthCheck();
+  for (const key of ['idpX509Certificate', 'spCertificate', 'spPrivateKey', 'checkLogin', 'checkPassword']) {
+    form.elements[key].value = '';
+  }
+  form.elements.samlGroupsAttribute.value = idp.attributeMapping?.Groups ?? 'groups';
   const mapping = idp.roleMapping ?? {};
   form.elements.roleAdminGroups.value = normalizeGroupInput(mapping.admin ?? mapping.Admin);
   form.elements.roleEditorGroups.value = normalizeGroupInput(mapping.editor ?? mapping.Editor);
@@ -14915,6 +15053,9 @@ function fillIdpForm(idp) {
     oauth2AuthorizationUrl: oauth2.authorizationUrl,
     oauth2TokenUrl: oauth2.tokenUrl,
     oauth2UserInfoUrl: oauth2.userInfoUrl,
+    oauth2GroupsSource: oauth2.groupsSource ?? 'userInfo',
+    oauth2Issuer: oauth2.issuer,
+    oauth2JwksUrl: oauth2.jwksUrl,
     oauth2ClientId: oauth2.clientId,
     oauth2ClientSecret: '',
     oauth2RedirectUri: oauth2.redirectUri,
@@ -14952,7 +15093,7 @@ function fillIdpForm(idp) {
 }
 
 function normalizeGroupInput(value) {
-  return Array.isArray(value) ? value.join(', ') : (value ?? '');
+  return Array.isArray(value) ? value.join('\n') : (value ?? '');
 }
 
 function updateIdpUiState() {
@@ -14961,47 +15102,27 @@ function updateIdpUiState() {
   const rawProvider = idpForm?.elements.provider?.value ?? currentIdpProvider();
   const provider = authMode === 'msad' ? 'ldap' : normalizeIdpProvider(rawProvider) === 'ldap' ? 'saml2' : normalizeIdpProvider(rawProvider);
   const enabled = authMode !== 'local';
-  state.auth = { ...(state.auth ?? {}), useIdp: enabled, provider };
-  state.idp = { ...(state.idp ?? {}), enabled, provider };
-
-  const providerRow = $('#idpProviderRow');
-  if (providerRow) {
-    providerRow.classList.toggle('hidden', authMode !== 'idp');
-    providerRow.classList.toggle('is-disabled', authMode !== 'idp');
-    const providerSelect = providerRow.querySelector('select');
-    if (providerSelect) {
-      providerSelect.disabled = authMode !== 'idp';
-      providerSelect.value = provider === 'ldap' ? 'saml2' : provider;
-    }
-  }
-
-  for (const block of $$('.idp-provider-block')) {
-    const isSamlBlock = block.id === 'samlSettingsBlock';
-    const isOauth2Block = block.id === 'oauth2SettingsBlock';
-    const isLdapBlock = block.id === 'ldapSettingsBlock';
-    const visible = isLdapBlock
-      ? authMode !== 'local'
-      : authMode === 'idp' && ((isSamlBlock && provider === 'saml2') || (isOauth2Block && provider === 'oauth2'));
-    const isActiveProvider = isLdapBlock
-      ? authMode !== 'local'
-      : visible;
-    block.hidden = !visible;
+  const fields = idpForm.elements;
+  $('#idpProviderRow').classList.toggle('hidden', authMode !== 'idp');
+  fields.provider.disabled = authMode !== 'idp';
+  for (const [method, id] of Object.entries({ saml2: 'samlSettingsBlock', oauth2: 'oauth2SettingsBlock', ldap: 'ldapSettingsBlock' })) {
+    const block = document.getElementById(id);
+    const visible = enabled && provider === method;
     block.disabled = !visible;
-    block.classList.toggle('is-disabled', !visible);
-    block.classList.toggle('is-active-provider', isActiveProvider);
+    block.hidden = !visible;
+    block.classList.toggle('hidden', !visible);
+    block.classList.toggle('is-active-provider', visible);
   }
-  $('#roleMappingBlock')?.classList.toggle('is-disabled', !enabled);
-  $$('#roleMappingBlock input').forEach(input => {
-    input.disabled = !enabled;
-  });
-
-  const idpDependentDisabled = authMode !== 'idp';
-  $$('.idp-dependent input, .idp-dependent select').forEach(input => {
-    input.disabled = idpDependentDisabled;
-  });
-  $$('.idp-dependent').forEach(node => {
-    node.classList.toggle('is-disabled', idpDependentDisabled);
-  });
+  const userInfo = fields.oauth2GroupsSource.value === 'userInfo';
+  fields.oauth2UserInfoUrl.closest('label').classList.toggle('hidden', !userInfo);
+  fields.oauth2UserInfoUrl.disabled = !userInfo;
+  $('#roleMappingBlock').classList.toggle('hidden', !enabled);
+  const verify = enabled || Boolean(state.idp?.enabled);
+  $('#authCheckCredentials').classList.toggle('hidden', !verify || authMode === 'idp');
+  $('#authCheckResult').classList.toggle('hidden', !verify);
+  $('#testIdp').classList.toggle('hidden', !verify);
+  $('#saveIdp').classList.toggle('hidden', !verify);
+  updateAuthSaveGate();
 
   const userAdmin = $('#userAdminForm');
   if (userAdmin) {

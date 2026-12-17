@@ -31,7 +31,7 @@ The additional `monitoring-ui-api` component provides an operator frontend/BFF f
 - `Git Settings` for reading the rules file from disk or from a git working copy;
 - `Authorization` for local login, MS AD, and IdP;
 - Russian/English UI language selection on the login screen, with menu, Help, and base tooltips following the selected language;
-- local login and external login through MS AD (`LDAP/LDAPS`) or IdP provider `SAML2`/`OAuth2/OIDC`; IdP role groups may be read from MS AD.
+- local login and external login through MS AD (`LDAP/LDAPS`) or IdP provider `SAML2`/`OAuth2/OIDC` with shared group-to-role mapping.
 
 ## Repository Contents
 
@@ -319,6 +319,12 @@ Approving a related class, for example IP addresses used by servers, covers **al
 
 **Partial failure.** For `host_binding_lookup_failed`, check CMDBuild binding read access before taking any action in Zabbix. The worker waits for all declared replies or timeout, then marks the CI `failed`. `partial=true` indicates at least one confirmed success. After fixing the issue, retry from the journal. Only failed CIs are repeated, with **all profiles** evaluated again for each. No automatic retry for this failure. On HTTP 409 (`stale_operation`), review available actions in the refreshed journal.
 
+If the main CI response omits the Host ID field or an active additional binding lacks a valid ID, the converter returns `host_binding_lookup_failed`. An explicitly empty main field or no additional binding row means no binding exists. Preview and quick audit apply replacements and case normalization to `hostNameTemplate` without adding a prefix. The `hostNaming` builder passes the name through unchanged.
+
+When a retry is blocked, the journal explains why: processing disabled, index or Kafka not ready, class disabled, CI missing or dependency revision superseded. HTTP 409 does not increment the retry counter. The previous reasons, `partial` flag and attempt identifiers remain available until the new publication is confirmed.
+
+Inject the same dedicated random secret into both services as `DEPENDENCIES_ADMIN_TOKEN`. A `secret://` or `aapm://` reference here prevents startup. This does not affect PAM support for Kafka and CMDBuild.
+
 Only a ready index permits related webhook cleanup. Decisions are checked again between deletions. Reload after a partial batch.
 
 SQLite stores reverse edges, hashes and queue metadata, not full cards. A scan compares both snapshots every 15 minutes, including both owners of a transferred link. A full replacement runs every 24 hours. Both scans read participating classes; changes without a webhook are not immediate. Errors preserve the last successful index. Restore a consistent database backup including WAL or rediscover and approve classes after losing the volume. A fresh index cannot reproduce missed events.
@@ -439,10 +445,16 @@ Authorization modes:
 
 - `Local`: `Auth:UseIdp=false`, login by users file;
 - `MS AD`: `Auth:UseIdp=true`, `Idp:Provider=LDAP`, login/password verified through LDAP/LDAPS bind and roles assigned from AD groups;
-- `IdP`: `Auth:UseIdp=true`, `Idp:Provider=SAML2` or `OAuth2`; IdP identifies the user, and the BFF reads MS AD groups through LDAP service bind when configured. If AD lookup is not configured, group claims from IdP are used as fallback.
+- `IdP`: `Auth:UseIdp=true`, `Idp:Provider=SAML2` or `OAuth2`. The BFF never queries LDAP for IdP sign-ins.
+
+Set the exact SAML attribute `Idp:AttributeMapping:Groups` (default `groups`) or select `Idp:OAuth2:GroupsSource` (`userInfo` or `idToken`) and set `GroupsClaim`. Only that field is read, as a string or an array of strings. OIDC needs the `openid` scope, exact `Issuer` and `JwksUrl`. The BFF verifies ID token signature, issuer, audience, expiry and nonce. In UserInfo mode, it checks matching `sub` and takes groups only from UserInfo. OAuth2 without `openid` requires `userInfo` and `UserInfoUrl`. Use Authorization Code with PKCE S256. In production include the selected provider hosts, including JWKS, in `MONITORING_UI_OUTBOUND_ALLOWED_HOSTS`.
+
+Before switching sign-in methods, save or discard other drafts listed by the UI. The server controls verification expiry. Verify again after changing the local administrator credentials or the active provider secret, including a different PAM reference with the same value. Runtime, Git and authorization settings are serialized within a single BFF process.
+
+Use the common `Idp:RoleMapping`, e.g. `{"admin":["ops","CN=Admins,OU=IT,DC=example"],"editor":["writers"],"viewer":["readers"]}`. Enter one group per line. Each full value is matched case-insensitively. All matched roles apply, highest first. Missing groups or no match: HTTP 403 without a session, including for viewers. Invalid identity: HTTP 401.
 
 Local UI users are stored in `Auth:UsersFilePath` near `UiSettings:FilePath`. First startup creates a local `admin` user with a one-time bootstrap password written to `bootstrap-admin-password.txt` next to the users file. The password is not written to stdout/stderr or Kafka log topics. Deployment initial passwords must be changed after first login or supplied through a mounted users file.
-When `Zabbix:ApiToken`, `EventBrowser:Password`, LDAP/OAuth2 secrets, or the Audit DB connection string are configured as `secret://id`, the UI/BFF resolves them through Indeed PAM/AAPM and shows the reference in the interface instead of the actual secret.
+LDAP/OAuth2 credentials can use Indeed PAM/AAPM `secret://id` references. Blank password and client secret fields preserve configured values. Authorization settings never return them. See [administrator guide](SYSTEM_ADMIN_GUIDE.en.md) for migration.
 
 Roles:
 

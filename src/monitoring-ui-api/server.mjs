@@ -42,6 +42,7 @@ import {
 import { eventRouteErrors, removeObsoleteProfileOptions, ruleClassConditions } from './public/lib/mapping-logic.js';
 import { selectMatchingRules, strategyErrors, strategyTies, strategyWarnings } from './public/lib/selection-strategies.js';
 import { hostNameFields, renderHostNamePattern } from './public/lib/host-naming.js';
+import { mappedGroups, normalizeRoleMappingPayload, oauthClaims, providerGroups, rolesFromGroups, usesOpenId } from './lib/authorization.mjs';
 
 const serviceRoot = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const repositoryRoot = resolve(serviceRoot, '../..');
@@ -55,11 +56,15 @@ const buildIdentity = {
 const environment = process.env.NODE_ENV || 'Development';
 const resolvedSecretReferences = new Map();
 let logger = createBootstrapLogger();
+if (/^(secret|aapm):\/\//i.test(process.env.DEPENDENCIES_ADMIN_TOKEN?.trim())) {
+  throw new Error('DEPENDENCIES_ADMIN_TOKEN requires a dedicated token, not a PAM reference.');
+}
 const config = await loadConfig();
 logger = createStructuredLogger(config);
 validateCmdbuildApiConfig(config);
 validateCmdbuildWebhookTargetConfig(config);
 validateRuntimeSecurityConfig(config);
+validateProvider(activeProvider(config), config.Idp);
 if (isBlank(config.Cmdbuild?.Webhooks?.TargetUrl)) {
   logger.warn('CMDBuild webhook target URL is not configured; webhook planning and apply are disabled.');
 }
@@ -71,6 +76,8 @@ const startedAt = new Date();
 const serviceCounters = new Map();
 const sessionStore = await createSessionStore('session');
 const oauthStateStore = await createSessionStore('oauth');
+const authCheckStore = await createSessionStore('auth-check');
+const runSettingsChange = createSerialExecutor();
 const runActiveRulesOperation = createSerialExecutor();
 const runWebhookMutation = createSerialExecutor();
 let cmdbuildCatalogSyncJob = createCmdbuildCatalogSyncJob();
@@ -146,7 +153,7 @@ logger.debugBasic('Service started with extended debug logging', {
 });
 
 logger.debugVerbose('Runtime configuration loaded', {
-  config
+  service: config.Service.Name, provider: activeProvider(config)
 });
 
 const server = await createApplicationServer(async (request, response) => {
@@ -158,7 +165,7 @@ const server = await createApplicationServer(async (request, response) => {
     if (statusCode >= 500) {
       logger.error('HTTP request failed', {
         method: request.method,
-        url: request.url,
+        url: requestPathname(request),
         statusCode
       }, error);
     }
@@ -657,7 +664,9 @@ async function routeApi(request, response, url, path) {
       applicationVersion,
       user: session ? publicUser(session) : null,
       csrfToken: session?.csrfToken ?? null,
-      idp: publicIdpSettings(),
+      idp: session?.roles.includes('admin') ? publicIdpSettings() : {
+        enabled: isIdpEnabled(), provider: idpProvider(), loginRoute: idpLoginRoute()
+      },
       auth: {
         useIdp: isIdpEnabled(),
         provider: idpProvider(),
@@ -674,6 +683,7 @@ async function routeApi(request, response, url, path) {
     const session = await login(payload);
     const cookie = buildSessionCookie(session.id);
     incrementCounter('auth_login_success');
+    logger.info('Login succeeded', { provider: session.authMethod });
     sendJson(response, 200, {
       authenticated: true,
       applicationVersion,
@@ -707,7 +717,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await changeOwnPassword(session, payload));
+    sendJson(response, 200, await withSettingsLock(session, () => changeOwnPassword(session, payload)));
     return;
   }
 
@@ -750,7 +760,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await resetUserPassword(payload));
+    sendJson(response, 200, await withSettingsLock(session, () => resetUserPassword(payload)));
     return;
   }
 
@@ -1141,6 +1151,19 @@ async function routeApi(request, response, url, path) {
     return;
   }
 
+  if (path === '/api/settings/idp/test' && ['POST', 'GET'].includes(request.method)) {
+    requireRole(session, response, ['admin']);
+    if (response.writableEnded) return;
+    if (request.method === 'GET') {
+      const check = await ownedAuthCheck(session, url.searchParams.get('id'));
+      sendJson(response, 200, { ...(check.result ?? { pending: true }), ...checkLifetime(check) });
+    } else {
+      const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
+      await startAuthCheck(session, payload, request, response);
+    }
+    return;
+  }
+
   if (request.method === 'PUT' && path === '/api/settings/idp') {
     requireRole(session, response, ['admin']);
     if (response.writableEnded) {
@@ -1148,7 +1171,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await saveIdpSettings(payload));
+    sendJson(response, 200, await withSettingsLock(session, () => saveIdpSettings(payload, session)));
     return;
   }
 
@@ -1179,7 +1202,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await saveRuntimeSettings(payload));
+    sendJson(response, 200, await withSettingsLock(session, () => saveRuntimeSettings(payload)));
     return;
   }
 
@@ -1200,7 +1223,7 @@ async function routeApi(request, response, url, path) {
     }
 
     const payload = await readJsonBody(request, config.Rules.MaxUploadBytes);
-    sendJson(response, 200, await saveGitSettings(payload));
+    sendJson(response, 200, await withSettingsLock(session, () => saveGitSettings(payload)));
     return;
   }
 
@@ -1257,41 +1280,17 @@ async function routeSaml(request, response, url, path) {
   }
 
   if (request.method === 'GET' && path === '/auth/saml2/login') {
-    assertSamlEnabled();
-    assertIdpProvider('saml2');
-    const saml = await createSamlClient();
-    const relayState = safeRelayState(url.searchParams.get('returnUrl') ?? '/');
-    const redirectUrl = await saml.getAuthorizeUrlAsync(relayState, request.headers.host, {});
-    sendRedirect(response, redirectUrl);
-    return;
+    return startFederatedLogin('saml2', request, response, url);
   }
 
   if (request.method === 'POST' && path === '/auth/saml2/acs') {
-    assertSamlEnabled();
-    assertIdpProvider('saml2');
     const form = await readFormBody(request, config.Auth.MaxSamlPostBytes ?? 1048576);
-    const saml = await createSamlClient();
-    const validation = await saml.validatePostResponseAsync(form);
-    if (validation.loggedOut) {
-      sendRedirect(response, '/');
-      return;
-    }
-
-    if (!validation.profile) {
-      throw httpError(401, 'saml_profile_missing', 'SAML response did not contain a user profile.');
-    }
-
-    const session = await createSamlSession(validation.profile);
-    await saveSession(session);
-    sendRedirect(response, safeRelayState(form.RelayState ?? '/'), {
-      'Set-Cookie': buildSessionCookie(session.id)
-    });
-    return;
+    return finishFederation('saml2', form, request, response);
   }
 
   if (request.method === 'GET' && path === '/auth/saml2/logout') {
     const sessionId = readCookie(request, config.Auth.SessionCookieName);
-    const session = sessionId ? await sessionStore.get(sessionId) : null;
+    const session = await getSession(request);
     if (sessionId) {
       await sessionStore.delete(sessionId);
     }
@@ -1316,55 +1315,114 @@ async function routeSaml(request, response, url, path) {
 
 async function routeOauth2(request, response, url, path) {
   if (request.method === 'GET' && path === '/auth/oauth2/login') {
-    assertOauth2Enabled();
-    const settings = resolveOauth2Settings();
-    const state = randomBytes(24).toString('hex');
-    await oauthStateStore.set(state, {
-      returnUrl: safeRelayState(url.searchParams.get('returnUrl') ?? '/'),
-      createdAt: Date.now()
-    }, oauthStateTtlMs());
-
-    await pruneOauthStates();
-    const redirectUrl = new URL(settings.authorizationUrl);
-    redirectUrl.searchParams.set('response_type', 'code');
-    redirectUrl.searchParams.set('client_id', settings.clientId);
-    redirectUrl.searchParams.set('redirect_uri', settings.redirectUri);
-    redirectUrl.searchParams.set('scope', settings.scopes);
-    redirectUrl.searchParams.set('state', state);
-    sendRedirect(response, redirectUrl.toString());
-    return;
+    return startFederatedLogin('oauth2', request, response, url);
   }
-
   if (request.method === 'GET' && path === '/auth/oauth2/callback') {
-    assertOauth2Enabled();
-    const state = url.searchParams.get('state') ?? '';
-    const code = url.searchParams.get('code') ?? '';
-    const error = url.searchParams.get('error') ?? '';
-    const stateRecord = await oauthStateStore.get(state);
-    await oauthStateStore.delete(state);
+    return finishFederation('oauth2', Object.fromEntries(url.searchParams), request, response);
+  }
+  sendJson(response, 404, { error: 'not_found', path });
+}
 
-    if (!isBlank(error)) {
-      throw httpError(401, 'oauth2_error', url.searchParams.get('error_description') || error);
+async function startFederatedLogin(method, request, response, url) {
+  if (activeProvider(config) !== method) {
+    throw httpError(409, 'idp_provider_mismatch', 'This sign-in method is not active.');
+  }
+  const returnUrl = safeRelayState(url.searchParams.get('returnUrl'));
+  const { redirectUrl, cookie } = await beginFederation(method, config.Idp, request, returnUrl);
+  sendRedirect(response, redirectUrl, { 'Set-Cookie': cookie });
+}
+
+// node-saml creates a new client on ACS. Keep its request ID in the one-use login state.
+function samlRequestCache(flow) {
+  return {
+    async saveAsync(key, value) {
+      flow.samlRequest = { key, value };
+      return { value, createdAt: Date.now() };
+    },
+    async getAsync(key) {
+      return flow.samlRequest?.key === key ? flow.samlRequest.value : null;
+    },
+    async removeAsync(key) {
+      if (flow.samlRequest?.key !== key) return null;
+      delete flow.samlRequest;
+      return key;
     }
+  };
+}
 
-    if (!stateRecord || isBlank(code)) {
-      throw httpError(401, 'oauth2_state_invalid', 'OAuth2 state or code is invalid.');
+async function beginFederation(method, idp, request, returnUrl, checkId) {
+  const state = randomBytes(24).toString('hex');
+  const flow = { method, checkId, returnUrl, base: authRevision(), browser: newCsrfToken() };
+  let redirectUrl;
+  if (method === 'saml2') {
+    const saml = await createSamlClient(idp, samlRequestCache(flow));
+    redirectUrl = await saml.getAuthorizeUrlAsync(state, request.headers.host, {});
+  } else {
+    const settings = normalizeOauth2SettingsPayload({}, idp.OAuth2);
+    flow.verifier = newCsrfToken();
+    flow.nonce = newCsrfToken();
+    const url = new URL(settings.authorizationUrl);
+    const params = {
+      response_type: 'code', client_id: settings.clientId, redirect_uri: settings.redirectUri,
+      scope: settings.scopes, state, code_challenge_method: 'S256',
+      code_challenge: createHash('sha256').update(flow.verifier).digest('base64url')
+    };
+    if (usesOpenId(settings)) params.nonce = flow.nonce;
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    redirectUrl = url.href;
+  }
+  const ttl = oauthStateTtlMs();
+  await oauthStateStore.set(state, flow, ttl);
+  const secure = secureCookieSuffix();
+  const sameSite = method === 'saml2' && secure ? 'None' : 'Lax';
+  const cookie = 'c2m-auth-' + state + '=' + flow.browser + '; HttpOnly; Path=/auth/; SameSite='
+    + sameSite + '; Max-Age=' + Math.ceil(ttl / 1000) + secure;
+  return { redirectUrl, cookie };
+}
+
+async function finishFederation(method, form, request, response) {
+  const state = method === 'saml2' ? form.RelayState : form.state;
+  const flow = /^[a-f0-9]{48}$/.test(state) && await oauthStateStore.take(state);
+  if (!flow || flow.method !== method || flow.base !== authRevision() ||
+      flow.browser !== readCookie(request, 'c2m-auth-' + state)) throw invalidIdentity();
+  const check = flow.checkId && await authCheckStore.get(flow.checkId);
+  if (flow.checkId ? !check?.idp || check.base !== flow.base || check.expires <= Date.now()
+                   : activeProvider(config) !== method) throw invalidIdentity();
+  const idp = check ? check.idp : config.Idp;
+  let identity, profile;
+  try {
+    if (method === 'saml2') {
+      const saml = await createSamlClient(idp, samlRequestCache(flow));
+      const validation = await saml.validatePostResponseAsync(form);
+      profile = validation.profile;
+      const issuer = saml.options.idpIssuer;
+      if (!profile || validation.loggedOut || (issuer && profile.issuer !== issuer)) throw invalidIdentity();
+      identity = samlIdentityFromProfile(profile, idp);
+    } else {
+      if (form.error || isBlank(form.code)) throw invalidIdentity();
+      const settings = normalizeOauth2SettingsPayload({}, idp.OAuth2);
+      const tokens = await exchangeOauth2Code(form.code, settings, flow.verifier);
+      identity = oauthIdentity(await oauthClaims(settings, tokens, flow.nonce), settings);
     }
-
-    const tokenSet = await exchangeOauth2Code(code);
-    const claims = await readOauth2UserInfo(tokenSet);
-    const session = await createOauth2Session(claims, tokenSet);
-    await saveSession(session);
-    sendRedirect(response, stateRecord.returnUrl, {
-      'Set-Cookie': buildSessionCookie(session.id)
-    });
-    return;
+    if (typeof identity.login !== 'string' || isBlank(identity.login) || authRevision() !== flow.base) throw invalidIdentity();
+  } catch {
+    if (check) await completeAuthCheck(check, { error: 'identity_invalid', roles: [], groups: [] });
+    throw invalidIdentity();
   }
 
-  sendJson(response, 404, {
-    error: 'not_found',
-    path
-  });
+  const result = externalAccess(method, identity, idp);
+  const expired = 'c2m-auth-' + state + '=; Path=/auth/; Max-Age=0; HttpOnly' + secureCookieSuffix();
+  if (check) {
+    await completeAuthCheck(check, result);
+    sendText(response, 200, 'Проверка завершена. Вернитесь к настройкам авторизации.',
+      'text/plain; charset=utf-8', { 'Set-Cookie': expired });
+    return;
+  }
+  const session = externalSession(method, identity, result.roles, profile);
+  await saveSession(session);
+  incrementCounter('auth_login_success');
+  logger.info('Login succeeded', { provider: method, roleCount: session.roles.length });
+  sendRedirect(response, flow.returnUrl, { 'Set-Cookie': [expired, buildSessionCookie(session.id)] });
 }
 
 async function loadConfig() {
@@ -1416,9 +1474,21 @@ function safeBuildIdentityValue(value, fallback) {
   return normalized && normalized.length <= 128 ? normalized : fallback;
 }
 
-async function resolveSecretReferences(target, serviceName) {
+async function resolveSecretReferences(target, serviceName, destination = resolvedSecretReferences) {
   const references = [];
   collectSecretReferences(target, [], references);
+  const active = activeProvider(target);
+  for (let i = references.length - 1; i >= 0; i--) {
+    const [root, section] = references[i].path;
+    if (root !== 'Idp') continue;
+    const provider = section === 'OAuth2' ? 'oauth2' : section === 'Ldap' ? 'ldap' : 'saml2';
+    if (provider !== active) {
+      references.splice(i, 1);
+    } else if (!['Idp.Ldap.BindPassword', 'Idp.OAuth2.ClientSecret', 'Idp.SpPrivateKey',
+      'Idp.SpCertificate', 'Idp.IdpX509Certificate'].includes(references[i].path.join('.'))) {
+      throw new Error('Secret references are only supported in provider credential fields.');
+    }
+  }
   if (references.length === 0) {
     return;
   }
@@ -1431,7 +1501,7 @@ async function resolveSecretReferences(target, serviceName) {
   for (const reference of references) {
     const secret = await readIndeedPamAapmSecret(target, serviceName, reference.secretId);
     setPath(target, reference.path, secret);
-    resolvedSecretReferences.set(reference.path.join('.'), reference.originalValue);
+    destination.set(reference.path.join('.'), reference.originalValue);
   }
 }
 
@@ -1689,6 +1759,7 @@ function applyEnvOverrides(target) {
     SAML2_ACS_URL: ['Idp', 'AcsUrl'],
     SAML2_SP_CERT_PATH: ['Idp', 'SpCertificatePath'],
     SAML2_SP_PRIVATE_KEY_PATH: ['Idp', 'SpPrivateKeyPath'],
+    SAML2_GROUPS_ATTRIBUTE: ['Idp', 'AttributeMapping', 'Groups'],
     OAUTH2_AUTHORIZATION_URL: ['Idp', 'OAuth2', 'AuthorizationUrl'],
     OAUTH2_TOKEN_URL: ['Idp', 'OAuth2', 'TokenUrl'],
     OAUTH2_USERINFO_URL: ['Idp', 'OAuth2', 'UserInfoUrl'],
@@ -1700,6 +1771,9 @@ function applyEnvOverrides(target) {
     OAUTH2_EMAIL_CLAIM: ['Idp', 'OAuth2', 'EmailClaim'],
     OAUTH2_DISPLAY_NAME_CLAIM: ['Idp', 'OAuth2', 'DisplayNameClaim'],
     OAUTH2_GROUPS_CLAIM: ['Idp', 'OAuth2', 'GroupsClaim'],
+    OAUTH2_GROUPS_SOURCE: ['Idp', 'OAuth2', 'GroupsSource'],
+    OAUTH2_ISSUER: ['Idp', 'OAuth2', 'Issuer'],
+    OAUTH2_JWKS_URL: ['Idp', 'OAuth2', 'JwksUrl'],
     LDAP_PROTOCOL: ['Idp', 'Ldap', 'Protocol'],
     LDAP_HOST: ['Idp', 'Ldap', 'Host'],
     LDAP_PORT: ['Idp', 'Ldap', 'Port'],
@@ -1788,6 +1862,17 @@ function applyEnvOverrides(target) {
       continue;
     }
 
+    if (envName === 'MONITORING_UI_USE_IDP') {
+      const mode = process.env[envName].trim().toLowerCase();
+      if (!mode) continue;
+      if (!['true', 'false'].includes(mode)) throw new Error('MONITORING_UI_USE_IDP must be true or false.');
+      target.Idp.Enabled = target.Auth.UseIdp = mode === 'true';
+      continue;
+    }
+    if (path[0] === 'Idp' && !['LDAP_PORT', 'LDAP_TLS_REJECT_UNAUTHORIZED'].includes(envName)) {
+      if (!isBlank(process.env[envName])) setPath(target, path, process.env[envName]);
+      continue;
+    }
     setPath(target, path, parseEnvValue(process.env[envName]));
   }
 
@@ -1978,13 +2063,17 @@ function isCmdbuildRestV4BaseUrl(value) {
 
 function validateRuntimeSecurityConfig(target) {
   const outboundAllowedHosts = target.Security?.OutboundAllowedHosts ?? [];
+  const provider = activeProvider(target);
+  const oauth = provider === 'oauth2' ? normalizeOauth2SettingsPayload({}, target.Idp.OAuth2) : null;
   for (const [name, url, tls] of [
     ['CMDBuild', target.Cmdbuild?.BaseUrl, target.Cmdbuild?.Tls],
     ['Zabbix', target.Zabbix?.ApiEndpoint, target.Zabbix?.Tls],
-    ['OAuth2 authorization', target.Idp?.OAuth2?.AuthorizationUrl],
-    ['OAuth2 token', target.Idp?.OAuth2?.TokenUrl],
-    ['OAuth2 userinfo', target.Idp?.OAuth2?.UserInfoUrl],
-    ['SAML metadata', target.Idp?.MetadataUrl],
+    ['OAuth2 authorization', oauth?.authorizationUrl],
+    ['OAuth2 token', oauth?.tokenUrl],
+    ['OAuth2 userinfo', oauth?.groupsSource === 'userInfo' ? oauth.userInfoUrl : ''],
+    ['OIDC JWKS', oauth && usesOpenId(oauth) ? oauth.jwksUrl : ''],
+    ['SAML metadata', provider === 'saml2' ? target.Idp.MetadataUrl : ''],
+    ['SAML SSO', provider === 'saml2' ? target.Idp.SsoUrl : ''],
     ['PAM', target.Secrets?.IndeedPamAapm?.BaseUrl]
   ]) {
     assertOutboundEndpoint(url, { name, environment, allowedHosts: outboundAllowedHosts });
@@ -2139,6 +2228,11 @@ async function createSessionStore(kind) {
 function memoryStore(prefix) {
   const values = new Map();
   return {
+    async take(id) {
+      const value = this.get(id);
+      values.delete(`${prefix}${id}`);
+      return value;
+    },
     async get(id) {
       const item = values.get(`${prefix}${id}`);
       if (!item) {
@@ -2153,6 +2247,10 @@ function memoryStore(prefix) {
       return { ...item.value };
     },
     async set(id, value, ttlMs = sessionTtlMs()) {
+      if (prefix.endsWith(':oauth:') || prefix.endsWith(':auth-check:')) {
+        const now = Date.now();
+        for (const [key, item] of values) if (item.expiresAt <= now) values.delete(key);
+      }
       values.set(`${prefix}${id}`, {
         value: { ...value, id },
         expiresAt: Date.now() + ttlMs
@@ -2180,6 +2278,10 @@ function memoryStore(prefix) {
 
 function redisStore(prefix, options, encryptionKey) {
   return {
+    async take(id) {
+      const payload = await redisCommand(options, ['GETDEL', `${prefix}${id}`]);
+      return payload ? decryptStoredValue(payload, encryptionKey) : null;
+    },
     async get(id) {
       const payload = await redisCommand(options, ['GET', `${prefix}${id}`]);
       return payload ? decryptStoredValue(payload, encryptionKey) : null;
@@ -2438,16 +2540,23 @@ async function ensureRuntimeDirectories() {
 }
 
 async function login(payload) {
-  if (isIdpEnabled()) {
-    if (idpProvider() === 'ldap') {
-      const session = await loginWithLdap(payload);
-      await saveSession(session);
-      return session;
-    }
-
-    throw httpError(409, 'idp_enabled', `Use ${idpLoginRoute()} when IdP mode is enabled.`);
+  const revision = authRevision();
+  let session;
+  if (!isIdpEnabled()) {
+    session = await authenticateLocal(payload);
+  } else if (idpProvider() === 'ldap') {
+    const idp = config.Idp;
+    const identity = await verifyLdap(payload, idp);
+    session = externalSession('ldap', identity, externalAccess('ldap', identity, idp).roles);
+  } else {
+    throw httpError(409, 'idp_enabled', 'Use ' + idpLoginRoute() + ' when IdP mode is enabled.');
   }
+  if (revision !== authRevision()) throw invalidIdentity();
+  await saveSession(session);
+  return session;
+}
 
+async function verifyLocalCredentials(payload) {
   const username = String(payload?.username ?? '').trim();
   const password = String(payload?.password ?? '');
   if (isBlank(username) || isBlank(password)) {
@@ -2460,11 +2569,17 @@ async function login(payload) {
     throw httpError(401, 'invalid_local_credentials', 'Invalid username or password.');
   }
 
+  return user;
+}
+
+async function authenticateLocal(payload) {
+  const user = await verifyLocalCredentials(payload);
   const role = normalizeRoleKey(user.role);
 
   const session = {
     id: randomUUID(),
     authMethod: 'local',
+    authRevision: authRevision(),
     localUsername: user.username,
     createdAt: new Date().toISOString(),
     lastSeenAt: new Date().toISOString(),
@@ -2481,7 +2596,6 @@ async function login(payload) {
     zabbix: buildLocalZabbixSessionCredentials()
   };
 
-  await saveSession(session);
   return session;
 }
 
@@ -6165,16 +6279,26 @@ function auditRuleMatches(rule = {}, source = {}, emptyMatches = true) {
 
 function profileHostNames(rules, source, profile, model) {
   const readNameField = field => equalsIgnoreCase(field, 'Code') ? source.code : readSourceField(source, field);
-  const host = profile.hostNaming ? renderHostNamePattern(profile.hostNaming.host, readNameField) : stringOrDefault(
-    profile.hostNameTemplate ? renderSimple(profile.hostNameTemplate, model) : '',
-    normalizeHostName(rules, source.className, source.code || source.entityId || source.id || 'unknown', source)
-  );
-  const visibleName = profile.hostNaming
-    ? profile.hostNaming.name == null ? host : renderHostNamePattern(profile.hostNaming.name, readNameField)
-    : stringOrDefault(
-    profile.visibleNameTemplate ? renderSimple(profile.visibleNameTemplate, { ...model, Host: host }) : '',
-    `${source.className} ${source.code || source.entityId || source.id || ''}`.trim()
-  );
+  if (profile.hostNaming) {
+    const host = renderHostNamePattern(profile.hostNaming.host, readNameField);
+    const visibleName = profile.hostNaming.name == null ? host : renderHostNamePattern(profile.hostNaming.name, readNameField);
+    return { host, visibleName };
+  }
+  let raw;
+  if (!isBlank(profile.hostNameTemplate)) {
+    raw = renderSimple(profile.hostNameTemplate, model);
+  } else {
+    const settings = rules.normalization?.hostName ?? {};
+    const input = (settings.inputPriority ?? []).map(readNameField).find(value => !isBlank(value));
+    raw = isBlank(input) ? renderSimple(settings.fallbackTemplate ?? '', model)
+      : renderSimple(settings.prefixTemplate ?? '', model) + input;
+  }
+  const host = normalizeRenderedHostName(rules, raw, source);
+  const template = !isBlank(profile.visibleNameTemplate)
+    ? profile.visibleNameTemplate : rules.normalization?.visibleName?.template;
+  const visibleName = !isBlank(template)
+    ? renderSimple(template, { ...model, Host: host })
+    : `${model.ClassName} ${source.code ?? model.EntityId ?? ''}`.trim();
   return { host, visibleName };
 }
 
@@ -6209,9 +6333,7 @@ function buildQuickAuditExpectation({ rules, card, source, profile, profileName,
 
 function quickAuditTemplateModel(rules, source, profileName, firstInterface = {}) {
   const className = source.className || source.entityType || 'unknown';
-  const hostInput = source.code || source.id || source.entityId || 'unknown';
-  const host = normalizeHostName(rules, className, hostInput, source);
-  return {
+  const model = {
     ClassName: className,
     EntityId: source.entityId || source.id,
     Code: source.code,
@@ -6222,11 +6344,12 @@ function quickAuditTemplateModel(rules, source, profileName, firstInterface = {}
     EventType: source.eventType,
     HostProfileName: profileName,
     OutputProfileName: source.outputProfile ?? profileName,
-    Host: host,
+    Host: '',
     VisibleName: `${className} ${source.code || source.id || source.entityId || ''}`.trim(),
     Interface: firstInterface,
     Fields: source
   };
+  return model;
 }
 
 function selectProfileInterfaces(rules, profile = {}, source) {
@@ -6983,54 +7106,161 @@ async function cmdbuildRequest(baseUrl, path, credentials, options = {}) {
   }
 }
 
-async function saveIdpSettings(payload) {
+// Serialize read-modify-write across all sections sharing ui-settings.json, and
+// password changes that could invalidate a pending switch to local sign-in.
+function withSettingsLock(session, change) {
+  return runSettingsChange(() => {
+    if (session.authRevision !== authRevision()) throw invalidIdentity();
+    return change();
+  });
+}
+
+function localProof(user) {
+  return createHash('sha256').update(JSON.stringify([
+    user.username, user.role, user.password, user.mustChangePassword, user.updatedAt
+  ])).digest('hex');
+}
+
+function authRevision(target = config) {
+  return createHash('sha256').update(JSON.stringify([activeProvider(target), target.Idp])).digest('hex');
+}
+
+async function authDraft(payload) {
+  if (!isPlainObject(payload) || typeof payload.enabled !== 'boolean') {
+    throw httpError(400, 'invalid_auth_settings', 'Select the authentication mode.');
+  }
   const persisted = await readPersistedUiSettings();
-  const provider = normalizeIdpProvider(payload?.provider ?? configValue(config.Idp, 'Provider') ?? 'SAML2');
-  const safePayload = {
-    idp: {
-      provider,
-      enabled: Boolean(payload?.enabled),
-      metadataUrl: payload?.metadataUrl ?? '',
-      entityId: payload?.entityId ?? '',
-      ssoUrl: payload?.ssoUrl ?? '',
-      sloUrl: payload?.sloUrl ?? '',
-      sloCallbackUrl: payload?.sloCallbackUrl ?? configValue(config.Idp, 'SloCallbackUrl'),
-      idpX509Certificate: secretSetting(payload?.idpX509Certificate, 'IdpX509Certificate'),
-      spEntityId: payload?.spEntityId ?? configValue(config.Idp, 'SpEntityId'),
-      acsUrl: payload?.acsUrl ?? configValue(config.Idp, 'AcsUrl'),
-      spCertificate: secretSetting(payload?.spCertificate, 'SpCertificate'),
-      spPrivateKey: secretSetting(payload?.spPrivateKey, 'SpPrivateKey'),
-      nameIdFormat: payload?.nameIdFormat ?? configValue(config.Idp, 'NameIdFormat'),
-      authnRequestBinding: payload?.authnRequestBinding ?? configValue(config.Idp, 'AuthnRequestBinding'),
-      requireSignedAssertions: payload?.requireSignedAssertions ?? true,
-      requireSignedResponses: payload?.requireSignedResponses ?? false,
-      requireEncryptedAssertions: payload?.requireEncryptedAssertions ?? false,
-      clockSkewSeconds: Number(payload?.clockSkewSeconds ?? configValue(config.Idp, 'ClockSkewSeconds') ?? 120),
-      attributeMapping: payload?.attributeMapping ?? config.Idp.AttributeMapping,
-      roleMapping: normalizeRoleMappingPayload(payload?.roleMapping ?? config.Idp.RoleMapping),
-      oauth2: normalizeOauth2SettingsPayload(payload?.oauth2),
-      ldap: normalizeLdapSettingsPayload(payload?.ldap),
-      savedAt: new Date().toISOString()
+  if (payload.enabled && !['ldap', 'saml2', 'oauth2', 'oidc'].includes(String(payload.provider ?? '').toLowerCase())) {
+    throw httpError(400, 'invalid_auth_settings', 'Select LDAP, SAML2 or OAuth2/OIDC.');
+  }
+  const provider = normalizeIdpProvider(payload.provider ?? config.Idp.Provider);
+  const saved = { ...persisted.idp, enabled: payload.enabled, provider };
+  if (payload.enabled) {
+    saved.roleMapping = normalizeRoleMappingPayload(payload.roleMapping ?? config.Idp.RoleMapping);
+    if (provider === 'saml2') {
+      for (const key of ['metadataUrl', 'entityId', 'ssoUrl', 'sloUrl', 'sloCallbackUrl', 'spEntityId',
+        'acsUrl', 'nameIdFormat', 'authnRequestBinding', 'requireSignedAssertions', 'requireSignedResponses',
+        'requireEncryptedAssertions', 'clockSkewSeconds']) {
+        if (payload[key] !== undefined) saved[key] = payload[key];
+      }
+      for (const key of ['idpX509Certificate', 'spCertificate', 'spPrivateKey']) {
+        if (!isBlank(payload[key])) saved[key] = payload[key];
+      }
+      saved.attributeMapping = {
+        ...config.Idp.AttributeMapping, ...payload.attributeMapping,
+        Groups: payload.attributeMapping?.Groups ?? payload.attributeMapping?.groups ?? config.Idp.AttributeMapping?.Groups ?? 'groups'
+      };
+    } else if (provider === 'oauth2') {
+      saved.oauth2 = normalizeOauth2SettingsPayload(payload.oauth2);
+      // A blank password preserves the configured source, not a copy of its resolved value.
+      if (isBlank(payload.oauth2?.clientSecret)) saved.oauth2.clientSecret = persisted.idp?.oauth2?.clientSecret ?? '';
+    } else {
+      saved.ldap = normalizeLdapSettingsPayload(payload.ldap);
+      if (isBlank(payload.ldap?.bindPassword)) saved.ldap.bindPassword = persisted.idp?.ldap?.bindPassword ?? '';
     }
-  };
+  }
+  const target = structuredClone(config);
+  for (const [path, reference] of resolvedSecretReferences) {
+    if (path.startsWith('Idp.')) setPath(target, path.split('.'), reference);
+  }
+  applyIdpSettings(target, saved);
+  validateRuntimeSecurityConfig(target);
+  const effective = structuredClone(target);
+  applyEnvOverrides(effective);
+  const sourceRevision = authRevision(target);
+  if (authRevision(effective) !== sourceRevision) {
+    throw httpError(409, 'auth_managed_by_environment', 'Deployment settings override this change.');
+  }
+  const references = new Map();
+  try {
+    await resolveSecretReferences(target, 'monitoring-ui-api', references);
+  } catch {
+    throw httpError(400, 'auth_secret_unavailable', 'Cannot resolve the active provider credentials.');
+  }
+  const method = activeProvider(target);
+  validateProvider(method, target.Idp);
+  // Verify both the configured reference and its resolved value.
+  const revision = createHash('sha256').update(sourceRevision).update(authRevision(target)).digest('hex');
+  return { saved, target, method, revision, references };
+}
 
-  const nextConfig = structuredClone(config);
-  applyIdpSettings(nextConfig, safePayload.idp);
-  validateRuntimeSecurityConfig(nextConfig);
+function validateProvider(method, idp) {
+  const invalid = field => { throw httpError(400, 'invalid_auth_settings', 'Check ' + field + '.'); };
+  if (method === 'local') return;
+  if (method === 'saml2') {
+    if (isBlank(idp.MetadataUrl) && (isBlank(idp.SsoUrl) || isBlank(idp.IdpX509Certificate) && isBlank(idp.IdpX509CertificatePath))) {
+      invalid('SAML metadata or SSO URL and signing certificate');
+    }
+    if (isBlank(idp.AttributeMapping?.Groups)) invalid('SAML groups attribute');
+    if (idp.RequireSignedAssertions !== true && idp.RequireSignedResponses !== true) invalid('SAML signature');
+    if (!Number.isFinite(idp.ClockSkewSeconds) || idp.ClockSkewSeconds < 0) invalid('SAML clock skew');
+  }
+  if (method === 'ldap') {
+    const ldap = normalizeLdapSettingsPayload({}, idp.Ldap);
+    if (isBlank(ldap.baseDn) && isBlank(ldap.userSearchBase)) invalid('LDAP base DN');
+    if (isBlank(ldap.userDnTemplate) && (isBlank(ldap.bindDn) || isBlank(ldap.bindPassword))) invalid('LDAP bind');
+    if (isBlank(ldap.host) || !/^[\w.-]+$/.test(ldap.host) || !Number.isInteger(ldap.port)
+        || ldap.port < 1 || ldap.port > 65535) invalid('LDAP host or port');
+    if (environment === 'Production' && (!normalizeAllowedOutboundHosts(config.Security?.OutboundAllowedHosts ?? []).includes(ldap.host.toLowerCase())
+        || ldap.tlsRejectUnauthorized === false)) invalid('LDAP allowed host or certificate verification');
+    return;
+  }
+  if (method !== 'oauth2') return;
+  const settings = normalizeOauth2SettingsPayload({}, idp.OAuth2);
+  if (typeof settings.scopes !== 'string') invalid('Scopes');
+  if (!['userInfo', 'idToken'].includes(settings.groupsSource)) invalid('GroupsSource');
+  for (const field of ['authorizationUrl', 'tokenUrl', 'clientId', 'redirectUri', 'groupsClaim']) {
+    if (typeof settings[field] !== 'string' || isBlank(settings[field])) invalid(field);
+  }
+  if (settings.groupsSource === 'userInfo' && isBlank(settings.userInfoUrl)) invalid('UserInfo URL');
+  if (usesOpenId(settings)) {
+    if (!settings.scopes.split(/\s+/).includes('openid')) invalid('openid scope');
+    if (!URL.canParse(settings.issuer) || !/^https?:\/\//i.test(settings.issuer) ||
+        /[?#]/.test(settings.issuer) || new URL(settings.issuer).username || new URL(settings.issuer).password ||
+        (environment === 'Production' && new URL(settings.issuer).protocol !== 'https:')) invalid('Issuer');
+    if (isBlank(settings.jwksUrl)) invalid('JWKS URL');
+  }
+}
 
-  Object.assign(persisted, safePayload);
+async function ownedAuthCheck(session, id) {
+  const check = typeof id === 'string' && await authCheckStore.get(id);
+  if (!check || check.owner !== session.id || check.base !== authRevision() || check.expires <= Date.now()) {
+    throw httpError(409, 'auth_check_required', 'Verify administrator access for the current settings.');
+  }
+  return check;
+}
+
+async function saveIdpSettings(payload, session) {
+  const draft = await authDraft(payload);
+  if (draft.method === 'local' && !isIdpEnabled()) return publicIdpSettings();
+  const check = await ownedAuthCheck(session, payload.checkId);
+  if (!check.result?.roles?.includes('admin') || check.revision !== draft.revision) {
+    throw httpError(403, 'auth_admin_required', 'Verify administrator access for these settings.');
+  }
+  if (draft.method === 'local') {
+    const { users } = await readUsersStore();
+    const current = users.find(user => user.username === check.result.login);
+    if (!current || current.role !== 'admin' || localProof(current) !== check.localProof) {
+      await authCheckStore.delete(payload.checkId);
+      throw httpError(409, 'auth_check_required', 'Local administrator changed. Verify access again.');
+    }
+  }
+  await authCheckStore.delete(payload.checkId);
+  const persisted = await readPersistedUiSettings();
+  draft.saved.authRevision = randomUUID();
+  draft.saved.savedAt = new Date().toISOString();
+  persisted.idp = draft.saved;
   await writePersistedUiSettings(persisted);
-  clearResolvedSecretReferences([
-    'Idp.IdpX509Certificate',
-    'Idp.SpCertificate',
-    'Idp.SpPrivateKey',
-    'Idp.OAuth2.ClientSecret',
-    'Idp.Ldap.BindPassword'
-  ]);
-  applyIdpSettings(config, safePayload.idp);
-  await resolveSecretReferences(config, 'monitoring-ui-api');
-
-  return publicIdpSettings();
+  config.Idp = draft.target.Idp;
+  config.Idp.AuthRevision = draft.saved.authRevision;
+  config.Auth.UseIdp = draft.saved.enabled;
+  for (const key of resolvedSecretReferences.keys()) {
+    if (key.startsWith('Idp.')) resolvedSecretReferences.delete(key);
+  }
+  for (const [key, value] of draft.references) resolvedSecretReferences.set(key, value);
+  samlMetadataCache = null;
+  logger.info('Authorization settings applied', { provider: draft.method });
+  return { ...publicIdpSettings(), signInRequired: true };
 }
 
 function applyIdpSettings(targetConfig, idp = {}) {
@@ -7043,6 +7273,7 @@ function applyIdpSettings(targetConfig, idp = {}) {
     ...current,
     Provider: provider === 'oauth2' ? 'OAuth2' : provider === 'ldap' ? 'LDAP' : 'SAML2',
     Enabled: Boolean(idp.enabled ?? idp.Enabled),
+    AuthRevision: idp.authRevision ?? current.AuthRevision ?? '',
     MetadataUrl: idp.metadataUrl ?? idp.MetadataUrl ?? current.MetadataUrl ?? current.metadataUrl ?? '',
     EntityId: idp.entityId ?? idp.EntityId ?? current.EntityId ?? current.entityId ?? '',
     SsoUrl: idp.ssoUrl ?? idp.SsoUrl ?? current.SsoUrl ?? current.ssoUrl ?? '',
@@ -7072,6 +7303,9 @@ function applyIdpSettings(targetConfig, idp = {}) {
       LoginClaim: oauth2.loginClaim,
       EmailClaim: oauth2.emailClaim,
       DisplayNameClaim: oauth2.displayNameClaim,
+      Issuer: oauth2.issuer,
+      JwksUrl: oauth2.jwksUrl,
+      GroupsSource: oauth2.groupsSource,
       GroupsClaim: oauth2.groupsClaim
     },
     Ldap: {
@@ -7103,6 +7337,9 @@ function normalizeOauth2SettingsPayload(payload = {}, existingSettings = null) {
     authorizationUrl: payload.authorizationUrl ?? existing.AuthorizationUrl ?? existing.authorizationUrl ?? '',
     tokenUrl: payload.tokenUrl ?? existing.TokenUrl ?? existing.tokenUrl ?? '',
     userInfoUrl: payload.userInfoUrl ?? existing.UserInfoUrl ?? existing.userInfoUrl ?? '',
+    groupsSource: payload.groupsSource ?? existing.GroupsSource ?? existing.groupsSource ?? 'userInfo',
+    issuer: payload.issuer ?? existing.Issuer ?? existing.issuer ?? '',
+    jwksUrl: payload.jwksUrl ?? existing.JwksUrl ?? existing.jwksUrl ?? '',
     clientId: payload.clientId ?? existing.ClientId ?? existing.clientId ?? '',
     clientSecret: isBlank(payload.clientSecret)
       ? existing.ClientSecret ?? existing.clientSecret ?? ''
@@ -7140,7 +7377,7 @@ function normalizeLdapSettingsPayload(payload = {}, existingSettings = null) {
     emailAttribute: payload.emailAttribute ?? existing.EmailAttribute ?? existing.emailAttribute ?? 'mail',
     displayNameAttribute: payload.displayNameAttribute ?? existing.DisplayNameAttribute ?? existing.displayNameAttribute ?? 'displayName',
     groupsAttribute: payload.groupsAttribute ?? existing.GroupsAttribute ?? existing.groupsAttribute ?? 'memberOf',
-    tlsRejectUnauthorized: payload.tlsRejectUnauthorized !== false
+    tlsRejectUnauthorized: payload.tlsRejectUnauthorized ?? existing.TlsRejectUnauthorized ?? existing.tlsRejectUnauthorized ?? true
   };
 }
 
@@ -7578,130 +7815,84 @@ async function writePersistedUiSettings(settings) {
   }
 }
 
-async function createSamlSession(profile) {
-  const identity = await enrichIdentityWithLdapGroups(samlIdentityFromProfile(profile));
-  const roles = rolesFromSamlGroups(identity.groups);
+function invalidIdentity() {
+  return httpError(401, 'identity_invalid', 'Could not verify the external identity.');
+}
+
+async function verifyLdap(payload, idp) {
+  const username = String(payload.username ?? '').trim();
+  const password = String(payload.password ?? '');
+  if (!username || !password) throw invalidIdentity();
+  try {
+    return await authenticateLdapUser(username, password, resolveLdapSettings(idp));
+  } catch {
+    throw invalidIdentity();
+  }
+}
+
+function externalAccess(method, identity, idp) {
+  const source = method === 'ldap' ? 'LDAP' : method === 'saml2'
+    ? 'SAML: ' + idp.AttributeMapping.Groups
+    : (idp.OAuth2.GroupsSource === 'idToken' ? 'ID token: ' : 'UserInfo: ') + idp.OAuth2.GroupsClaim;
+  const { login, groups } = identity;
+  return { source, login, groups, roles: rolesFromGroups(groups, idp.RoleMapping) };
+}
+
+function externalSession(method, identity, roles, profile) {
+  if (!roles.length) {
+    incrementCounter('auth_login_denied');
+    logger.warn('No role mapped for external login', { provider: method, groupCount: identity.groups.length });
+    throw httpError(403, 'role_not_mapped', 'No group is mapped to an application role.');
+  }
+  const now = new Date().toISOString();
   const session = {
-    id: randomUUID(),
-    authMethod: 'saml2',
-    createdAt: new Date().toISOString(),
-    lastSeenAt: new Date().toISOString(),
-    csrfToken: newCsrfToken(),
-    roles,
-    identity,
-    saml: {
-      issuer: profile.issuer,
-      nameID: profile.nameID,
-      nameIDFormat: profile.nameIDFormat,
-      sessionIndex: profile.sessionIndex,
-      profile
-    },
+    id: randomUUID(), authMethod: method, authRevision: authRevision(), identity, roles,
+    createdAt: now, lastSeenAt: now, csrfToken: newCsrfToken(),
     cmdbuild: buildLocalCmdbuildSessionCredentials(),
     zabbix: buildLocalZabbixSessionCredentials()
   };
-
+  if (profile) {
+    const { issuer, nameID, nameIDFormat, sessionIndex, nameQualifier, spNameQualifier } = profile;
+    session.saml = { profile: { issuer, nameID, nameIDFormat, sessionIndex, nameQualifier, spNameQualifier } };
+  }
   return session;
 }
 
-async function createOauth2Session(claims, tokenSet) {
-  const settings = resolveOauth2Settings();
-  const identity = {
-    login: firstClaimValue(claims, [settings.loginClaim, 'preferred_username', 'upn', 'email', 'sub']) ?? '',
-    email: firstClaimValue(claims, [settings.emailClaim, 'email', 'mail']) ?? '',
-    displayName: firstClaimValue(claims, [settings.displayNameClaim, 'name', 'displayName', 'cn']) ?? '',
-    groups: normalizeStringArray(firstClaimRawValue(claims, [settings.groupsClaim, 'groups', 'roles', 'memberOf']))
-  };
-  identity.displayName ||= identity.login;
-  const identityWithGroups = await enrichIdentityWithLdapGroups(identity);
-
-  return {
-    id: randomUUID(),
-    authMethod: 'oauth2',
-    createdAt: new Date().toISOString(),
-    lastSeenAt: new Date().toISOString(),
-    csrfToken: newCsrfToken(),
-    roles: rolesFromSamlGroups(identityWithGroups.groups),
-    identity: identityWithGroups,
-    oauth2: {
-      accessToken: tokenSet.access_token ?? '',
-      refreshToken: tokenSet.refresh_token ?? '',
-      tokenType: tokenSet.token_type ?? 'Bearer',
-      expiresAt: tokenSet.expires_in ? new Date(Date.now() + Number(tokenSet.expires_in) * 1000).toISOString() : ''
-    },
-    cmdbuild: buildLocalCmdbuildSessionCredentials(),
-    zabbix: buildLocalZabbixSessionCredentials()
-  };
+function checkLifetime(check) {
+  return { expires: check.expires, expiresInSeconds: Math.max(0, Math.floor((check.expires - Date.now()) / 1000)) };
 }
 
-async function loginWithLdap(payload) {
-  const username = String(payload?.username ?? '').trim();
-  const password = String(payload?.password ?? '');
-  if (isBlank(username) || isBlank(password)) {
-    throw httpError(400, 'missing_ldap_credentials', 'AD/LDAP username and password are required.');
-  }
-
-  const identity = await authenticateLdapUser(username, password);
-  return {
-    id: randomUUID(),
-    authMethod: 'ldap',
-    createdAt: new Date().toISOString(),
-    lastSeenAt: new Date().toISOString(),
-    csrfToken: newCsrfToken(),
-    roles: rolesFromSamlGroups(identity.groups),
-    identity,
-    cmdbuild: buildLocalCmdbuildSessionCredentials(),
-    zabbix: buildLocalZabbixSessionCredentials()
+async function startAuthCheck(session, payload, request, response) {
+  const base = authRevision();
+  const { method, target, revision } = await authDraft(payload.settings);
+  if (base !== authRevision() || session.authRevision !== base) throw invalidIdentity();
+  const check = {
+    id: randomUUID(), owner: session.id, base, revision, expires: Date.now() + oauthStateTtlMs()
   };
+  if (method === 'saml2' || method === 'oauth2') {
+    const { redirectUrl, cookie } = await beginFederation(method, target.Idp, request, '/', check.id);
+    await authCheckStore.set(check.id, { ...check, idp: target.Idp }, oauthStateTtlMs());
+    sendJson(response, 200, { checkId: check.id, ...checkLifetime(check), redirectUrl, pending: true }, { 'Set-Cookie': cookie });
+    return;
+  }
+  let result;
+  if (method === 'ldap') {
+    result = externalAccess(method, await verifyLdap(payload, target.Idp), target.Idp);
+  } else {
+    const user = await verifyLocalCredentials(payload);
+    check.localProof = localProof(user);
+    result = { source: 'Local', login: user.username, groups: [], roles: [user.role] };
+  }
+  await completeAuthCheck(check, result);
+  sendJson(response, 200, { ...result, checkId: check.id, ...checkLifetime(check) });
 }
 
-async function enrichIdentityWithLdapGroups(identity) {
-  const login = String(identity?.login ?? '').trim();
-  if (isBlank(login)) {
-    return identity;
-  }
-
-  const settings = normalizeLdapSettingsPayload(config.Idp.Ldap ?? config.Idp.ldap ?? {});
-  if (!isLdapGroupLookupConfigured(settings)) {
-    return identity;
-  }
-
-  const groups = await readLdapGroupsForIdentity(login, settings);
-  return {
-    ...identity,
-    groups
-  };
-}
-
-function isLdapGroupLookupConfigured(settings) {
-  return !isBlank(settings.host)
-    && !isBlank(settings.userSearchBase || settings.baseDn)
-    && !isBlank(settings.groupSearchBase || settings.baseDn)
-    && !isBlank(settings.bindDn)
-    && !isBlank(settings.bindPassword);
-}
-
-async function readLdapGroupsForIdentity(username, settings) {
-  const client = new LdapClient({
-    url: `${settings.protocol}://${settings.host}:${settings.port}`,
-    timeout: 10000,
-    connectTimeout: 10000,
-    tlsOptions: {
-      rejectUnauthorized: settings.tlsRejectUnauthorized
-    }
-  });
-
-  try {
-    await client.bind(settings.bindDn, settings.bindPassword);
-    const userEntry = await findLdapUser(client, settings, username);
-    const userDn = ldapEntryDn(userEntry) || renderTemplate(settings.userDnTemplate, { login: username });
-    return await readLdapGroups(client, settings, userEntry, username, userDn);
-  } finally {
-    try {
-      await client.unbind();
-    } catch {
-      // ignore LDAP disconnect errors
-    }
-  }
+async function completeAuthCheck(check, result) {
+  const ttl = check.expires - Date.now();
+  if (ttl <= 0 || check.base !== authRevision()) throw invalidIdentity();
+  delete check.idp;
+  await authCheckStore.set(check.id, { ...check, result }, ttl);
+  incrementCounter(result.roles.includes('admin') ? 'auth_check_admin' : 'auth_check_denied');
 }
 
 function buildLocalCmdbuildSessionCredentials() {
@@ -7721,8 +7912,8 @@ function buildLocalZabbixSessionCredentials() {
   };
 }
 
-function samlIdentityFromProfile(profile) {
-  const mapping = config.Idp.AttributeMapping ?? config.Idp.attributeMapping ?? {};
+function samlIdentityFromProfile(profile, idp) {
+  const mapping = idp.AttributeMapping;
   const login = firstProfileValue(profile, [
     mapping.Login,
     mapping.login,
@@ -7744,13 +7935,7 @@ function samlIdentityFromProfile(profile) {
     'cn',
     'name'
   ]) ?? login;
-  const groups = normalizeStringArray(firstProfileValue(profile, [
-    mapping.Groups,
-    mapping.groups,
-    'groups',
-    'memberOf',
-    'roles'
-  ]));
+  const groups = mappedGroups(profile.attributes, mapping.Groups);
 
   return {
     login,
@@ -7760,27 +7945,17 @@ function samlIdentityFromProfile(profile) {
   };
 }
 
-function rolesFromSamlGroups(groups) {
-  const normalizedGroups = new Set(groups.map(group => group.toLowerCase()));
-  const roleMapping = normalizeRoleMappingPayload(config.Idp.RoleMapping ?? config.Idp.roleMapping ?? {});
-  const roles = new Set();
-  for (const [role, expectedGroups] of Object.entries(roleMapping)) {
-    for (const expectedGroup of normalizeStringArray(expectedGroups)) {
-      if (normalizedGroups.has(expectedGroup.toLowerCase())) {
-        roles.add(normalizeRoleKey(role));
-      }
-    }
-  }
-
-  if (roles.size === 0) {
-    roles.add('viewer');
-  }
-
-  return [...roles].sort();
+function oauthIdentity(claims, settings) {
+  const login = firstClaimValue(claims, [settings.loginClaim, 'preferred_username', 'upn', 'email', 'sub']);
+  return {
+    login,
+    email: firstClaimValue(claims, [settings.emailClaim, 'email', 'mail']) ?? '',
+    displayName: firstClaimValue(claims, [settings.displayNameClaim, 'name', 'displayName', 'cn']) ?? login,
+    groups: mappedGroups(claims, settings.groupsClaim)
+  };
 }
 
-async function exchangeOauth2Code(code) {
-  const settings = resolveOauth2Settings();
+async function exchangeOauth2Code(code, settings, verifier) {
   const tokenUrl = assertOutboundEndpoint(settings.tokenUrl, {
     name: 'OAuth2 token',
     environment,
@@ -7788,7 +7963,7 @@ async function exchangeOauth2Code(code) {
   });
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
-    code,
+    code, code_verifier: verifier,
     redirect_uri: settings.redirectUri,
     client_id: settings.clientId
   });
@@ -7797,7 +7972,7 @@ async function exchangeOauth2Code(code) {
   }
 
   const response = await fetch(tokenUrl, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
       accept: 'application/json'
@@ -7806,49 +7981,18 @@ async function exchangeOauth2Code(code) {
     signal: AbortSignal.timeout(10000)
   });
   const payload = await safeJson(response);
-  if (!response.ok || !payload?.access_token) {
-    throw httpError(502, 'oauth2_token_error', payload?.error_description || payload?.error || `OAuth2 token endpoint returned HTTP ${response.status}.`);
-  }
+  if (!response.ok || !payload || payload.error) throw invalidIdentity();
 
   return payload;
 }
 
-async function readOauth2UserInfo(tokenSet) {
-  const settings = resolveOauth2Settings();
-  if (isBlank(settings.userInfoUrl)) {
-    return decodeJwtPayload(tokenSet.id_token) ?? {};
-  }
-
-  const userInfoUrl = assertOutboundEndpoint(settings.userInfoUrl, {
-    name: 'OAuth2 userinfo',
-    environment,
-    allowedHosts: config.Security?.OutboundAllowedHosts ?? []
-  });
-
-  const response = await fetch(userInfoUrl, {
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${tokenSet.access_token}`
-    },
-    signal: AbortSignal.timeout(10000)
-  });
-  const payload = await safeJson(response);
-  if (!response.ok || !payload) {
-    throw httpError(502, 'oauth2_userinfo_error', payload?.error_description || payload?.error || `OAuth2 userinfo endpoint returned HTTP ${response.status}.`);
-  }
-
-  return payload;
-}
-
-async function authenticateLdapUser(username, password) {
-  const settings = resolveLdapSettings();
+async function authenticateLdapUser(username, password, settings) {
   const client = new LdapClient({
     url: `${settings.protocol}://${settings.host}:${settings.port}`,
     timeout: 10000,
     connectTimeout: 10000,
-    tlsOptions: {
-      rejectUnauthorized: settings.tlsRejectUnauthorized
-    }
+    // ldapts treats the presence of TLS options as implicit LDAPS.
+    tlsOptions: settings.protocol === 'ldaps' ? { rejectUnauthorized: settings.tlsRejectUnauthorized } : undefined
   });
 
   try {
@@ -7918,7 +8062,7 @@ async function findLdapUser(client, settings, username, knownDn = '') {
     ]
   });
   const user = result.searchEntries?.[0];
-  if (!user) {
+  if (!user || result.searchEntries.length !== 1) {
     throw httpError(401, 'ldap_user_not_found', 'LDAP user was not found.');
   }
 
@@ -7926,7 +8070,7 @@ async function findLdapUser(client, settings, username, knownDn = '') {
 }
 
 async function readLdapGroups(client, settings, userEntry, username, userDn) {
-  const directGroups = normalizeStringArray(userEntry[settings.groupsAttribute] ?? userEntry.memberOf);
+  const directGroups = providerGroups(userEntry[settings.groupsAttribute]);
   const searchBase = settings.groupSearchBase || settings.baseDn;
   if (isBlank(searchBase) || isBlank(settings.groupFilter)) {
     return directGroups;
@@ -7954,8 +8098,8 @@ async function readLdapGroups(client, settings, userEntry, username, userDn) {
   return [...new Set([...directGroups, ...searchGroups])];
 }
 
-async function createSamlClient() {
-  const settings = await resolveSamlSettings();
+async function createSamlClient(idp = config.Idp, cacheProvider) {
+  const settings = await resolveSamlSettings({ idp });
   const options = {
     callbackUrl: settings.acsUrl,
     entryPoint: settings.ssoUrl,
@@ -7966,14 +8110,15 @@ async function createSamlClient() {
     identifierFormat: settings.nameIdFormat || null,
     acceptedClockSkewMs: settings.clockSkewSeconds * 1000,
     validateInResponseTo: ValidateInResponseTo.always,
-    requestIdExpirationPeriodMs: (config.Idp.RequestIdExpirationMinutes ?? 30) * 60 * 1000,
+    ...(cacheProvider ? { cacheProvider } : {}),
+    requestIdExpirationPeriodMs: (idp.RequestIdExpirationMinutes ?? 30) * 60 * 1000,
     wantAssertionsSigned: Boolean(settings.requireSignedAssertions),
-    wantAuthnResponseSigned: Boolean(config.Idp.RequireSignedResponses ?? config.Idp.requireSignedResponses ?? false),
-    signatureAlgorithm: config.Idp.SignatureAlgorithm ?? config.Idp.signatureAlgorithm ?? 'sha256',
-    digestAlgorithm: config.Idp.DigestAlgorithm ?? config.Idp.digestAlgorithm ?? 'sha256',
+    wantAuthnResponseSigned: Boolean(idp.RequireSignedResponses ?? idp.requireSignedResponses ?? false),
+    signatureAlgorithm: idp.SignatureAlgorithm ?? idp.signatureAlgorithm ?? 'sha256',
+    digestAlgorithm: idp.DigestAlgorithm ?? idp.digestAlgorithm ?? 'sha256',
     logoutUrl: settings.sloUrl || settings.ssoUrl,
     logoutCallbackUrl: settings.sloCallbackUrl || undefined,
-    disableRequestedAuthnContext: Boolean(config.Idp.DisableRequestedAuthnContext ?? config.Idp.disableRequestedAuthnContext ?? false)
+    disableRequestedAuthnContext: Boolean(idp.DisableRequestedAuthnContext ?? idp.disableRequestedAuthnContext ?? false)
   };
 
   if (!isBlank(settings.authnRequestBinding)) {
@@ -8012,32 +8157,33 @@ async function buildSamlMetadata() {
 }
 
 async function resolveSamlSettings(options = {}) {
-  const metadataUrl = configValue(config.Idp, 'MetadataUrl');
+  const idp = options.idp ?? config.Idp;
+  const metadataUrl = configValue(idp, 'MetadataUrl');
   const metadata = !isBlank(metadataUrl) ? await readIdpMetadata(metadataUrl) : {};
   const idpCertText = await readConfiguredPem(
-    configValue(config.Idp, 'IdpX509Certificate'),
-    configValue(config.Idp, 'IdpX509CertificatePath')
+    configValue(idp, 'IdpX509Certificate'),
+    configValue(idp, 'IdpX509CertificatePath')
   );
   const spCertificate = await readConfiguredPem(
-    configValue(config.Idp, 'SpCertificate'),
-    configValue(config.Idp, 'SpCertificatePath')
+    configValue(idp, 'SpCertificate'),
+    configValue(idp, 'SpCertificatePath')
   );
   const spPrivateKey = await readConfiguredPem(
-    configValue(config.Idp, 'SpPrivateKey'),
-    configValue(config.Idp, 'SpPrivateKeyPath')
+    configValue(idp, 'SpPrivateKey'),
+    configValue(idp, 'SpPrivateKeyPath')
   );
   const settings = {
-    entityId: configValue(config.Idp, 'EntityId') || metadata.entityId || '',
-    ssoUrl: configValue(config.Idp, 'SsoUrl') || metadata.ssoUrl || '',
-    sloUrl: configValue(config.Idp, 'SloUrl') || metadata.sloUrl || '',
-    spEntityId: configValue(config.Idp, 'SpEntityId') || 'cmdb2monitoring-monitoring-ui',
-    acsUrl: configValue(config.Idp, 'AcsUrl') || 'http://localhost:5090/auth/saml2/acs',
-    sloCallbackUrl: configValue(config.Idp, 'SloCallbackUrl') || 'http://localhost:5090/auth/saml2/logout',
-    nameIdFormat: configValue(config.Idp, 'NameIdFormat') || 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
-    requireSignedAssertions: Boolean(config.Idp.RequireSignedAssertions ?? config.Idp.requireSignedAssertions ?? true),
-    requireEncryptedAssertions: Boolean(config.Idp.RequireEncryptedAssertions ?? config.Idp.requireEncryptedAssertions ?? false),
-    clockSkewSeconds: Number(config.Idp.ClockSkewSeconds ?? config.Idp.clockSkewSeconds ?? 120),
-    authnRequestBinding: configValue(config.Idp, 'AuthnRequestBinding'),
+    entityId: configValue(idp, 'EntityId') || metadata.entityId || '',
+    ssoUrl: configValue(idp, 'SsoUrl') || metadata.ssoUrl || '',
+    sloUrl: configValue(idp, 'SloUrl') || metadata.sloUrl || '',
+    spEntityId: configValue(idp, 'SpEntityId') || 'cmdb2monitoring-monitoring-ui',
+    acsUrl: configValue(idp, 'AcsUrl') || 'http://localhost:5090/auth/saml2/acs',
+    sloCallbackUrl: configValue(idp, 'SloCallbackUrl') || 'http://localhost:5090/auth/saml2/logout',
+    nameIdFormat: configValue(idp, 'NameIdFormat') || 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
+    requireSignedAssertions: Boolean(idp.RequireSignedAssertions ?? idp.requireSignedAssertions ?? true),
+    requireEncryptedAssertions: Boolean(idp.RequireEncryptedAssertions ?? idp.requireEncryptedAssertions ?? false),
+    clockSkewSeconds: Number(idp.ClockSkewSeconds ?? idp.clockSkewSeconds ?? 120),
+    authnRequestBinding: configValue(idp, 'AuthnRequestBinding'),
     idpCerts: normalizePemList(idpCertText || metadata.signingCertificates || []),
     spCertificate: normalizePem(spCertificate, 'CERTIFICATE'),
     spPrivateKey: normalizePem(spPrivateKey, 'PRIVATE KEY')
@@ -8052,6 +8198,9 @@ async function resolveSamlSettings(options = {}) {
   }
 
   if (!options.metadataOnly) {
+    for (const url of [settings.ssoUrl, settings.sloUrl]) {
+      assertOutboundEndpoint(url, { name: 'SAML', environment, allowedHosts: config.Security?.OutboundAllowedHosts ?? [] });
+    }
     if (isBlank(settings.ssoUrl)) {
       throw httpError(500, 'saml_config_invalid', 'SAML IdP SSO URL is not configured.');
     }
@@ -8077,6 +8226,7 @@ async function readIdpMetadata(metadataUrl) {
   }
 
   const response = await fetch(endpoint, {
+    redirect: 'error',
     headers: { accept: 'application/samlmetadata+xml, application/xml, text/xml' },
     signal: AbortSignal.timeout(10000)
   });
@@ -8353,18 +8503,14 @@ function buildDryRunModel(rules, source, route, profile = {}) {
   };
 }
 
-function normalizeHostName(rules, className, hostInput, source) {
-  let value = `${renderSimple(rules.normalization?.hostName?.prefixTemplate ?? 'cmdb-<#= Model.ClassName #>-', {
-    ClassName: className,
-    EntityId: source.entityId || source.id,
-    Code: source.code
-  })}${hostInput}`;
-
-  for (const replacement of rules.normalization?.hostName?.regexReplacements ?? []) {
+function normalizeRenderedHostName(rules, value, source) {
+  const settings = rules.normalization?.hostName;
+  for (const replacement of settings?.regexReplacements ?? []) {
+    if (isBlank(replacement.pattern)) continue;
     value = value.replace(new RegExp(replacement.pattern, 'g'), replacement.replacement ?? '');
   }
-
-  return rules.normalization?.hostName?.lowercase ? value.toLowerCase() : value;
+  if (settings?.lowercase) value = value.toLowerCase();
+  return isBlank(value) ? `cmdb-${source.entityId || source.id}` : value;
 }
 
 function selectedOutputs(rules, source, key, collection, model = {}) {
@@ -8789,6 +8935,11 @@ async function getSession(request) {
 
   const session = await sessionStore.get(sessionId);
   if (!session) {
+    return null;
+  }
+
+  if (session.authMethod !== activeProvider(config) || session.authRevision !== authRevision()) {
+    await sessionStore.delete(sessionId);
     return null;
   }
 
@@ -9547,6 +9698,7 @@ function recordHttpFailureMetrics(request, statusCode) {
   incrementCounter('http_error');
   const path = requestPathname(request);
   if (isAuthFailurePath(path)) {
+    if (statusCode === 401) logger.warn('Authentication failed', { provider: activeProvider(config), statusCode });
     incrementCounter('auth_failure');
   }
 }
@@ -9856,17 +10008,11 @@ function safeRelayState(value) {
   }
 
   const text = String(value);
-  if (text.startsWith('/') && !text.startsWith('//')) {
+  if (text.startsWith('/') && !text.startsWith('//') && !/[\\\r\n\t]/.test(text)) {
     return text;
   }
 
   return fallback;
-}
-
-function assertSamlEnabled() {
-  if (!isIdpEnabled()) {
-    throw httpError(409, 'idp_disabled', 'SAML2 IdP mode is disabled.');
-  }
 }
 
 function contentTypeFor(path) {
@@ -9939,6 +10085,11 @@ function isBlank(value) {
   return value === undefined || value === null || String(value).trim() === '';
 }
 
+function activeProvider(target) {
+  return target.Auth?.UseIdp || target.Idp?.Enabled || target.Idp?.enabled
+    ? normalizeIdpProvider(target.Idp.Provider ?? target.Idp.provider) : 'local';
+}
+
 function isIdpEnabled() {
   return Boolean(config.Auth.UseIdp || config.Idp.Enabled || config.Idp.enabled);
 }
@@ -9972,35 +10123,13 @@ function assertIdpProvider(provider) {
   }
 }
 
-function assertOauth2Enabled() {
-  if (!isIdpEnabled()) {
-    throw httpError(409, 'idp_disabled', 'IdP mode is disabled.');
-  }
-  assertIdpProvider('oauth2');
-  const settings = resolveOauth2Settings();
-  for (const [field, value] of Object.entries({
-    authorizationUrl: settings.authorizationUrl,
-    tokenUrl: settings.tokenUrl,
-    clientId: settings.clientId,
-    redirectUri: settings.redirectUri
-  })) {
-    if (isBlank(value)) {
-      throw httpError(500, 'oauth2_not_configured', `OAuth2 ${field} is not configured.`);
-    }
-  }
-}
-
-function resolveOauth2Settings() {
-  return normalizeOauth2SettingsPayload(config.Idp.OAuth2 ?? config.Idp.oauth2 ?? {});
-}
-
-function resolveLdapSettings() {
-  const settings = normalizeLdapSettingsPayload(config.Idp.Ldap ?? config.Idp.ldap ?? {});
+function resolveLdapSettings(idp) {
+  const settings = normalizeLdapSettingsPayload({}, idp.Ldap);
   if (isBlank(settings.host)) {
     throw httpError(500, 'ldap_not_configured', 'LDAP host is not configured.');
   }
-  if (isBlank(settings.baseDn) && isBlank(settings.userDnTemplate)) {
-    throw httpError(500, 'ldap_not_configured', 'LDAP baseDn or userDnTemplate is not configured.');
+  if (isBlank(settings.baseDn) && isBlank(settings.userSearchBase)) {
+    throw httpError(500, 'ldap_not_configured', 'LDAP baseDn or userSearchBase is not configured.');
   }
 
   return settings;
@@ -10010,21 +10139,9 @@ function normalizeLdapProtocol(value) {
   return String(value ?? 'ldap').trim().toLowerCase() === 'ldaps' ? 'ldaps' : 'ldap';
 }
 
-function normalizeRoleMappingPayload(value = {}) {
-  return {
-    admin: normalizeStringArray(value.admin ?? value.Admin ?? value.administrator ?? value.Administrator),
-    editor: normalizeStringArray(value.editor ?? value.Editor ?? value.operator ?? value.Operator),
-    viewer: normalizeStringArray(value.viewer ?? value.Viewer ?? value.readonly ?? value.Readonly)
-  };
-}
-
 function configValue(section, pascalName) {
   const camelName = `${pascalName[0].toLowerCase()}${pascalName.slice(1)}`;
   return !isBlank(section?.[pascalName]) ? section[pascalName] : (section?.[camelName] ?? '');
-}
-
-function secretSetting(payloadValue, existingPascalName) {
-  return isBlank(payloadValue) ? configValue(config.Idp, existingPascalName) : payloadValue;
 }
 
 async function readConfiguredPem(value, path) {
@@ -10071,7 +10188,7 @@ function firstProfileValue(profile, names) {
 
     const value = profile[name];
     if (Array.isArray(value) && value.length > 0) {
-      return value;
+      return value[0];
     }
 
     if (!isBlank(value)) {
@@ -10108,30 +10225,6 @@ function firstClaimValue(claims, names) {
   return null;
 }
 
-function firstClaimRawValue(claims, names) {
-  for (const name of names.filter(Boolean)) {
-    const value = claims?.[name];
-    if (!isBlank(value)) {
-      return value;
-    }
-  }
-
-  return null;
-}
-
-function decodeJwtPayload(token) {
-  if (isBlank(token)) {
-    return null;
-  }
-
-  try {
-    const [, payload] = String(token).split('.');
-    return JSON.parse(Buffer.from(payload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
 function renderTemplate(template, values) {
   return String(template ?? '').replace(/\{([a-zA-Z0-9_]+)\}/g, (_, key) => values[key] ?? '');
 }
@@ -10154,15 +10247,6 @@ function ldapFirstValue(value) {
 
 function ldapEntryDn(entry) {
   return ldapFirstValue(entry?.dn) || ldapFirstValue(entry?.distinguishedName) || ldapFirstValue(entry?.objectName);
-}
-
-async function pruneOauthStates() {
-  const maxAgeMs = oauthStateTtlMs();
-  for (const record of await oauthStateStore.list()) {
-    if (Date.now() - Number(record.createdAt ?? 0) > maxAgeMs && record.id) {
-      await oauthStateStore.delete(record.id);
-    }
-  }
 }
 
 function findXmlNode(node, wantedName) {

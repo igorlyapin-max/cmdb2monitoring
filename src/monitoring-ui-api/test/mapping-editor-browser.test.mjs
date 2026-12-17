@@ -1,7 +1,8 @@
+import { testDirectory } from './api-test-server.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import test from 'node:test';
@@ -15,7 +16,7 @@ const chromeExecutable = process.env.BROWSER_EXECUTABLE_PATH
   ?? ['/usr/bin/google-chrome', '/usr/bin/chromium'].find(existsSync);
 
 test('administration routes respect the shared draft, confirmation, publication and access mode', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.event-routes-browser-'));
+  const directory = await testDirectory('.event-routes-browser-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'), 'utf8'));
@@ -230,7 +231,7 @@ async function checkGeneralAndRuleControl(page, rules) {
 }
 
 test('profile creation from starter requires explicit event route confirmation', async () => {
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.starter-profile-browser-'));
+  const directory = await testDirectory('.starter-profile-browser-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.json'), 'utf8'));
@@ -371,7 +372,7 @@ async function captureDraftExport(page) {
 
 test('mapping editor keeps the profile-bound condition flow usable in Russian and English', async () => {
   assert.ok(chromeExecutable, 'Set BROWSER_EXECUTABLE_PATH to a Chrome or Chromium executable.');
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.mapping-editor-browser-'));
+  const directory = await testDirectory('.mapping-editor-browser-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.json'), 'utf8'));
@@ -706,7 +707,7 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
 
 test('dashboard marks converter failed when the loaded rules SHA-256 differs', async () => {
   assert.ok(chromeExecutable, 'Set BROWSER_EXECUTABLE_PATH to a Chrome or Chromium executable.');
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.rules-dashboard-browser-'));
+  const directory = await testDirectory('.rules-dashboard-browser-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'), 'utf8'));
@@ -789,7 +790,7 @@ test('dashboard marks converter failed when the loaded rules SHA-256 differs', a
 
 test('dashboard renders every failed rules verification reason for a viewer', async () => {
   assert.ok(chromeExecutable, 'Set BROWSER_EXECUTABLE_PATH to a Chrome or Chromium executable.');
-  const directory = await mkdtemp(join(serviceRoot, 'state', '.rules-dashboard-reasons-browser-'));
+  const directory = await testDirectory('.rules-dashboard-reasons-browser-');
   const port = await reservePort();
   const activeRulesPath = join(directory, 'rules.json');
   const rules = JSON.parse(await readFile(join(repositoryRoot, 'rules/cmdbuild-to-zabbix-host-create.production-empty.json'), 'utf8'));
@@ -1436,6 +1437,12 @@ test('dependency journal refreshes actions and open details after conflicts and 
     await page.locator('[data-operation-id]').click();
     await cards.getByText(/Partial failure/).waitFor();
     assert.match(await cards.innerText(), /Could not read the Zabbix host binding/);
+    operation.retryBlockedReason = 'class_disabled';
+    await page.locator('#dependencyRefreshJournal').click();
+    await page.locator('#dependencyOperations').getByText(/related class is not enabled/i).waitFor();
+    assert.equal(await action('retry').count(), 0);
+    assert.match(await cards.innerText(), /host_binding_lookup_failed/);
+    delete operation.retryBlockedReason;
     card.partial = false;
     operation.partial = 0;
     await page.locator('#dependencyRefreshJournal').click();

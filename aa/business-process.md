@@ -19,7 +19,7 @@
 | zabbixrequests2api | Вызов Zabbix API и публикация результата |
 | zabbixbindings2cmdbuild | Обратная запись связи CMDBuild card/profile -> Zabbix hostid |
 | monitoring-ui-api | Frontend/BFF для оператора, rules, catalog sync, настройка CMDBuild webhooks, Events Kafka browser, authorization menu и runtime settings |
-| IdP / MS AD | Внешняя аутентификация через SAML2, OAuth2/OIDC или LDAP/LDAPS; MS AD также дает группы для назначения ролей |
+| IdP / MS AD | Внешняя аутентификация через SAML2, OAuth2/OIDC или LDAP/LDAPS; группы предоставляет только выбранный провайдер |
 | Kafka | Асинхронная шина обмена и временный транспорт логов |
 | Zabbix | Целевая система мониторинга |
 | ELK | Целевая система логирования, пока отсутствует |
@@ -87,7 +87,7 @@
 1. Оператор открывает `monitoring-ui-api`.
 2. В режиме `Локальная` оператор входит пользователем `viewer`, `editor` или `admin`; CMDBuild/Zabbix credentials запрашиваются только при первой операции с соответствующим API и хранятся в server-side session.
 3. В режиме `MS AD` оператор вводит login/password в UI, BFF проверяет их через LDAP/LDAPS bind и назначает роли по AD-группам.
-4. В режиме `IdP` оператор проходит SAML2 `/auth/saml2/login` -> `/auth/saml2/acs` или OAuth2 `/auth/oauth2/login` -> `/auth/oauth2/callback`; IdP идентифицирует пользователя, а BFF при настроенном LDAP service bind читает AD-группы для назначения роли.
+4. В режиме `IdP` оператор проходит SAML2 `/auth/saml2/login` -> `/auth/saml2/acs` или OAuth2 `/auth/oauth2/login` -> `/auth/oauth2/callback`; BFF получает группы только из атрибута SAML или выбранного claim UserInfo / проверенного ID token. Все совпадения из общей таблицы групп и ролей назначаются вместе.
 4. Оператор выбирает язык интерфейса на форме входа; выбор сохраняется в cookie и применяется к меню, Help и всплывающим подсказкам.
 5. Оператор проверяет health микросервисов, синхронизирует Zabbix catalog и CMDBuild catalog, валидирует или загружает rules JSON в пределах своей роли.
 6. Оператор просматривает настроенные Kafka topics на вкладке Events; чтение выполняет BFF, браузер не подключается к Kafka напрямую.
@@ -122,7 +122,7 @@
 | Rules reload прошел, но UI не может перечитать текущий rules-файл | BFF возвращает ошибку чтения `/api/rules/current`, действие на Панели не завершается как "готово" до обновления данных файла |
 | IdP не настроен | SAML2/OAuth2 endpoint или LDAP login возвращает конфигурационную ошибку, local login остается доступен только при `Auth:UseIdp=false` |
 | SAMLResponse не подписан доверенным IdP cert | `monitoring-ui-api` отклоняет ACS POST и не создает session |
-| AD/IdP группы не найдены или группы не попали в `RoleMapping` | Пользователь получает роль `viewer` |
+| AD/IdP группы не найдены или группы не попали в `RoleMapping` | HTTP 403, сессия не создаётся. Для `viewer` тоже нужна группа |
 | Catalog sync недоступен | UI показывает ошибку BFF, runtime cache не обновляется |
 | Применение webhooks без CMDBuild modify прав | BFF возвращает ошибку CMDBuild API; план остается в UI и может быть сохранен через браузер |
 | План webhooks содержит чужой code без префикса `cmdbwebhooks2kafka-` | Backend отклоняет apply, чтобы не изменить посторонние CMDBuild webhooks |

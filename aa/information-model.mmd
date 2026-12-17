@@ -1,6 +1,6 @@
 flowchart LR
     browser[Browser / Operator] -->|OAPI2 HTTP UI/API :5090| ui[monitoring-ui-api :5090]
-    ui -->|OAPI3 SAML2/OAuth2 + LDAP groups :443/:80/:636/:389| idp[IdP / MS AD]
+    ui -->|OAPI3 SAML2/OIDC claims or LDAP groups :443/:80/:636/:389| idp[IdP / MS AD]
     ui -->|OAPI4 catalog :8090| cmdb
     ui -->|OAPI5 catalog :8081| zbx
     ui -->|IF2 local rules upload/validate| rules
