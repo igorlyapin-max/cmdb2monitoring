@@ -17,6 +17,48 @@ x-internal-servers:
 security:
   - sessionCookie: []
 paths:
+  /api/dependencies/lifecycle:
+    get:
+      summary: Заявки на удаление и результаты, 50 строк, ожидающие первыми (admin, editor)
+      x-information-flow: OAPI11
+      parameters:
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: Страница журнала без данных карточек и токенов
+          content:
+            application/json:
+              schema: { $ref: './cmdbdependencies2kafka.openapi.yaml#/components/schemas/LifecyclePage' }
+  /api/dependencies/lifecycle/{command}:
+    post:
+      summary: Решение администратора по одной заявке, требуется CSRF
+      x-information-flow: OAPI11
+      parameters:
+        - name: command
+          in: path
+          required: true
+          schema: { type: string, enum: [approve, cancel] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operationId]
+              additionalProperties: false
+              properties:
+                operationId: { type: string, pattern: '^[a-f0-9]{64}$' }
+      responses:
+        "200":
+          description: Команда принята, не подтверждает фактическое удаление
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean } } }
+        "409":
+          description: Заявка устарела или уже исполнена
+          content:
+            application/json:
+              schema: { type: object, properties: { error: { type: string } } }
   /api/dependencies/manual/search:
     post:
       summary: Создать выборку (admin); чтение под сервисной учётной записью
@@ -554,8 +596,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [routes, application]
+                required: [routes, application, hostLifecycle]
                 properties:
+                  hostLifecycle: { $ref: '#/components/schemas/HostLifecycle' }
                   application:
                     type: object
                     required: [applied, reason]
@@ -681,7 +724,33 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [decisions]
+                properties:
+                  decisions:
+                    type: array
+                    maxItems: 1000
+                    items:
+                      type: object
+                      required: [profile, policy, action, reason, approvalRequired, ownershipVerified]
+                      properties:
+                        profile: { type: string }
+                        policy:
+                          type: object
+                          required: [onEntityDelete, onNoMatch]
+                          properties:
+                            onEntityDelete: { type: string, enum: [ignore, disable, delete] }
+                            onNoMatch: { type: string, enum: [ignore, disable, delete] }
+                        action: { type: string, enum: [ignore, apply, disable, delete, error] }
+                        reason: { type: string, nullable: true }
+                        approvalRequired: { type: boolean }
+                        ownershipVerified: { type: boolean, enum: [false], description: Preview never queries Zabbix. }
                 additionalProperties: true
+        "413":
+          description: More than 1000 matching profiles. Narrow the preview by hostProfile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /api/rules/starter:
     post:
       summary: Generate an empty production starter rules document
@@ -1675,12 +1744,20 @@ components:
           type: boolean
           deprecated: true
           description: Ignored. Rules are not saved on the backend by monitoring-ui-api.
+    HostLifecycle:
+      type: object
+      additionalProperties: false
+      description: Глобально по умолчанию ignore; пропуск поля в профиле означает наследование.
+      properties:
+        onEntityDelete: { type: string, enum: [ignore, disable, delete] }
+        onNoMatch: { type: string, enum: [ignore, disable, delete] }
     RulesPublishRequest:
       type: object
       required:
         - expectedRevision
         - rules
       properties:
+        confirmLifecycle: { type: boolean, description: Обязательно true при включении отключения или удаления }
         expectedRevision:
           type: string
           pattern: '^[a-f0-9]{64}$'

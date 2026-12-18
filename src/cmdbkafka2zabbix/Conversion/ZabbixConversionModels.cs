@@ -14,6 +14,7 @@ public sealed record ZabbixConversionResult(
     // Custom field names and suppression rules can contain operator-supplied text.
     internal string SafeSkipReason => SkipReason switch
     {
+        "lifecycle_data_unavailable" or "lifecycle_stale" or "profile_condition_failed" or "entity_delete_ignored" or
         "missing_zabbix_hostid" or "host_binding_lookup_failed" or "invalid_host_name" or "no_template_rule_matched" or
         "no_host_profile_matched" or "host_name_profile_conflict" or "invalid_interface_ip" or
         "missing_interface_address" or "event_route_mismatch" or "manual_rules_changed" => SkipReason,

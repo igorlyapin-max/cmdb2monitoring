@@ -37,11 +37,11 @@ import {
 import {
   ignoredProfileScopedRules,
   isWebhookTriggerKey,
-  matchesConditionExpression,
+  matchesConditionExpression, evaluateConditionExpression, ruleMayApplyToClass, requiredHostProfileName,
   payloadAliases,
   validateRulesConditions
 } from './public/lib/condition-expression.js';
-import { eventRouteErrors, removeObsoleteProfileOptions, ruleClassConditions } from './public/lib/mapping-logic.js';
+import { eventRouteErrors, resolveLifecycle, lifecycleRiskChanged, removeObsoleteProfileOptions, ruleClassConditions } from './public/lib/mapping-logic.js';
 import { selectMatchingRules, strategyErrors, strategyTies, strategyWarnings } from './public/lib/selection-strategies.js';
 import { hostNameFields, renderHostNamePattern } from './public/lib/host-naming.js';
 import { mappedGroups, normalizeRoleMappingPayload, oauthClaims, providerGroups, rolesFromGroups, usesOpenId } from './lib/authorization.mjs';
@@ -766,6 +766,17 @@ async function routeApi(request, response, url, path) {
 
   if (path.startsWith('/api/dependencies/')) {
     const route = path.slice('/api/dependencies/'.length);
+    if (route === 'lifecycle' && request.method === 'GET'
+        || request.method === 'POST' && /^lifecycle\/(approve|cancel)$/.test(route)) {
+      requireRole(session, response, request.method === 'GET' ? ['admin','editor'] : ['admin']);
+      if (response.writableEnded) return;
+      const body = request.method === 'GET' ? undefined : JSON.stringify({
+        operationId: (await readJsonBody(request, 1024)).operationId, initiator: session.identity.login
+      });
+      const result = await requestDependencyAdmin(route,request.method,body,url.searchParams);
+      sendJson(response,result.status,result.data);
+      return;
+    }
     if (route.startsWith('manual/')) {
       const history = request.method === 'GET' && /^manual\/operations(?:\/[a-f0-9-]+)?$/.test(route);
       const command = request.method === 'POST' && /^manual\/(?:search(?:\/[a-f0-9-]+\/(?:page|select|start))?|operations\/[a-f0-9-]+\/(?:pause|resume|cancel|retry))$/.test(route);
@@ -851,7 +862,7 @@ async function routeApi(request, response, url, path) {
       return { eventType, present: matches.length === 1, enabled: matches.length === 1 && matches[0].publish !== false, method: /^host\.(create|update|delete)$/.test(method) ? method : '' };
     });
     const application = await readRulesApplicationStatus('cmdbkafka2zabbix', document.revision);
-    sendJson(response, 200, { routes, application: { applied: application.applied, reason: application.reason, artifactMatched: application.artifactMatched ?? false, reachabilityIssues: application.reachabilityIssues ?? null } });
+    sendJson(response, 200, { routes, hostLifecycle: resolveLifecycle(document.content), application: { applied: application.applied, reason: application.reason, artifactMatched: application.artifactMatched ?? false, reachabilityIssues: application.reachabilityIssues ?? null } });
     return;
   }
 
@@ -3778,7 +3789,11 @@ async function publishActiveRules(payload) {
     const path = resolveActiveRulesPath(settings);
     const checkRevision = async () => {
       const current = await readActiveRulesDocument(path);
-      if (current.revision === expectedRevision) return;
+      if (current.revision === expectedRevision) {
+        if (lifecycleRiskChanged(current.rules, rules) && payload.confirmLifecycle !== true)
+          throw httpError(409, 'lifecycle_confirmation_required', 'Confirm the host lifecycle changes before publishing.');
+        return;
+      }
       throw httpError(409, 'rules_revision_conflict', 'The active rules file changed. Reload it before publishing your draft.', {
         expectedRevision,
         currentRevision: current.revision,
@@ -4023,31 +4038,86 @@ async function dryRunRules(payload) {
   const source = payload?.payload ?? payload?.source ?? {};
   const validation = await validateRulesObject(rules);
   const cmdbuildCatalog = await tryReadCatalogCache(config.Cmdbuild.Catalog.CacheFilePath);
-  const normalized = resolveLookupFieldsFromCatalog(normalizeSourcePayload(source, rules), rules, cmdbuildCatalog);
+  const unavailable = new Set();
+  const normalized = resolveLookupFieldsFromCatalog(normalizeSourcePayload(source, rules), rules, cmdbuildCatalog, unavailable);
   const route = (rules.eventRoutingRules ?? []).find(item => equalsIgnoreCase(item.eventType, normalized.eventType));
-  const profiles = auditHostProfilesForSource(rules, normalized)
-    .filter(profile => isBlank(normalized.hostProfile) || equalsIgnoreCase(profile.name, normalized.hostProfile));
-  const models = profiles.map(profile => {
-    const name = isBlank(profile.name) ? 'default' : profile.name;
-    return buildDryRunModel(rules, { ...normalized, hostProfile: name, outputProfile: name }, route, profile);
-  });
-  const needsTemplate = ['create', 'update'].includes(String(normalized.eventType).toLowerCase());
+  const deleted = equalsIgnoreCase(normalized.eventType, 'delete');
+  const update = equalsIgnoreCase(normalized.eventType, 'update');
+  const needsTemplate = !deleted;
   const suppression = needsTemplate && auditSuppressionForSource(rules, normalized);
+  const decisions = [];
+  const models = [];
+  const publishable = [];
+  for (const profile of [...(rules.hostProfiles ?? [])].sort((a,b) => (a.priority ?? 1000) - (b.priority ?? 1000))) {
+    if (profile.enabled === false || !ruleMayApplyToClass(profile, normalized.className)
+        || !isBlank(normalized.hostProfile) && !equalsIgnoreCase(profile.name, normalized.hostProfile)) continue;
+    if (decisions.length >= 1000) {
+      throw httpError(413, 'too_many_preview_profiles', 'More than 1000 matching profiles. Specify hostProfile.');
+    }
+    const policy = resolveLifecycle(rules, profile);
+    const name = profile.name || 'default';
+    const input = { ...normalized, hostProfile: name, outputProfile: name };
+    const model = buildDryRunModel(rules, input, route, profile);
+    const decision = { profile: name, policy, action: 'ignore', reason: null, approvalRequired: false, ownershipVerified: false };
+    decisions.push(decision);
+    let unknown = false;
+    const matches = rule => {
+      const result = evaluateConditionExpression(rule.when, field => {
+        const value = readSourceField(input, field);
+        if (value === undefined || unavailable.has(canonicalSourceField(field))) unknown = true;
+        return value;
+      });
+      if (result === null) unknown = true;
+      return result === true;
+    };
+    const eligible = deleted || !profile.when || matches(profile);
+    if (eligible) models.push(model);
+    if (!route || !deleted && route.publish === false) decision.reason = 'event_type_not_configured';
+    else if (suppression) decision.reason = 'monitoring_suppressed';
+    else if (deleted) Object.assign(decision, { action: policy.onEntityDelete, reason: 'entity_deleted' });
+    else {
+      let matched = false;
+      if (eligible && update && policy.onNoMatch !== 'ignore') {
+        selectMatchingRules(rules, name, 'templates', rules.templateSelectionRules ?? [], rule => {
+          if (!equalsIgnoreCase(requiredHostProfileName(rule), name) || !matches(rule)) return false;
+          matched = true;
+          return true;
+        }, { collection: 'templateSelectionRules', outputs: true });
+      }
+      if (update && policy.onNoMatch !== 'ignore' && (unknown || matched && !model.templates.length))
+        Object.assign(decision, { action: 'error', reason: 'lifecycle_data_unavailable' });
+      else if (!eligible || !model.templates.length)
+        Object.assign(decision, { action: update ? policy.onNoMatch : 'ignore',
+          reason: eligible ? 'no_template_rule_matched' : 'profile_condition_failed' });
+      else if (model.invalidHostName) decision.reason = 'invalid_host_name';
+      else decision.action = 'apply';
+    }
+    decision.approvalRequired = update && decision.action === 'delete';
+    if (decision.action === 'apply') publishable.push(model);
+    if (['disable','delete'].includes(decision.action)) {
+      const method = decision.action === 'disable' ? 'host.update' : 'host.delete';
+      publishable.push({ ...model, decision, method: 'host.get', fallbackForMethod: null,
+        possibleMethods: decision.approvalRequired ? [] : [method], status: method === 'host.update' ? 1 : null });
+    }
+  }
   const named = models.filter(model => !model.invalidHostName);
-  const publishable = needsTemplate ? named.filter(model => model.templates.length > 0) : named;
   const preview = publishable[0] ?? models[0] ?? buildDryRunModel(rules, normalized, route);
   let skipReason = null;
   if (!route) skipReason = `event type '${normalized.eventType || ''}' is not routed`;
-  else if (route.publish === false) skipReason = `event type '${route.eventType}' is disabled for publishing`;
+  else if (!deleted && route.publish === false) skipReason = `event type '${route.eventType}' is disabled for publishing`;
   else if (suppression) {
     skipReason = `monitoring_suppressed:${firstNonBlank(suppression.name, 'unnamed')}:${firstNonBlank(suppression.reason, 'matched')}`;
-  } else if (!models.length) skipReason = 'no_host_profile_matched';
+  } else if (publishable.length) skipReason = null;
+  else if (decisions.some(d => d.action === 'error')) skipReason = 'lifecycle_data_unavailable';
+  else if (!models.length) skipReason = 'no_host_profile_matched';
+  else if (deleted) skipReason = 'entity_delete_ignored';
   else if (!named.length) skipReason = 'invalid_host_name';
   else if (needsTemplate && !publishable.length) skipReason = 'no_template_rule_matched';
   const results = skipReason ? [] : publishable;
 
   return {
     validation,
+    decisions,
     source: normalized,
     route: route ? {
       eventType: route.eventType,
@@ -8366,8 +8436,8 @@ function normalizeSourcePayload(payload, rules = null) {
   return normalized;
 }
 
-function resolveLookupFieldsFromCatalog(source, rules = null, catalog = null) {
-  if (!rules?.source?.fields || !Array.isArray(catalog?.lookups) || catalog.lookups.length === 0) {
+function resolveLookupFieldsFromCatalog(source, rules = null, catalog = null, unavailable = null) {
+  if (!rules?.source?.fields || (!unavailable && !catalog?.lookups?.length)) {
     return source;
   }
 
@@ -8387,8 +8457,9 @@ function resolveLookupFieldsFromCatalog(source, rules = null, catalog = null) {
       catalog,
       lookupType,
       rawValue,
-      fieldRule.resolve?.valueMode ?? 'code');
+      fieldRule.resolve?.valueMode ?? 'code', Boolean(unavailable));
     if (isBlank(resolvedValue)) {
+      unavailable?.add(canonicalSourceField(fieldName));
       continue;
     }
 
@@ -8413,18 +8484,17 @@ function isLookupSourceRule(fieldRule = {}) {
     || !isBlank(fieldRule.resolve?.lookupType);
 }
 
-function resolveLookupValueFromCatalog(catalog, lookupType, rawValue, valueMode = 'code') {
-  if (isBlank(lookupType)) {
-    return rawValue;
-  }
+function resolveLookupValueFromCatalog(catalog, lookupType, rawValue, valueMode = 'code', strict = false) {
+  if (strict && equalsIgnoreCase(valueMode, 'id')) return rawValue;
+  if (isBlank(lookupType) || !Array.isArray(catalog?.lookups)) return strict ? null : rawValue;
 
-  const lookup = (catalog.lookups ?? []).find(item => equalsIgnoreCase(item.name, lookupType) || equalsIgnoreCase(item._id, lookupType));
+  const lookup = catalog.lookups.find(item => equalsIgnoreCase(item.name, lookupType) || equalsIgnoreCase(item._id, lookupType));
   const values = normalizeCmdbuildList(lookup?.values ?? []);
-  const match = values.find(item => [item._id, item.id, item.code, item.description, item._description_translation]
+  const matches = values.filter(item => [item._id, item.id, item.code, item.description, item._description_translation]
     .some(value => equalsIgnoreCase(value, rawValue)));
-  if (!match) {
-    return rawValue;
-  }
+  const [match] = matches;
+  if (strict && (matches.length !== 1 || equalsIgnoreCase(valueMode, 'code') && isBlank(match.code))) return null;
+  if (!match) return rawValue;
 
   const id = match._id ?? match.id;
   return String(valueMode).toLowerCase() === 'id'

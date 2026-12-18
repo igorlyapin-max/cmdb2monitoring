@@ -27,7 +27,8 @@ function compose(overrides = {}, logging) {
     cmdbwebhooks2kafka: {environment: {Kafka__Topic: 'test.root', Kafka__DependenciesTopic: 'test.related'}},
     cmdbkafka2zabbix: {environment: {Kafka__Input__GroupId: 'custom.converter', Kafka__Input__Topic: 'test.root', Kafka__DependencyResultsTopic: 'test.summary',
       Kafka__Output__Topic: 'test.requests'}},
-    zabbixrequests2api: {environment: {Kafka__Input__GroupId: 'custom.writer', Kafka__Input__Topic: 'test.requests',
+    zabbixrequests2api: {environment: {DEPENDENCIES_URL:'http://cmdbdependencies2kafka:8080',
+      DEPENDENCIES_ADMIN_TOKEN:environment.DEPENDENCIES_ADMIN_TOKEN, Kafka__Input__GroupId: 'custom.writer', Kafka__Input__Topic: 'test.requests',
       Kafka__Output__Topic: 'test.responses', Kafka__BindingOutput__Topic: 'test.bindings'}},
     zabbixbindings2cmdbuild: {environment: {Kafka__Input__GroupId: 'custom.writeback', Kafka__Input__Topic: 'test.bindings'}}
   }};
@@ -48,6 +49,10 @@ async function check(model, expected, ...args) {
 
 test('standard deployment requires an unconditional worker and a dedicated shared admin token', async () => {
   const model = compose({LOGS_ENABLED:'true'});
+  const writer = model.services.zabbixrequests2api.environment;
+  writer.DEPENDENCIES_ADMIN_TOKEN = 'mismatched';
+  await check(model);
+  writer.DEPENDENCIES_ADMIN_TOKEN = environment.DEPENDENCIES_ADMIN_TOKEN;
   const ui = model.services['monitoring-ui-api'].environment;
   for (const token of ['', ' ', 'REPLACE_TOKEN', 'secret://org.admin', ' AAPM://org.admin', 'mismatched']) {
     ui.DEPENDENCIES_ADMIN_TOKEN = token;

@@ -95,7 +95,7 @@ public sealed class ZabbixBindingEventPublisher : IZabbixBindingEventPublisher, 
 
     internal static bool ShouldPublish(ZabbixProcessingResult result)
     {
-        return result.Success
+        return result.Success && result.Lifecycle?.Action != "disable"
             && (result.ZabbixRequestSent || result.IsCreateReplay)
             && (string.Equals(result.Method, "host.create", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(result.Method, "host.update", StringComparison.OrdinalIgnoreCase)

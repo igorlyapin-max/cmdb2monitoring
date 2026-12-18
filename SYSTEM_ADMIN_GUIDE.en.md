@@ -260,7 +260,7 @@ If the main CI response omits the Host ID field or an active additional binding 
 
 When a retry is blocked, the journal explains why: processing disabled, index or Kafka not ready, class disabled, CI missing or dependency revision superseded. HTTP 409 does not increment the retry counter. The previous reasons, `partial` flag and attempt identifiers remain available until the new publication is confirmed.
 
-Inject the same dedicated random secret into both services as `DEPENDENCIES_ADMIN_TOKEN`. A `secret://` or `aapm://` reference here prevents startup. This does not affect PAM support for Kafka and CMDBuild.
+Inject the same dedicated random secret into `cmdbdependencies2kafka`, `monitoring-ui-api` and `zabbixrequests2api` as `DEPENDENCIES_ADMIN_TOKEN`. A `secret://` or `aapm://` reference here prevents startup. This does not affect PAM support for Kafka and CMDBuild.
 
 Merge with manual Zabbix changes:
 - `groups[]`, `templates[]`, `tags[]`, `macros[]`, and `inventory` are applied as a merge with the current host state;
@@ -320,3 +320,31 @@ The empty main Host ID filter also considers the main profile's explicit `zabbix
 Drain manual runs before upgrading. Update the converter, then the worker and UI. Older manual messages without a revision are unsupported. ID token groups require the `openid` scope. Environment overrides belonging to inactive providers do not block a change of sign-in method.
 
 Upgrade the converter before the worker and UI. Keep the SQLite volume for automatic schema migration. Protect the preview and journal data; completed runs expire according to `retentionDays`. With automatic processing off, manual jobs require Kafka Write on `CMDB_WEBHOOKS_TOPIC` and `DEPENDENCIES_DLQ_TOPIC`, Read on `DEPENDENCY_RESULTS_TOPIC` and `ZABBIX_RESPONSES_TOPIC`, group access to `DEPENDENCIES_GROUP_ID` and topic metadata. The BFF uses the worker API. Card write access is not required to initiate a run.
+
+## Zabbix host lifecycle
+
+Set both actions under **Administration → Event routes**. Under **Monitoring Rules → Profiles**, override or inherit each action independently. Save the profile and then save and apply the shared draft. Publishing requires editor or admin access and `RULES_ACTIVE_WRITE_ENABLED`. Enabling disable or delete requires policy confirmation.
+
+| Situation | Trigger |
+| --- | --- |
+| CI deletion | The delete webhook arrives. Profile conditions and template matches do not matter. |
+| Lost eligibility | On a published update, including manual or dependency recalculation, an active profile of the class fails its condition or none of its template rules match. Groups, tags and macros do not determine eligibility. |
+
+Both actions default to **Do nothing** in new starters. For files without `hostLifecycle`, a published delete route means **Delete** on CI deletion; an unpublished route means **Do nothing**. The next UI publication writes this explicitly. Review the choice and delete webhook before enabling processing. Editing rules or disabling or deleting a profile does not trigger a recalculation.
+
+* **Do nothing** leaves the host unchanged.
+* **Disable** sets status 1 and the `cmdb2monitoring.disabled` reason tag, retaining bindings, groups, templates and history. When eligibility returns, the rules restore the status of automatically disabled hosts only. Manually disabled hosts stay disabled.
+* **Delete** is irreversible. CI deletion needs no further confirmation. For lost eligibility, check the class, CI ID, profile and host under **Monitoring Rules → Rule Control**. Only an admin can approve or cancel a single request. Refresh to check the outcome: approval does not mean deletion has completed.
+
+For example, disabling an ICMP profile when a CI becomes critical does not affect the other profiles of the CI. Missing data, failed binding reads, empty matched outputs and template conflicts must not trigger deletion. Disable and delete require one exact `cmdb2monitoring.identity` match. Reconcile older untagged hosts manually; neither a name nor an IP address proves ownership.
+
+The worker stores requests in SQLite even when automatic recalculation is off. Approval checks the rules revision and current data, then schedules a targeted profile recheck via Kafka. The writer rechecks the host and request before deletion. For stale or failed requests verify the actual host state before recalculating. Wait for the old binding to clear before recreating a host. Check writeback if the old ID remains.
+
+In Compose, the writer, BFF and worker share a dedicated `DEPENDENCIES_ADMIN_TOKEN`. The writer and BFF use `DEPENDENCIES_URL=http://cmdbdependencies2kafka:8080` (development: `http://127.0.0.1:5084`). Keep /admin internal. The worker needs CMDBuild, the current rules file, Kafka and persistent state storage. Keep `CMDBUILD_SOURCE_ID` stable across upgrades.
+
+### Checks and recovery
+
+* Only a 404 for the main CI during a delete event may stand in for an absent Host ID. The writer still requires one exact identity tag for the source, CI and profile. No match and no binding means no change. Conflicting bindings, multiple matches, permission or connection errors block the action.
+* Publishing a new or reactivated profile with an inherited disable/delete action or reopening update processing can require confirmation. Git export does not activate the draft. Manual runs use the current published revision; repeat the search after changing it.
+* On upgrade the worker marks pending, approved and sent requests with pre-v2 fingerprints as stale. Recalculate and review them again. The new fingerprint includes fields excluded from automatic indexing.
+* After 10 minutes without progress, approved/sent requests fail. An executing request with no confirmed result becomes `uncertain`; a lost Zabbix reply can cause this sooner. Check the host, binding and operation ID in the logs before taking any further action. Never repeat deletion blindly. A matching success receipt may still confirm deletion.

@@ -37,8 +37,9 @@ public static class ConversionRulesSchemaValidator
         using var document = JsonDocument.Parse(json);
         SelectionStrategies.ValidateCasing(document.RootElement, errors);
         if (rules.Defaults.Tags.Concat(rules.TagSelectionRules.SelectMany(rule => rule.Tags))
-            .Any(item => string.Equals(item.Tag?.Trim(), "cmdb2monitoring.identity", StringComparison.OrdinalIgnoreCase)))
-            errors.Add("The tag cmdb2monitoring.identity is reserved for the Zabbix writer.");
+            .Any(item => string.Equals(item.Tag?.Trim(), "cmdb2monitoring.identity", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.Tag?.Trim(), "cmdb2monitoring.disabled", StringComparison.OrdinalIgnoreCase)))
+            errors.Add("The tag cmdb2monitoring.identity or cmdb2monitoring.disabled is reserved for the Zabbix writer.");
         ValidateProperties(document.RootElement, "$", errors);
         ValidateSourceFields(rules, errors);
         ValidateConditionRules(rules, errors);
@@ -66,6 +67,12 @@ public static class ConversionRulesSchemaValidator
             foreach (var property in element.EnumerateObject())
             {
                 var propertyPath = $"{path}.{property.Name}";
+                if (property.Name.Equals("hostLifecycle", StringComparison.OrdinalIgnoreCase)
+                    && (path == "$" || path.StartsWith("$.hostProfiles[", StringComparison.Ordinal))
+                    && (!property.NameEquals("hostLifecycle") || property.Value.ValueKind != JsonValueKind.Object
+                        || property.Value.EnumerateObject().Any(p => p.Name is not ("onEntityDelete" or "onNoMatch")
+                            || p.Value.ValueKind != JsonValueKind.String || p.Value.GetString() is not ("ignore" or "disable" or "delete"))))
+                    errors.Add($"{propertyPath}: expected onEntityDelete/onNoMatch with ignore, disable or delete.");
                 if (property.Name.Equals("enabled", StringComparison.OrdinalIgnoreCase)
                     && !property.NameEquals("enabled") && !path.Equals("$.source.fields", StringComparison.OrdinalIgnoreCase))
                 {
@@ -168,6 +175,11 @@ public static class ConversionRulesSchemaValidator
 
     private static void ValidateEventRoutingRules(ConversionRulesDocument rules, List<string> errors)
     {
+        if (!rules.EventRoutingRules.Any(r => string.Equals(r.EventType, "delete", StringComparison.OrdinalIgnoreCase))
+            && (rules.HostLifecycle?.OnEntityDelete is "disable" or "delete"
+                || rules.HostProfiles.Any(p => p.Enabled && p.HostLifecycle?.OnEntityDelete is "disable" or "delete")))
+            errors.Add("Active onEntityDelete policy requires a delete route.");
+
         var duplicateEventTypes = rules.EventRoutingRules
             .Select((route, index) => new { EventType = (route.EventType ?? string.Empty).Trim(), Index = index })
             .Where(item => !string.IsNullOrWhiteSpace(item.EventType))

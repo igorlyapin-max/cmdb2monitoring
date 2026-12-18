@@ -41,7 +41,7 @@ static class DiagnosticChecks
             var result = await resolver.ResolveAsync(source, rules, default);
             var bindings = new CmdbZabbixHostBindingResolver(http, options, logs.CreateLogger<CmdbZabbixHostBindingResolver>());
             var host = await bindings.ResolveHostIdAsync(source, "main", true, default);
-            if (result.SourceFields["level"] != "private-output" || result.SourceFields["broken"] != "private-input"
+            if (result.SourceFields["level"] != "private-output" || result.SourceFields.ContainsKey("broken") || !result.UnavailableFields.Contains("broken")
                 || host != "89001234567") throw new Exception("Test did not exercise actual CMDBuild values");
 
             var fixture = new ConversionFixture { Debug = debug, Logs = logs };

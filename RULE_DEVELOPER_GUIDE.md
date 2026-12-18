@@ -242,3 +242,18 @@ Dynamic target разрешен только для:
 - Reference/domain leaf update не ожидается без события исходной карточки.
 - Logical Control не показывает критичных ошибок.
 - Save-as файл и webhook artifact переданы администратору или опубликованы в согласованном процессе.
+
+## hostLifecycle
+
+Одинаковые ключи в корне и в каждом hostProfiles[]. Пропуск поля в профиле наследует только это действие. Допустимые значения: ignore, disable, delete. Пример фрагмента (остальные поля профиля не показаны):
+
+```json
+{
+  "hostLifecycle": { "onEntityDelete": "disable", "onNoMatch": "ignore" },
+  "hostProfiles": [{ "name": "main", "hostLifecycle": { "onNoMatch": "delete" } }]
+}
+```
+
+В этом примере удаление КЕ отключает узел, потеря соответствия main создаёт заявку. События create/update остаются входными фильтрами. UI вычисляет publish для delete при публикации. Не задавайте служебные теги cmdb2monitoring.identity и cmdb2monitoring.disabled в правилах. [Порядок применения](SYSTEM_ADMIN_GUIDE.md#жизненный-цикл-узла-zabbix).
+
+`POST /api/rules/dry-run` возвращает `decisions[]` по профилям. Смотрите `policy`, `action`, `reason` и `approvalRequired`, а не только метод входного маршрута. `ownershipVerified` всегда false: предпросмотр не обращается к Zabbix. Неизвестный lookup или отсутствие поля условия не доказывают потерю соответствия (`lifecycle_data_unavailable`). Явно пустое поле считается известным. Стратегия firstMatch останавливается на первом пригодном совпадении по приоритету.

@@ -12,7 +12,7 @@ using ZabbixRequests2Api.Zabbix;
 
 namespace ZabbixRequests2Api.Processing;
 
-public sealed class KafkaZabbixRequestWorker(
+public sealed partial class KafkaZabbixRequestWorker(
     IOptions<KafkaOptions> kafkaOptions,
     IOptions<ProcessingOptions> processingOptions,
     ZabbixRequestReader requestReader,
@@ -26,7 +26,8 @@ public sealed class KafkaZabbixRequestWorker(
     IServiceMetrics metrics,
     IOptions<WorkerRuntimeOptions> workerOptions,
     IOptions<ExtendedDebugLoggingOptions> debugLoggingOptions,
-    ILogger<KafkaZabbixRequestWorker> logger) : BackgroundService
+    ILogger<KafkaZabbixRequestWorker> logger,
+    LifecycleApprovalClient? approvals = null) : BackgroundService
 {
     private const string IdentityTag = "cmdb2monitoring.identity";
     private readonly object inFlightLock = new();
@@ -270,6 +271,12 @@ public sealed class KafkaZabbixRequestWorker(
         {
             metrics.Increment("event_route_mismatch");
             result = Reject(request, "event_route_mismatch", "Kafka route does not match the Zabbix request.");
+            if (request.Lifecycle is not null)
+            {
+                await PublishDeadLetterAsync(consumed, "event_route_mismatch", "Invalid lifecycle request.",
+                    correlationId, request.RulesVersion, null, cancellationToken);
+                metrics.Increment("dead_letter_published");
+            }
         }
         if (string.IsNullOrWhiteSpace(result.CorrelationId))
         {
@@ -348,7 +355,7 @@ public sealed class KafkaZabbixRequestWorker(
             publishCommitMs);
     }
 
-    private bool MatchesIncomingRoute(ZabbixRequestDocument request, Headers? headers)
+    internal bool MatchesIncomingRoute(ZabbixRequestDocument request, Headers? headers)
     {
         var input = kafkaOptions.Value.Input;
         var method = headers?.Where(h => h.Key == input.MethodHeaderName).ToArray() ?? [];
@@ -364,6 +371,7 @@ public sealed class KafkaZabbixRequestWorker(
                 && !string.Equals(eventType, body.GetString(), StringComparison.OrdinalIgnoreCase)) return false;
             eventType = body.GetString();
         }
+        if (request.Lifecycle is { } intent) return ValidIntent(request, intent, eventType);
         // Standalone JSON-RPC tools have no CMDB event contract.
         return eventType is null || ZabbixEventRoute.Matches(eventType, request.Method,
             request.FallbackForMethod, request.CreateOnUpdateWhenMissing);
@@ -471,6 +479,17 @@ public sealed class KafkaZabbixRequestWorker(
         ZabbixRequestDocument request,
         CancellationToken cancellationToken)
     {
+        if (request.Lifecycle is { } intent)
+        {
+            if (!ValidIntent(request, intent, ReadString(request.Root.GetProperty("cmdb2monitoring"), "eventType")))
+                return Reject(request, "event_route_mismatch", "Invalid lifecycle action.");
+            var lifecycleResult = await ProcessLifecycleAsync(request, intent, cancellationToken);
+            if (!lifecycleResult.Success) metrics.Increment("lifecycle_refused");
+            logger.LogInformation("Lifecycle {OperationId} action {Action} reason {Reason} profile {Profile} outcome {Outcome}",
+                intent.OperationId, intent.Action, intent.Reason, request.HostProfileName, lifecycleResult.LifecycleOutcome ?? lifecycleResult.DiagnosticErrorCode);
+            return lifecycleResult with { Lifecycle = intent };
+        }
+
         var shape = ZabbixRequestValidator.ValidateShape(request);
         if (!shape.IsValid) return ValidationFailure(request, shape);
 
@@ -480,7 +499,7 @@ public sealed class KafkaZabbixRequestWorker(
             return await ExecuteValidatedAsync(request, cancellationToken);
 
         var byIdentity = create || fallback;
-        var invalid = ValidateIdentityPayload(request, byIdentity) ?? ValidateProtectedHostPayload(request);
+        var invalid = ValidateIdentityPayload(request, byIdentity || request.Method.Equals("host.delete", StringComparison.OrdinalIgnoreCase)) ?? ValidateProtectedHostPayload(request);
         if (invalid is not null) return invalid;
 
         var update = IsDirectUpdateRequest(request) || request.IsUpdateFallback;
@@ -515,10 +534,15 @@ public sealed class KafkaZabbixRequestWorker(
         var merged = requestReader.Read(request.EntityId, BuildHostUpdateRequestJson(request, desired, target), requestedHost);
         var conflict = await CheckNamesAsync(merged, target.HostId, lookupHost: null, cancellationToken);
         var outcome = conflict ?? await ExecuteValidatedAsync(merged, cancellationToken);
+        if (outcome.Success && CanRecover(target) && ReadString(merged.Params, "status") == "0")
+        {
+            metrics.Increment("lifecycle_recovered");
+            return outcome with { LifecycleOutcome = "recovered" };
+        }
         return outcome.Success ? outcome : outcome with { Host = target.Host };
     }
 
-    private static ZabbixProcessingResult? ValidateIdentityPayload(ZabbixRequestDocument request, bool required)
+    private static ZabbixProcessingResult? ValidateIdentityPayload(ZabbixRequestDocument request, bool required, bool lookupOnly = false)
     {
         if (required && request.Identity is null)
             return Reject(request, "missing_host_identity", "A trusted host identity is required for create and fallback.");
@@ -527,7 +551,7 @@ public sealed class KafkaZabbixRequestWorker(
             || identity.AsSpan(3).ContainsAnyExcept("0123456789abcdef")))
             return Reject(request, "invalid_host_identity", "Invalid host identity format.");
 
-        foreach (var payload in new[] { request.Params, request.FallbackCreateParams, request.FallbackUpdateParams })
+        foreach (var payload in new[] { lookupOnly ? default : request.Params, request.FallbackCreateParams, request.FallbackUpdateParams })
         {
             if (payload.ValueKind != JsonValueKind.Object) continue;
             if (payload.EnumerateObject().Any(p => !p.NameEquals("tags") && SameScalar(p.Name, "tags")))
@@ -535,7 +559,7 @@ public sealed class KafkaZabbixRequestWorker(
             if (!payload.TryGetProperty("tags", out var tags)) continue;
             if (tags.ValueKind != JsonValueKind.Array)
                 return Reject(request, "invalid_tags", "Host tags must be an array.");
-            if (tags.EnumerateArray().Any(IsIdentityTag))
+            if (tags.EnumerateArray().Any(item => IsIdentityTag(item) || IsDisabledTag(item)))
                 return Reject(request, "reserved_host_tag", "The host identity tag is writer-owned.");
         }
 
@@ -549,7 +573,7 @@ public sealed class KafkaZabbixRequestWorker(
         var ids = byIdentity ? [] : ReadMutationHostIds(request).OfType<string>().Distinct().ToArray();
         var query = new Dictionary<string, object>
         {
-            ["output"] = new[] { "hostid", "host", "name" },
+            ["output"] = new[] { "hostid", "host", "name", "status" },
             ["selectTags"] = new[] { "tag", "value" }
         };
         if (byIdentity)
@@ -586,7 +610,7 @@ public sealed class KafkaZabbixRequestWorker(
             if (protection is not null) return ([], protection);
 
             var markers = host.Tags.Where(IsIdentityTag).ToArray();
-            if (!byIdentity && markers.Length == 0) continue;
+            if (!byIdentity && markers.Length == 0 && update) continue;
             if (markers.Length != 1 || request.Identity is null
                 || ReadString(markers[0], "tag") != IdentityTag || ReadString(markers[0], "value") != request.Identity)
                 return ([], Reject(request, "host_identity_conflict", "Host identity could not be verified; manual reconciliation required."));
@@ -914,6 +938,7 @@ public sealed class KafkaZabbixRequestWorker(
             ReadString(host, "hostid")!,
             ReadString(host, "host"),
             ReadString(host, "name"),
+            ReadString(host, "status"),
             ReadInterfaces(host),
             ReadTemplateIds(host),
             ReadObjectArray(host, host.TryGetProperty("hostgroups", out _) ? "hostgroups" : "groups"),
@@ -1011,8 +1036,17 @@ public sealed class KafkaZabbixRequestWorker(
             writer.WriteString("hostid", hostInfo.HostId);
             var templateIdsToClear = ReadObjectArrayValues(updateParams, "templates_clear", "templateid")
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var recover = CanRecover(hostInfo) && ReadString(updateParams, "status") == "0";
+            var tags = recover ? hostInfo.Tags.Where(tag => !IsDisabledTag(tag)).ToArray() : hostInfo.Tags;
+            if (recover && !updateParams.TryGetProperty("tags", out _))
+            {
+                writer.WritePropertyName("tags");
+                JsonSerializer.Serialize(writer, tags);
+            }
             foreach (var property in updateParams.EnumerateObject())
             {
+                if (string.Equals(property.Name, "status", StringComparison.OrdinalIgnoreCase)
+                    && hostInfo.Status == "1" && !recover) continue;
                 if (string.Equals(property.Name, "hostid", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -1042,7 +1076,7 @@ public sealed class KafkaZabbixRequestWorker(
                 if (string.Equals(property.Name, "tags", StringComparison.OrdinalIgnoreCase)
                     && property.Value.ValueKind == JsonValueKind.Array)
                 {
-                    WriteMergedTags(writer, property.Value, hostInfo.Tags);
+                    WriteMergedTags(writer, property.Value, tags);
                     continue;
                 }
 
@@ -1542,6 +1576,7 @@ public sealed class KafkaZabbixRequestWorker(
         string HostId,
         string? Host,
         string? Name,
+        string? Status,
         ZabbixInterfaceLookupInfo[] Interfaces,
         string[] TemplateIds,
         JsonElement[] Groups,

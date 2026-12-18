@@ -45,17 +45,18 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
         ["payload"] = new JsonObject { ["id"] = 7, ["className"] = "Server", ["code"] = "node-7" }
     };
 
-    public static ConversionRulesDocument Profiles(bool suppressed = false)
+    public static ConversionRulesDocument Profiles(bool suppressed = false, string? policy = null, string eventType = "update")
     {
         var always = new RuleCondition { Expression = new() { Operator = "always" } };
         return new ConversionRulesDocument
         {
+            HostLifecycle = policy is null ? null : new(policy, policy),
             Source = new() { Fields = new() { ["code"] = new() { Source = "code" } } },
             EventRoutingRules =
             [
                 new()
                 {
-                    EventType = "update", Method = "host.update", TemplateName = "hostUpdateJsonRpcRequestLines",
+                    EventType = eventType, Method = "host." + eventType, TemplateName = eventType == "update" ? "hostUpdateJsonRpcRequestLines" : "hostDeleteJsonRpcRequestLines",
                     RequiresZabbixHostId = true,
                     FallbackMethod = "host.get", FallbackTemplateName = "hostGetByHostJsonRpcRequestLines",
                     RequiredFields = ["entityId", "className"]
@@ -68,7 +69,7 @@ sealed class ConversionFixture : IConversionRulesProvider, IProcessingStateStore
                 Name = profile, IsMainProfile = profile == "main", When = new() { Expression = new() { Field = "className", Operator = "equals", Value = "Server" } },
                 HostNameTemplate = profile + "-<#= Model.EntityId #>"
             }).ToArray(),
-            TemplateSelectionRules = new[] { "main", "mgmt" }.Select(profile => new SelectionRule
+            TemplateSelectionRules = policy is not null ? [] : new[] { "main", "mgmt" }.Select(profile => new SelectionRule
             {
                 When = new() { Expression = new()
                 {

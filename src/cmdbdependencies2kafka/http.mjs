@@ -20,6 +20,8 @@ export function metrics(engine) {
   const c = engine.counters;
   const age = timestamp => timestamp ? Math.max(0,(engine.clock()-new Date(timestamp).getTime())/1000) : 0;
   return Object.entries({
+    lifecycle_pending:engine.lifecycle.pending(),
+    lifecycle_refused_total:engine.store.meta('lifecycleRefused',0),
     manual_revision_conflicts_total:engine.store.meta('manualConflicts',0),
     manual_stopped_total:engine.store.meta('manualStopped',0),
     manual_read_failures_total:engine.store.meta('manualReadFailures',0),
@@ -67,6 +69,16 @@ export function createApi(engine,env) {
       if (!token || !timingSafeEqual(hash(req.headers.authorization || ''),hash('Bearer '+token)))
         return json(401,{error:'unauthorized'});
       if (req.method==='GET' && path==='/admin/status') return json(200,engine.status());
+      if (req.method==='GET' && path==='/admin/lifecycle') {
+        const offset=Number(searchParams.get('offset') ?? 0);
+        if (!Number.isSafeInteger(offset) || offset<0) invalid('Invalid page');
+        return json(200,engine.lifecycle.page(offset));
+      }
+      const lifecycle=path.match(/^\/admin\/lifecycle\/(propose|claim|done|failed|approve|cancel)$/);
+      if (req.method==='POST' && lifecycle) {
+        await engine.lifecycle.command(lifecycle[1],await body(req));
+        return json(200,{ok:true});
+      }
       const manual=engine.manual;
       if (path==='/admin/manual/search' && req.method==='POST') {
         const input=await body(req);

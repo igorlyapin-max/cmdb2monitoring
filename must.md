@@ -78,7 +78,7 @@
 - `create` должен приводить к `host.create`.
 - `update` без `zabbix_hostid` должен начинаться с `host.get`. Несовпадение события, метода и шаблона блокирует изменение. Ошибка чтения привязки не означает отсутствие ID.
 - Для любого подходящего профиля при `update` без Host ID writer восстанавливает привязку по единственному точному совпадению тега. При отсутствии совпадений и свободных корректных именах он проверяет `fallbackCreateParams` и выполняет `host.create` независимо от маршрута `create`. При недоступном сохранённом ID, неоднозначности или ошибке чтения создание запрещено.
-- `delete` без `zabbix_hostid` должен проходить через fallback `host.get -> host.delete`.
+- При удалении КЕ и потере соответствия независимо применять `hostLifecycle.onEntityDelete` и `onNoMatch` с переопределением в профиле. Отключение и удаление требуют единственного точного совпадения `cmdb2monitoring.identity` и проверки имеющейся привязки. Удаление при потере соответствия требует подтверждения admin и повторной проверки; ошибка чтения не означает потерю соответствия.
 - Служебная metadata `cmdb2monitoring` допустима только во внутреннем Kafka request. Перед вызовом Zabbix API она должна удаляться.
 - Перед `host.create` и `host.update` проверять наличие:
   - host groups;
@@ -147,7 +147,7 @@ git diff --check
 - `create`: CMDBuild -> Kafka -> Zabbix `host.create` -> response topic -> host есть в Zabbix.
 - `update`: CMDBuild -> Kafka -> fallback `host.get -> host.update` -> response topic -> поля реально изменились в Zabbix.
 - `update` с новым дополнительным profile при отключённом маршруте `create`: CMDBuild -> Kafka -> fallback `host.get -> host.create` -> response topic -> дополнительный host есть в Zabbix.
-- `delete`: CMDBuild -> Kafka -> fallback `host.get -> host.delete` -> response topic -> host отсутствует в Zabbix.
+- `delete` при `onEntityDelete=delete`: CMDBuild -> Kafka -> проверка принадлежности через `host.get` -> `host.delete` -> response topic -> host отсутствует в Zabbix.
 
 Для конфигов:
 

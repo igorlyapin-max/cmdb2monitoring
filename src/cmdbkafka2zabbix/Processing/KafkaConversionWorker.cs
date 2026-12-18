@@ -218,7 +218,7 @@ public sealed class KafkaConversionWorker(
             source = eventReader.Read(consumed.Message.Value ?? throw new JsonException("Empty Kafka value."), rules);
             if (source.RecalculationId is not null || headerCorrelation is null)
                 correlationId = KafkaCorrelation.Ensure(source.CorrelationId ?? correlationId);
-            if (source.RulesRevision is null || source.RulesRevision == revision)
+            if ((source.RulesRevision is null || source.RulesRevision == revision) && !string.Equals(source.EventType, "delete", StringComparison.OrdinalIgnoreCase))
                 source = await fieldResolver.ResolveAsync(source, rules, cancellationToken);
             readResolveMs = stageStopwatch.ElapsedMilliseconds;
             logger.LogBasic(
@@ -275,7 +275,11 @@ public sealed class KafkaConversionWorker(
         stageStopwatch.Restart();
         IReadOnlyList<ZabbixConversionResult> results = source.RulesRevision is { } expected && expected != revision
             ? [ZabbixConversionResult.Skipped(source, "host.update", "manual_rules_changed")]
-            : await converter.ConvertAsync(source, rules, cancellationToken);
+            : await converter.ConvertAsync(source with
+            {
+                RulesRevision = revision,
+                DeliveryId = $"{consumed.Topic}:{consumed.Partition.Value}:{consumed.Offset.Value}"
+            }, rules, cancellationToken);
         convertMs = stageStopwatch.ElapsedMilliseconds;
         var publishableResults = results.Where(result => result.ShouldPublish).ToArray();
         string? SkipReason(ZabbixConversionResult result) =>

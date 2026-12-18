@@ -96,6 +96,20 @@ test('catalog and active profiles scope naming, RHS alternatives, nested interfa
   assert.ok(!JSON.stringify(plan).includes('private-password'));
 });
 
+test('approval fingerprint includes a related field excluded from the automatic index',async t=>{
+  const cards={Server:[{_id:1,OwnerRef:2}],Owner:[{_id:2,Level:'low'}]};
+  mockCmdb(t,{attributes:{Server:[ref('OwnerRef','Owner')],Owner:[{name:'Level',type:'string'}]},cards});
+  const graph=createGraph(config);
+  const rules=rulesFor({level:field('OwnerRef','Server.OwnerRef.Level')},['level']);
+  const plan=await graph.discover(rules,{className:'Server',fields:{},approval:true});
+  const read=()=>graph.project(plan,'Server','1',{...settings,excludedFields:['Level']});
+  const before=await read();
+  cards.Owner[0].Level='high';
+  const after=await read();
+  assert.deepEqual(after.payload,before.payload);
+  assert.notEqual(after.hash,before.hash);
+});
+
 test('active Regex and RegexReplace inputs reach edges; pattern, replacement and disabled rules do not', async t => {
   const attributes = { Server: [ref('Office', 'Site'), ref('Service', 'App'), ref('Other', 'Unused')],
     Site: [{ name: 'Label' }], App: [{ name: 'Name' }], Unused: [] };

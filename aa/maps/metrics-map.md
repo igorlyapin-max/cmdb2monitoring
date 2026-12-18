@@ -97,3 +97,6 @@ Prometheus alert rules находятся в `deploy/observability/prometheus/cm
 | M-060 | M1 | cmdbdependencies2kafka | `dependency_manual_read_failures_total`, counter | Нет | Ошибки чтения при ручной выборке и пересчёте | Состояние очереди | Реализовано |
 | M-061 | M1 | cmdbdependencies2kafka | `dependency_queue_recovered_total`, counter | Нет | Задачи очереди, восстановленные при запуске | Состояние очереди | Реализовано |
 | M-062 | M1 | cmdbdependencies2kafka | `dependency_queue_recovery_errors_total`, counter | Нет | Обнаруженные при восстановлении незавершённые задачи отменённых операций | Состояние очереди | Реализовано |
+| M-063 | M1 | cmdbdependencies2kafka | `dependency_lifecycle_pending`, gauge | Нет | Заявки на удаление ждут решения | Контроль правил | Реализовано |
+| M-064 | M1 | cmdbdependencies2kafka | `dependency_lifecycle_refused_total`, counter | Нет | Переходы в cancelled, stale, failed и uncertain, включая замену заявки и тайм-аут | Контроль правил | Реализовано |
+| M-065 | M0 | zabbixrequests2api | `cmdb2monitoring_events_total`, counter | name=lifecycle_disabled, lifecycle_recovered, lifecycle_deleted, lifecycle_refused | Отключение, возврат мониторинга, удаление и отказ | Жизненный цикл | Реализовано |

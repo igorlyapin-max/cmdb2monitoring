@@ -242,3 +242,18 @@ If a rule is partially inconsistent, it can be deleted or edited. Do not delete 
 - Reference/domain leaf update is not expected without a source-card event.
 - Logical Control shows no critical errors.
 - Save-as file and webhook artifact are given to the administrator or published through the agreed process.
+
+## hostLifecycle
+
+Use the same keys at the root and in each hostProfiles[] entry. Omitting a profile key inherits just that action. Allowed values: ignore, disable, delete. Example fragment (other profile fields omitted):
+
+```json
+{
+  "hostLifecycle": { "onEntityDelete": "disable", "onNoMatch": "ignore" },
+  "hostProfiles": [{ "name": "main", "hostLifecycle": { "onNoMatch": "delete" } }]
+}
+```
+
+Here CI deletion disables the host, while lost eligibility for main opens a deletion request. Create and update routes filter incoming events. The UI derives the delete route's publish flag on publication. Reserve cmdb2monitoring.identity and cmdb2monitoring.disabled for the writer. See [Zabbix host lifecycle](SYSTEM_ADMIN_GUIDE.en.md#zabbix-host-lifecycle).
+
+`POST /api/rules/dry-run` returns `decisions[]` by profile. Check `policy`, `action`, `reason` and `approvalRequired`, not just the input route method. `ownershipVerified` is always false: preview never contacts Zabbix. An unresolved lookup or missing condition input cannot prove lost eligibility (`lifecycle_data_unavailable`). An explicit empty field is a value. The firstMatch strategy stops at the first usable match in priority order.

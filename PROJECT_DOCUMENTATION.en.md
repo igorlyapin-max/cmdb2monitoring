@@ -25,7 +25,7 @@ The main flow is:
 CMDBuild webhook -> Kafka -> rules/T4 conversion -> Kafka -> Zabbix API -> Kafka response
 ```
 
-After a successful `host.create/update/delete`, a separate flow writes the reverse `CMDBuild card/profile -> Zabbix hostid` binding back to CMDBuild for audit and future exact identification.
+After a successful `host.create/update/delete` (except automatic disable), a separate flow writes the reverse `CMDBuild card/profile -> Zabbix hostid` binding back to CMDBuild for audit and future exact identification.
 
 The additional `monitoring-ui-api` component provides an operator frontend/BFF for:
 
@@ -261,7 +261,8 @@ The rules file defines:
 - selection of proxy, proxy group, Zabbix interfaces[] profiles, host status, TLS/PSK, host macros, inventory fields, maintenances, and value maps;
 - `monitoringSuppressionRules` for objects that must not be put on monitoring;
 - T4 templates for JSON-RPC;
-- fallback `host.get -> host.update/delete` when the Zabbix hostid is absent from both the incoming event and stored CMDBuild binding data;
+- fallback `host.get -> host.update` when neither the event nor the stored binding provides an ID;
+- [Zabbix host lifecycle](SYSTEM_ADMIN_GUIDE.en.md#zabbix-host-lifecycle): configure ignore, disable or delete independently for CI deletion and lost eligibility in **Administration → Event routes**. Profiles can override each setting. Deletion on lost eligibility requires individual admin approval in **Monitoring Rules → Rule Control**;
 - an eligible `update` can create an unbound host for main and additional profiles, including those using the name builder. Routes filter incoming CMDBuild events: disabling `create` does not prevent creation on `update`. An enabled `update` requires `method=host.update`, `fallbackMethod=host.get` and a nonempty `hostGetByHostJsonRpcRequestLines` fallback template.
 
 Zabbix host identity during `update/delete`:
@@ -270,7 +271,7 @@ Zabbix host identity during `update/delete`:
 - priority 2: stored CMDBuild reverse binding. For the main profile, `cmdbkafka2zabbix` reads the source card and uses `Cmdbuild:MainHostIdAttributeName`, default `zabbix_main_hostid`. For an additional profile, it reads `Cmdbuild:BindingClassName`, default `ZabbixHostBinding`, and looks for an active card by `OwnerClass + OwnerCardId + HostProfile`;
 - priority 3: exact match of the writer-managed `cmdb2monitoring.identity` tag. Configure a permanent, unique `CMDBUILD_SOURCE_ID` for each source deployment. The tag hashes the source ID, class, card ID and profile. A matching name is not evidence of ownership;
 - a stored ID not returned by Zabbix means `host_binding_not_found`: check access and reconcile manually, never create a replacement. A failed CMDBuild lookup stops that profile (`host_binding_lookup_failed`). Only an absent ID allows tag recovery. A single tag match updates the existing host and restores the binding. No match allows creation only with a matching monitoring template, valid available names and valid create parameters. Ambiguous results and lookup failures block writes;
-- after `host.get`, `zabbixrequests2api` reads the found `hostid`, existing interfaces/templates, and builds the actual `host.update` or `host.delete`;
+- before disabling or deleting, the writer requires a unique exact identity tag match and checks any known host ID;
 - a replayed create restores the binding only on a single verified tag match. Conflicting tags or an ambiguous result require manual reconciliation. For untagged old hosts verify ownership manually and set the correct main or additional binding in CMDBuild;
 - when the primary IP changes, the host is still found by ID or exact identity tag and the new IP is applied as an interface update. For the first interface, if no exact match exists, the first existing `interfaceid` is reused, so a primary IP change updates the existing Zabbix host. Additional interfaces depend on profile rules and type/port/address matching;
 - review enabled routes and profiles before upgrading: `hostProfiles[].createOnUpdateWhenMissing` is ignored even when false and removed on the next UI save. The first eligible update, including dependency recalculation, can now create a host.
@@ -327,7 +328,7 @@ Approving a related class, for example IP addresses used by servers, covers **al
 1. Deploy all services at the same version. Standard Compose includes one `cmdbdependencies2kafka` instance (Node.js ≥ 22.13 with `node:sqlite`). Set a dedicated, mandatory `DEPENDENCIES_ADMIN_TOKEN` for the BFF and worker via protected `deploy/production.env` or a secret store. The browser does not receive it. Do not reuse webhook or rule tokens. On upgrade move any overrides from the former `dependencies.env` into the main file, omitting `COMPOSE_PROFILES=dependencies` and the second `--env-file`. Keep the Compose project name, persistent `/app/state`, read-only rules mount and stable `CMDBUILD_SOURCE_ID`. Never reuse state for another source.
 2. After [deployment and log checks](SYSTEM_ADMIN_GUIDE.en.md#responsibilities), run `docker compose --env-file deploy/production.env -f deploy/compose.production.yml up -d` (insert the syslog overlay before `up` if used). With fresh SQLite state, `/ready` returns 200 while processing is off, with no consumer or automatic scans. Existing decisions and the enabled flag persist. Grant REST v4 read access to classes, attributes, cards, relations and lookups. Verify a publish-enabled update route. Provision [topics and group ACLs](aa/maps/kafka-access-map.md) before activation. Connection checks input and DLQ metadata, not write permissions. The dashboard identifies the affected setting; connection retries automatically.
 3. Sync the index. While disabled this discovers candidates without reading all source cards. Approve or reject classes after inspecting paths and roots. New dependencies or a changed path/root set never activate automatically. Unused decisions remain visible.
-4. Enable recalculation under Administration → General. Wait for a ready index on the dashboard. Initial indexing does not generate a bulk update. Review and explicitly apply the dependency webhook plan under Webhook settings. These triggers use the same receiver, separate `cmdbwebhooks2kafka-dependency-*` codes and `triggerType=related`. A decision alone never modifies CMDBuild. No rebuild or restart is needed. Disabling stops consumption and automatic recalculation but keeps the index, decisions and existing webhooks.
+4. Enable recalculation under Administration → General. Wait for a ready index on the dashboard. Initial indexing does not generate a bulk update. Review and explicitly apply the dependency webhook plan under Webhook settings. These triggers use the same receiver, separate `cmdbwebhooks2kafka-dependency-*` codes and `triggerType=related`. A decision alone never modifies CMDBuild. No rebuild or restart is needed. Disabling stops automatic recalculation but keeps the index, decisions and existing webhooks. Manual runs and approved deletions can still require a consumer. With only a DLQ backlog, the worker drains it using a standalone producer without starting a consumer.
 5. Change one relevant attribute on a test card. Inspect the journal, affected CIs, paths, `correlationId` and `recalculationId`. Sent means Kafka accepted the update; converted waits for writer responses. Applied requires success for each published profile. Skipped and failed are separate. Editors can read the journal; only administrators can mutate settings and tasks.
 
 **Partial failure.** For `host_binding_lookup_failed`, check CMDBuild binding read access before taking any action in Zabbix. The worker waits for all declared replies or timeout, then marks the CI `failed`. `partial=true` indicates at least one confirmed success. After fixing the issue, retry from the journal. Only failed CIs are repeated, with **all profiles** evaluated again for each. No automatic retry for this failure. On HTTP 409 (`stale_operation`), review available actions in the refreshed journal.
@@ -336,7 +337,7 @@ If the main CI response omits the Host ID field or an active additional binding 
 
 When a retry is blocked, the journal explains why: processing disabled, index or Kafka not ready, class disabled, CI missing or dependency revision superseded. HTTP 409 does not increment the retry counter. The previous reasons, `partial` flag and attempt identifiers remain available until the new publication is confirmed.
 
-Inject the same dedicated random secret into both services as `DEPENDENCIES_ADMIN_TOKEN`. A `secret://` or `aapm://` reference here prevents startup. This does not affect PAM support for Kafka and CMDBuild.
+Inject the same dedicated random secret into `cmdbdependencies2kafka`, `monitoring-ui-api` and `zabbixrequests2api` as `DEPENDENCIES_ADMIN_TOKEN`. A `secret://` or `aapm://` reference here prevents startup. This does not affect PAM support for Kafka and CMDBuild.
 
 Only a ready index permits related webhook cleanup. Decisions are checked again between deletions. Reload after a partial batch.
 
@@ -405,7 +406,7 @@ The state file stores the last successfully processed input offset; startup resu
 
 `zabbixrequests2api` protects resources owned by the suppression aggregate contour. With `Processing:ProtectManagedAggregateHosts=true`, the service does not send `host.create/update/delete` if the payload attempts to create/assign a protected marker, or if the host found before update/delete already has `cmdb2monitoring:aggregate=true` or a name from `Processing:ProtectedHostNames` (`cmdb2monitoring-suppression-aggregates` by default). This does not prevent updates to normal CMDB source hosts, even when suppression uses their triggers to recalculate aggregate dependencies.
 
-After a successful Zabbix write for `host.create`, `host.update`, or `host.delete`, the service publishes a binding event to `Kafka:BindingOutput`. The event contains `sourceClass`, `sourceCardId`, `sourceCode`, `hostProfile`, `isMainProfile`, `zabbixHostId`, `zabbixHostName`, `bindingStatus`, `rulesVersion`, `schemaVersion`, and the input offset. If source class/card id or `hostid` is missing, no binding event is published and a warning is logged. A binding publish failure does not roll back the already completed Zabbix write and does not block the normal response/offset commit, to avoid duplicate `host.create/update/delete`.
+After a successful Zabbix write for `host.create`, `host.update` (except automatic disable), or `host.delete`, the service publishes a binding event to `Kafka:BindingOutput`. The event contains `sourceClass`, `sourceCardId`, `sourceCode`, `hostProfile`, `isMainProfile`, `zabbixHostId`, `zabbixHostName`, `bindingStatus`, `rulesVersion`, `schemaVersion`, and the input offset. If source class/card id or `hostid` is missing, no binding event is published and a warning is logged. A binding publish failure does not roll back the already completed Zabbix write and does not block the normal response/offset commit, to avoid duplicate `host.create/update/delete`.
 
 ## zabbixbindings2cmdbuild
 
@@ -431,7 +432,7 @@ Main settings:
 
 The service consumes `zabbix.host.bindings.*` and applies reverse writes:
 
-- when `isMainProfile=true`, it runs `PUT /classes/{sourceClass}/cards/{sourceCardId}` and writes `zabbix_main_hostid=<hostid>`; for `host.delete` it clears the value;
+- when `isMainProfile=true`, it runs `PUT /classes/{sourceClass}/cards/{sourceCardId}` and writes `zabbix_main_hostid=<hostid>`; for `host.delete` it clears the value only if it still matches the deleted host;
 - for additional `hostProfiles`, it finds a `ZabbixHostBinding` card by `OwnerClass + OwnerCardId + HostProfile` and creates or updates `OwnerClass`, `OwnerCardId`, `OwnerCode`, `HostProfile`, `ZabbixHostId`, `ZabbixHostName`, `BindingStatus`, `RulesVersion`, and `LastSyncAt`;
 - before writing, the service compares current CMDBuild state with the binding event and skips `PUT` when `zabbix_main_hostid` or the found `ZabbixHostBinding` card already matches. This reduces duplicate binding-event noise and avoids unnecessary CMDBuild update webhooks;
 - invalid JSON is treated as a poison message: a warning is logged, state/offset are recorded, and the message is skipped;
@@ -621,7 +622,7 @@ Smoke checks:
 - `create`: CMDBuild -> Kafka -> Zabbix `host.create` -> response topic -> host exists in Zabbix;
 - `update`: CMDBuild -> Kafka -> fallback `host.get -> host.update` -> response topic -> fields changed in Zabbix;
 - `update` with a new profile: fallback `host.get -> host.create` even with the `create` route disabled;
-- `delete`: fallback `host.get -> host.delete` -> host removed from Zabbix;
+- `delete` with `onEntityDelete=delete`: identity check via `host.get` -> `host.delete` -> host removed from Zabbix;
 - binding: successful `host.create/update/delete` -> `zabbix.host.bindings.*` -> `zabbixbindings2cmdbuild` -> `zabbix_main_hostid` or `ZabbixHostBinding` updated in CMDBuild.
 
 The fast regression suite `tests/cmdbresolver` is included in `./scripts/test-configs.sh` and does not require live CMDBuild/Zabbix/Kafka. It verifies that two consecutive update events using the same resolver instance reread CMDBuild lookup values, reference leaf cards, and domain leaf cards. A separate scenario checks the full path into converter output: the updated domain leaf value must appear in dynamic `groups[]` as a host group with `createIfMissing=true`.

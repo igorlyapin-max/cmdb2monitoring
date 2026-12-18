@@ -250,6 +250,8 @@ await Check("converter: interleaved writer responses match only the originating 
     }
 });
 
+await Check("lifecycle: actual converter payload to writer, 12 combinations", LifecycleContract.Verify);
+
 await Check("full skip reports only safe codes and no fabricated request", async () =>
 {
     var fixture = new ConversionFixture { Rules = ConversionFixture.Profiles(suppressed: true) };

@@ -76,7 +76,7 @@
 
 Проверка шаблонов ниже не подтверждает конфигурацию площадки. Перед вводом в эксплуатацию выполните [проверку маршрута логов](../SYSTEM_ADMIN_GUIDE.md#зоны-ответственности) с итоговой моделью Compose. Обновляйте компоненты одновременно после завершения отправленных запросов, с резервной копией SQLite/WAL, без сброса Kafka offsets.
 
-Базовый Compose запускает одну реплику `cmdbdependencies2kafka` и настраивает маршруты ingress и конвертера. В `production.env` или хранилище секретов обязателен отдельный `DEPENDENCIES_ADMIN_TOKEN`. При обновлении перенесите прежние overrides из `dependencies.env` без выбора профиля. До включения пересчёта настройте [ACL Kafka](maps/kafka-access-map.md). Проверка без запуска:
+Базовый Compose запускает одну реплику `cmdbdependencies2kafka` и настраивает маршруты ingress и конвертера. В `production.env` или хранилище секретов обязателен отдельный `DEPENDENCIES_ADMIN_TOKEN`. При обновлении перенесите прежние overrides из `dependencies.env` без выбора профиля. Для удаления при потере соответствия `zabbixrequests2api` обращается к тому же внутреннему API (OAPI11, POST `http://cmdbdependencies2kafka:8080/admin/lifecycle/{command}`, dev `:5084`), использует серверные `DEPENDENCIES_URL` и `DEPENDENCIES_ADMIN_TOKEN`. До включения пересчёта настройте [ACL Kafka](maps/kafka-access-map.md). Проверка без запуска:
 
 Для OAPI13 разрешите исходящий HTTPS от worker к корпоративному PAM при ссылках на секреты. Доверенный CA должен быть доступен Node.js. В журналах прокси исключите query string (там может быть токен). После ротации перезапустите worker. При `LOGS_ENABLED=true` доступ нужен и при выключенном пересчёте.
 

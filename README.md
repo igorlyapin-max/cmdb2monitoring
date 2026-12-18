@@ -25,6 +25,8 @@ Run .NET commands through the repository wrapper:
 - `zabbixbindings2cmdbuild`: reads Zabbix binding events and writes `zabbix_main_hostid` / `ZabbixHostBinding` back to CMDBuild.
 - `monitoring-ui-api`: Node.js frontend/backend-for-frontend for dashboard, live processing-queue thermometers, Events Kafka browser, rules validate/dry-run/browser save-as, Conversion Rules Management edit/delete, [SAML2/OIDC/LDAP authorization with shared group mapping](SYSTEM_ADMIN_GUIDE.en.md), and CMDBuild/Zabbix catalog sync.
 
+[Zabbix host lifecycle](SYSTEM_ADMIN_GUIDE.en.md#zabbix-host-lifecycle): configure CI deletion and lost eligibility separately. Deletion on lost eligibility requires admin approval and a fresh profile check. The writer, dependency worker and UI share a dedicated `DEPENDENCIES_ADMIN_TOKEN`.
+
 Dev HTTP ports:
 
 - `cmdbwebhooks2kafka`: `http://localhost:5080`, bind `0.0.0.0:5080`. Configure the CMDBuild-reachable receiver URL in `monitoring-ui-api` Runtime settings before managing webhooks.

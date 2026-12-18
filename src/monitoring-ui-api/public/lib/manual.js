@@ -1,5 +1,7 @@
 import { conditionFields, conditionSummary, validateCondition, ruleMayApplyToClass } from './condition-expression.js';
 
+import { resolveLifecycle } from './mapping-logic.js';
+
 export function createManualUi({api,el,t,currentRole,setActionStatus,state,fieldsFor,renderTree,clickTree,changeTree,inputTree}) {
   const id=name=>document.getElementById('manual'+name);
   const L=(ru,en)=>state.language==='en'?en:ru;
@@ -7,6 +9,12 @@ export function createManualUi({api,el,t,currentRole,setActionStatus,state,field
   const base='/api/dependencies/manual/';
   const post=(path,body={})=>api(base+path,{method:'POST',body});
   const status=(text,level='info')=>setActionStatus(id('Status'),text,level);
+  let searchRules, searchRevision;
+  function invalidatePreview() {
+    searchId=null;
+    page=null;
+    id('Preview').replaceChildren();
+  }
   let active=false, generation=0, searchId, page, searching=false, scanned=null, journalTimer, journalVersion=0;
   let offset=0, journalOffset=0, detailOffset=0, detailId, busy=false;
   const context={
@@ -163,7 +171,13 @@ export function createManualUi({api,el,t,currentRole,setActionStatus,state,field
     id('Preview').inert=true;
     searchProgress();
     try {
-      const {id:job}=await post('search',{...condition,expectedRevision:state.currentRules.revision,
+      // Keep the editor's base revision pinned even if another admin has published.
+      const current=await api('/api/rules/current');
+      if (version!==generation) return;
+      if (current.revision!==searchRevision) invalidatePreview();
+      searchRevision=current.revision;
+      searchRules=current.content;
+      const {id:job}=await post('search',{...condition,expectedRevision:current.revision,
         className:id('Class').value,fields,onlyEmptyMainHostId:id('Empty').checked});
       while (version===generation) {
         const result=await post('search/'+job+'/page',{offset:0});
@@ -180,7 +194,10 @@ export function createManualUi({api,el,t,currentRole,setActionStatus,state,field
         await new Promise(resolve=>setTimeout(resolve,1000));
       }
     } catch(error) {
-      if (version===generation) status(failure(error),'error');
+      if (version===generation) {
+        if (error.payload?.error==='manual_rules_changed') invalidatePreview();
+        status(failure(error),'error');
+      }
     } finally {
       if (version===generation) {
         searching=false;
@@ -239,9 +256,16 @@ export function createManualUi({api,el,t,currentRole,setActionStatus,state,field
   }
   async function start() {
     const count=page.selected;
-    if (!count || !confirm(id('Class').value+': '+count+'. '+L(
-      'Для всех подходящих профилей возможно создание или изменение узлов Zabbix. Продолжить?',
-      'Hosts may be created or updated in Zabbix for every matching profile. Continue?'))) return;
+    const actions=new Set(searchRules.hostProfiles.filter(p=>p.enabled!==false && ruleMayApplyToClass(p,id('Class').value))
+      .map(p=>resolveLifecycle(searchRules,p).onNoMatch));
+    const warning=[
+      id('Class').value+': '+count+'.',
+      L('Для всех подходящих профилей возможно создание или изменение узлов Zabbix.', 'Hosts may be created or updated in Zabbix for every matching profile.'),
+      actions.has('disable') && L('При потере соответствия возможно отключение мониторинга.', 'Hosts that no longer match may be disabled.'),
+      actions.has('delete') && L('Для узлов, потерявших соответствие, возможны заявки на удаление. Их подтверждает администратор.', 'Deletion requests for ineligible hosts require admin approval.'),
+      L('Продолжить?', 'Continue?')
+    ].filter(Boolean).join(' ');
+    if (!count || !confirm(warning)) return;
     if (page.approvalRequired && !confirm(L('Превышен порог массовой операции. Подтвердите запуск для ','Bulk approval required. Confirm run for ')+count+'?')) return;
     id('Preview').inert=true;
     id('Filters').disabled=true;
@@ -251,6 +275,9 @@ export function createManualUi({api,el,t,currentRole,setActionStatus,state,field
       status(L('Задание создано: ','Created job: ')+result.id,'success');
       journalOffset=0;
       await history();
+    } catch(error) {
+      if (error.payload?.error==='manual_rules_changed') invalidatePreview();
+      throw error;
     } finally { id('Preview').inert=false; id('Filters').disabled=false; }
   }
   const dep=key=>key==='unconfirmed'?L('Нет подтверждения','Unconfirmed'):t('dep.'+key);

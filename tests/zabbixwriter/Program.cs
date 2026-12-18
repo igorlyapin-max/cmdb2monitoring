@@ -251,19 +251,71 @@ foreach (var operation in new[] { "update", "fallback.update" })
 
 foreach (var operation in new[] { "update", "delete" })
 {
-    await Check($"{operation}: explicit ID may address untagged host only or exact identity", async api =>
+    await Check($"{operation}: explicit ID does not allow deleting untagged hosts", async api =>
     {
         api.Rows = [Existing(tags: [Marker(Other)])];
         Refused(api, await api.Process(operation), "host_identity_conflict");
-        Refused(api, await api.Process(operation, identity: null), "host_identity_conflict");
+        Refused(api, await api.Process(operation, identity: null), operation == "update" ? "host_identity_conflict" : "missing_host_identity");
         api.Rows = [Existing("77")];
         Refused(api, await api.Process(operation), operation == "update" ? "host_binding_not_found" : "host_not_found");
         api.Rows = [Existing(tags: [])];
+        if (operation == "delete")
+        {
+            Refused(api, await api.Process(operation), "host_identity_conflict");
+            return;
+        }
         var result = await api.Process(operation, identity: null);
         Expect(result.Success && result.Host == "actual" && api.Writes.Count == 1, "Explicit ID rejected");
         Expect(!api.Writes.Single().ZabbixJson.Contains(Tag), "Claimed untagged host");
     });
 }
+
+static Task<ZabbixProcessingResult> Lifecycle(WriterFixture api, string action, string reason)
+{
+    api.RpcId = new string('a',64);
+    return api.Process("get",edit:(payload, meta) =>
+    {
+        payload.AsObject().Clear();
+        payload["limit"] = 2;
+        payload["tags"] = JsonSerializer.SerializeToNode(new[] { new { tag="cmdb2monitoring.identity", value=Identity, @operator=1 } });
+        meta["eventType"] = reason == "entity_deleted" ? "delete" : "update";
+        meta["lifecycle"] = JsonSerializer.SerializeToNode(new
+        {
+            operationId = api.RpcId, revision = new string('b',64), action, reason, boundId = "42"
+        });
+    });
+}
+
+await Check("disable preserves binding and tags; only an automatic disable recovers", async api =>
+{
+    api.Rows = [Existing()];
+    var disabled = await Lifecycle(api,"disable","profile_condition_failed");
+    Expect(disabled.Success && !ZabbixBindingEventPublisher.ShouldPublish(disabled), "Disable rewrote binding");
+    var write = api.Writes.Single();
+    Expect(write.Method == "host.update" && write.Params.EnumerateObject().Count()==3
+        && write.Params.GetProperty("status").GetInt32()==1 && write.Params.GetProperty("tags").GetArrayLength()==2,
+        "Expected status and tag only");
+    api.Rows = [Existing(tags:[Marker(),new {tag="cmdb2monitoring.disabled",value="profile_condition_failed"}],status:"1")];
+    await Lifecycle(api,"disable","profile_condition_failed");
+    Expect(api.Writes.Count==1,"Duplicate disable");
+    await api.Process("update", edit:(payload, _) => payload["status"]=1);
+    Expect(api.Writes.Last().ZabbixJson.Contains("cmdb2monitoring.disabled"), "Lost automatic marker");
+    var restored = await api.Process("update");
+    Expect(restored.Success && restored.LifecycleOutcome=="recovered"
+        && !api.Writes.Last().ZabbixJson.Contains("cmdb2monitoring.disabled"), "Failed recovery");
+    api.Rows = [Existing(status:"1")];
+    await api.Process("update");
+    Expect(!api.Writes.Last().Params.TryGetProperty("status",out _), "Reset a manual disable");
+});
+await Check("delete requires identity and approval unless the CI was deleted", async api =>
+{
+    api.Rows = [Existing(tags:[])];
+    Refused(api,await Lifecycle(api,"disable","entity_deleted"),"host_identity_conflict");
+    api.Rows = [Existing()];
+    Refused(api,await Lifecycle(api,"delete","no_template_rule_matched"),"lifecycle_unavailable");
+    var result=await Lifecycle(api,"delete","entity_deleted");
+    Expect(result.Success && ZabbixBindingEventPublisher.ShouldPublish(result) && api.Writes.Single().Method=="host.delete","Missing delete");
+});
 
 await Check("fallback delete uses verified ID, not name", async api =>
 {
@@ -571,15 +623,15 @@ sealed class WriterFixture : IZabbixClient
     private bool byIdentity;
 
     public static object Marker(string value = Identity) => new { tag = Tag, value };
-    public static object Existing(string id = "42", string host = "actual", object[]? tags = null) =>
-        new { hostid = id, host, name = "Visible", tags = tags ?? [Marker()] };
+    public static object Existing(string id = "42", string host = "actual", object[]? tags = null, string status = "0") =>
+        new { hostid = id, host, name = "Visible", status, tags = tags ?? [Marker()] };
 
     public async Task<ZabbixProcessingResult> Process(string operation, string? identity = Identity,
         bool createOnMissing = false, bool configured = false, bool rename = false,
         Action<JsonNode, JsonObject>? edit = null)
     {
         var fallback = operation.StartsWith("fallback.");
-        byIdentity = fallback || operation == "create";
+        byIdentity = fallback || operation is "create" or "get";
         var method = fallback ? "host.get" : $"host.{operation}";
         var create = JsonSerializer.SerializeToNode(new
         {
@@ -632,7 +684,7 @@ sealed class WriterFixture : IZabbixClient
         using var worker = new KafkaZabbixRequestWorker(
             Options.Create(new KafkaOptions()), Options.Create(new ProcessingOptions { RetryDelayMs = 0 }), reader,
             new ZabbixRequestValidator(this, options), new ZabbixDynamicHostGroupResolver(this, options, reader),
-            this, null!, null!, null!, null!, null!, null!,
+            this, null!, null!, null!, null!, new Cmdb2Monitoring.Metrics.ServiceMetrics(), null!,
             Options.Create(new ExtendedDebugLoggingOptions()), NullLogger<KafkaZabbixRequestWorker>.Instance);
         return await worker.ProcessRequestWithRetryAsync(reader.Read("7:mgmt", json), CancellationToken.None);
     }

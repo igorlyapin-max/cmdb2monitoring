@@ -29,6 +29,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("selection strategy JSON rejects incorrect casing", StrategyCasing),
     ("selection skips disabled and empty outputs and logs safe decisions", ConverterSkipsEmptyAssignments),
     ("converter ignores legacy selection rule without hostProfile", ConverterSkipsProfileWithoutTemplateRule),
+    ("independent lifecycle policies distinguish negative matches, missing data, inactive and foreign profiles", LifecyclePolicies),
     ("converter keeps delete cleanup without template rule", ConverterKeepsDeleteCleanupWithoutTemplateRule)
 };
 
@@ -435,6 +436,14 @@ static async Task UpdateRereadsDomainLeafCards()
         ["className"] = "Server"
     }), rules, CancellationToken.None);
     AssertField(second, "domainServiceName", "Payments new");
+    foreach (var revision in new[] { 3, 4, 5, 6 })
+    {
+        cmdb.Revision = revision;
+        var result = await resolver.ResolveAsync(UpdateEvent(new() { ["id"]="server-1", ["className"]="Server" }), rules, default);
+        var empty = revision == 6;
+        if (result.EmptyFields.Contains("domainServiceName") != empty || result.UnavailableFields.Contains("domainServiceName") == empty)
+            throw new Exception($"Domain read {revision} did not distinguish errors from explicit null.");
+    }
 }
 
 static async Task UpdateMapsRereadDomainLeafIntoDynamicHostGroups()
@@ -939,6 +948,43 @@ static async Task ConverterSkipsProfileWithoutTemplateRule()
     }
 }
 
+static async Task LifecyclePolicies()
+{
+    var options = Options.Create(new ConversionRulesOptions { SourceId = "unit" });
+    var converter = new CmdbToZabbixConverter(new T4TemplateRenderer(options), options);
+    var rules = JsonSerializer.Deserialize<ConversionRulesDocument>("""
+        {
+          "hostLifecycle":{"onEntityDelete":"disable","onNoMatch":"delete"},
+          "eventRoutingRules":[{"eventType":"update","method":"host.update","publish":true},
+                                {"eventType":"delete","method":"host.delete","publish":false}],
+          "hostProfiles":[
+            {"name":"main","when":{"expression":{"operator":"all","items":[
+              {"operator":"equals","field":"className","value":"Server"},
+              {"operator":"equals","field":"level","value":"high"}]}}},
+            {"name":"second","when":{"expression":{"operator":"equals","field":"className","value":"Server"}},
+             "hostLifecycle":{"onEntityDelete":"ignore","onNoMatch":"disable"}},
+            {"name":"old","enabled":false},{"name":"other","when":{"expression":{"operator":"equals","field":"class_name","value":"Printer"}}}
+          ]
+        }
+        """, JsonSerializerOptions.Web)!;
+    var source = UpdateEvent(new() { ["id"]="7", ["className"]="Server", ["level"]="low" })
+        with { RulesRevision = new string('a',64), DeliveryId = "test:1:1" };
+    Task<IReadOnlyList<ZabbixConversionResult>> Run(CmdbSourceEvent input) => converter.ConvertAsync(input, rules, default);
+    static string? Meta(ZabbixConversionResult result, string name) =>
+        JsonNode.Parse(result.Value!)!["cmdb2monitoring"]!["lifecycle"]![name]?.GetValue<string>();
+    var update = await Run(source);
+    if (update.Count != 2 || Meta(update[0],"action") != "delete" || Meta(update[0],"reason") != "profile_condition_failed"
+        || Meta(update[1],"action") != "disable" || Meta(update[1],"reason") != "no_template_rule_matched"
+        || update.Any(result => result.Method != "host.get") || Meta(update[0],"operationId") != Meta((await Run(source))[0],"operationId"))
+        throw new Exception("Unexpected decision or unstable operation ID.");
+    var delete = await Run(source with {EventType="delete"});
+    if (Meta(delete[0],"action") != "disable" || delete[1].ShouldPublish) throw new Exception("Incorrect entity deletion.");
+    var missing = await Run(UpdateEvent(new() { ["id"]="7", ["className"]="Server" }));
+    if (missing[0].SkipReason != "lifecycle_data_unavailable" || (await Run(source with { UnavailableFields=new HashSet<string>{"level"} }))[0].ShouldPublish)
+        throw new Exception("Unknown values must not trigger a destructive policy.");
+    if ((await Run(source with {ApprovalProfile="main"})).Count != 1) throw new Exception("Rechecked other profiles.");
+}
+
 static async Task ConverterKeepsDeleteCleanupWithoutTemplateRule()
 {
     var converter = CreateConverter();
@@ -1256,6 +1302,10 @@ sealed class FakeCmdbuild : HttpMessageHandler
                 _id = "address-1",
                 Ip = Revision == 1 ? "10.20.0.10" : "10.20.0.20"
             }),
+            "/classes/Server/cards/server-1/relations" when Revision == 3 => """{"success":false,"data":[]}""",
+            "/classes/Server/cards/server-1/relations" when Revision == 4 => """{"success":true}""",
+            "/classes/Service/cards/service-1" when Revision == 5 => DataObject(new { _id = "service-1" }),
+            "/classes/Service/cards/service-1" when Revision == 6 => DataObject(new { _id = "service-1", Name = (string?)null }),
             "/classes/Server/cards/server-1/relations" => DataArray(new
             {
                 source = new { _type = "Server", _id = "server-1" },

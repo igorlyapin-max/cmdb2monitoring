@@ -60,6 +60,9 @@ public sealed class ZabbixRequestReader
             IsMainProfile = isMainProfile,
             ConfiguredHostNaming = ReadBool(metadata, "configuredHostNaming"),
             Identity = ReadString(metadata, "identity"),
+            Lifecycle = metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("lifecycle", out var lifecycle)
+                ? lifecycle.Deserialize<LifecycleIntent>(JsonSerializerOptions.Web) ?? throw new JsonException("Invalid lifecycle.")
+                : null,
             RulesVersion = ReadString(metadata, "rulesVersion"),
             SchemaVersion = ReadString(metadata, "schemaVersion"),
             FallbackForMethod = ReadString(metadata, "fallbackForMethod"),

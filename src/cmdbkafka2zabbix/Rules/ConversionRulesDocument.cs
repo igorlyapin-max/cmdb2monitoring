@@ -2,8 +2,15 @@ using System.Text.Json.Serialization;
 
 namespace CmdbKafka2Zabbix.Rules;
 
+public sealed record HostLifecycle(
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OnEntityDelete = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OnNoMatch = null);
+
 public sealed class ConversionRulesDocument
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public HostLifecycle? HostLifecycle { get; init; }
+
     public Dictionary<string, string> SelectionStrategies { get; init; } = new();
 
     public bool RenameExistingHosts { get; init; } = true;
@@ -95,6 +102,9 @@ public sealed class SuppressionRule
 
 public sealed class HostProfileRule
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public HostLifecycle? HostLifecycle { get; init; }
+
     public Dictionary<string, string> SelectionStrategies { get; init; } = new();
 
     public HostNamingRule? HostNaming { get; init; }

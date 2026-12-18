@@ -29,6 +29,8 @@ public sealed class CmdbSourceFieldResolver(
         runtimeCache.Value = new RuntimeResolveCache();
         try
         {
+            var failed = new HashSet<string>(source.UnavailableFields, StringComparer.OrdinalIgnoreCase);
+            var empty = new HashSet<string>(source.EmptyFields, StringComparer.OrdinalIgnoreCase);
             var resolvedFields = new Dictionary<string, string>(source.SourceFields, StringComparer.OrdinalIgnoreCase);
             foreach (var (fieldName, fieldRule) in rules.Source.Fields)
             {
@@ -76,34 +78,33 @@ public sealed class CmdbSourceFieldResolver(
                             "Resolved CMDBuild field {FieldName}",
                             fieldName);
                     }
-                    else if (isDomainPath)
+                    else
                     {
+                        empty.Add(fieldName);
                         resolvedFields.Remove(fieldName);
                         logger.LogBasic(
                             debugLoggingOptions,
-                            "Dropped unresolved CMDBuild domain field {FieldName} for path {CmdbPath}",
+                            "Empty CMDBuild field {FieldName} for path {CmdbPath}",
                             fieldName,
                             fieldRule.CmdbPath);
                     }
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
                 {
-                    if (isDomainPath)
-                    {
-                        resolvedFields.Remove(fieldName);
-                    }
+                    failed.Add(fieldName);
+                    resolvedFields.Remove(fieldName);
 
                     logger.LogWarning(
                         isDomainPath
                             ? "Failed to resolve CMDBuild source field {FieldName} with domain path {CmdbPath} ({ErrorType}); dropping unresolved relation id"
-                            : "Failed to resolve CMDBuild source field {FieldName} with path {CmdbPath} ({ErrorType}); keeping original value",
+                            : "Failed to resolve CMDBuild source field {FieldName} with path {CmdbPath} ({ErrorType}); dropping unresolved value",
                         fieldName,
                         fieldRule.CmdbPath,
                         ex.GetType().Name);
                 }
             }
 
-            return UpdateSourceFields(source, resolvedFields);
+            return UpdateSourceFields(source, resolvedFields) with { UnavailableFields = failed, EmptyFields = empty };
         }
         finally
         {
@@ -161,7 +162,7 @@ public sealed class CmdbSourceFieldResolver(
 
         if (!options.Value.Enabled)
         {
-            return null;
+            throw new InvalidOperationException("CMDBuild resolution disabled.");
         }
 
         if (!options.Value.CanResolve)
@@ -172,7 +173,7 @@ public sealed class CmdbSourceFieldResolver(
                 logger.LogWarning(
                     "CMDBuild field resolution is configured, but Cmdbuild:BaseUrl/Username/Password are not set; lookup/reference/domain path values will stay unresolved");
             }
-            return null;
+            throw new InvalidOperationException("CMDBuild resolution unavailable.");
         }
 
         if (string.Equals(mode, "lookup", StringComparison.OrdinalIgnoreCase))
@@ -270,17 +271,11 @@ public sealed class CmdbSourceFieldResolver(
         {
             var attributeName = path[i];
             var attribute = await GetAttributeAsync(currentClass, attributeName, cancellationToken);
-            if (attribute is null)
-            {
-                return currentValue;
-            }
+            if (attribute is null) throw new InvalidOperationException("Unknown CMDBuild path attribute.");
 
             if (string.Equals(attribute.Type, "reference", StringComparison.OrdinalIgnoreCase))
             {
-                if (string.IsNullOrWhiteSpace(attribute.TargetClass) || string.IsNullOrWhiteSpace(currentValue))
-                {
-                    return null;
-                }
+                if (string.IsNullOrWhiteSpace(attribute.TargetClass)) throw new InvalidOperationException("Missing reference class.");
 
                 depth++;
                 if (depth > maxDepth)
@@ -303,7 +298,8 @@ public sealed class CmdbSourceFieldResolver(
                         ?? currentValue;
                 }
 
-                currentValue = ReadCardValue(currentCard, path[i + 1]) ?? string.Empty;
+                currentValue = ReadPathValue(currentCard, path[i + 1]);
+                if (string.IsNullOrWhiteSpace(currentValue)) return null;
                 continue;
             }
 
@@ -414,16 +410,14 @@ public sealed class CmdbSourceFieldResolver(
             var attribute = await GetAttributeAsync(currentClass, attributeName, cancellationToken);
             if (attribute is null)
             {
-                return ReadCardValue(currentCard, attributeName);
+                throw new InvalidOperationException("Unknown CMDBuild domain attribute.");
             }
 
-            var attributeValue = ReadCardValue(currentCard, attribute.Name);
+            var attributeValue = ReadPathValue(currentCard, attribute.Name);
+            if (string.IsNullOrWhiteSpace(attributeValue)) return null;
             if (string.Equals(attribute.Type, "reference", StringComparison.OrdinalIgnoreCase))
             {
-                if (string.IsNullOrWhiteSpace(attribute.TargetClass) || string.IsNullOrWhiteSpace(attributeValue))
-                {
-                    return null;
-                }
+                if (string.IsNullOrWhiteSpace(attribute.TargetClass)) throw new InvalidOperationException("Missing reference class.");
 
                 depth++;
                 if (depth > maxDepth)
@@ -527,24 +521,19 @@ public sealed class CmdbSourceFieldResolver(
             }
         }
 
-        if (string.IsNullOrWhiteSpace(lookupType))
-        {
-            return rawValue;
-        }
+        if (valueMode.Equals("id", StringComparison.OrdinalIgnoreCase)) return rawValue;
+        if (string.IsNullOrWhiteSpace(lookupType)) throw new InvalidOperationException("Missing lookup type.");
 
         var values = await GetLookupValuesAsync(lookupType, cancellationToken);
-        var match = values.FirstOrDefault(item => item.Matches(rawValue));
-        if (match is null)
-        {
-            return rawValue;
-        }
+        var match = values.SingleOrDefault(item => item.Matches(rawValue));
+        if (match is null) throw new InvalidOperationException("Lookup value not found.");
 
         return valueMode.ToLowerInvariant() switch
         {
             "id" => match.Id,
             "description" => FirstNonEmpty(match.Description, match.Code, match.Id),
             "translation" => FirstNonEmpty(match.DescriptionTranslation, match.Description, match.Code, match.Id),
-            _ => FirstNonEmpty(match.Code, match.Description, match.Id)
+            _ => !string.IsNullOrWhiteSpace(match.Code) ? match.Code : throw new InvalidOperationException("Missing lookup code.")
         };
     }
 
@@ -846,33 +835,39 @@ public sealed class CmdbSourceFieldResolver(
     private static JsonElement[] ReadDataArray(JsonElement root)
     {
         if (root.ValueKind == JsonValueKind.Object
+            && (!root.TryGetProperty("success", out var ok) || ok.ValueKind == JsonValueKind.True)
             && root.TryGetProperty("data", out var data)
             && data.ValueKind == JsonValueKind.Array)
         {
             return data.EnumerateArray().Select(item => item.Clone()).ToArray();
         }
 
-        return [];
+        throw new InvalidOperationException("Invalid CMDBuild list response.");
     }
 
     private static IReadOnlyDictionary<string, string> ReadDataObject(JsonElement root)
     {
         if (root.ValueKind == JsonValueKind.Object
+            && (!root.TryGetProperty("success", out var ok) || ok.ValueKind == JsonValueKind.True)
             && root.TryGetProperty("data", out var data)
             && data.ValueKind == JsonValueKind.Object)
         {
             return data.EnumerateObject()
-                .Select(property => new KeyValuePair<string, string?>(property.Name, ReadScalar(property.Value)))
-                .Where(item => !string.IsNullOrWhiteSpace(item.Value))
-                .ToDictionary(item => item.Key, item => item.Value!, StringComparer.OrdinalIgnoreCase);
+                .Select(p => (p.Name, Value: p.Value.ValueKind == JsonValueKind.Null ? string.Empty : ReadScalar(p.Value)))
+                .Where(item => item.Value is not null)
+                .ToDictionary(item => item.Name, item => item.Value!, StringComparer.OrdinalIgnoreCase);
         }
 
-        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        throw new InvalidOperationException("Invalid CMDBuild card response.");
     }
+
+    // Only a present, explicitly empty leaf is evidence of a missing value.
+    private static string ReadPathValue(IReadOnlyDictionary<string, string> card, string name) =>
+        card.TryGetValue(name, out var value) ? value : throw new InvalidOperationException("Missing CMDBuild leaf.");
 
     private static string? ReadCardValue(IReadOnlyDictionary<string, string> card, string attributeName)
     {
-        return card.TryGetValue(attributeName, out var value) ? value : null;
+        return card.TryGetValue(attributeName, out var value) && !string.IsNullOrWhiteSpace(value) ? value : null;
     }
 
     private static string? ReadNestedString(JsonElement element, string propertyName, params string[] nestedPropertyNames)

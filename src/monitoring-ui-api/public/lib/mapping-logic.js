@@ -8,7 +8,39 @@ import {
 } from './condition-expression.js';
 import { defaultHostNamePattern, hostNameFields } from './host-naming.js';
 
+export const lifecycleKeys = ['onEntityDelete', 'onNoMatch'];
+export const lifecycleActions = ['ignore', 'disable', 'delete'];
+
+export function resolveLifecycle(rules, profile) {
+  const route = rules?.eventRoutingRules?.find(item => item.eventType?.toLowerCase() === 'delete');
+  const migrated = !Object.hasOwn(rules ?? {}, 'hostLifecycle') && route && route.publish !== false;
+  return {
+    onEntityDelete: profile?.hostLifecycle?.onEntityDelete ?? rules?.hostLifecycle?.onEntityDelete ?? (migrated ? 'delete' : 'ignore'),
+    onNoMatch: profile?.hostLifecycle?.onNoMatch ?? rules?.hostLifecycle?.onNoMatch ?? 'ignore'
+  };
+}
+
+export function lifecycleRiskChanged(current, next) {
+  const changed = (before, after) => lifecycleKeys.some(key => after[key] !== 'ignore' && before[key] !== after[key]);
+  if (changed(resolveLifecycle(current), resolveLifecycle(next))) return true;
+  return (next.hostProfiles ?? []).some(profile => {
+    const previous = current?.hostProfiles?.find(item => item.name === profile.name);
+    if (profile.enabled === false) return false;
+    const before = resolveLifecycle(current, previous);
+    const after = resolveLifecycle(next, profile);
+    if (!previous || previous.enabled === false) return lifecycleKeys.some(key => after[key] !== 'ignore');
+    const updates = rules => rules?.eventRoutingRules?.some(r => r.eventType?.toLowerCase() === 'update' && r.publish !== false);
+    return changed(before, after) || after.onNoMatch !== 'ignore' && !updates(current) && updates(next);
+  });
+}
+
 export function removeObsoleteProfileOptions(rules) {
+  const route = rules?.eventRoutingRules?.find(item => item.eventType?.toLowerCase() === 'delete');
+  if (route) {
+    if (!Object.hasOwn(rules, 'hostLifecycle')) rules.hostLifecycle = resolveLifecycle(rules);
+    route.publish = resolveLifecycle(rules).onEntityDelete !== 'ignore' ||
+      (rules.hostProfiles ?? []).some(p => p.enabled !== false && resolveLifecycle(rules,p).onEntityDelete !== 'ignore');
+  }
   if (Array.isArray(rules?.hostProfiles)) {
     for (const profile of rules.hostProfiles) delete profile?.createOnUpdateWhenMissing;
   }
@@ -17,9 +49,17 @@ export function removeObsoleteProfileOptions(rules) {
 export function eventRouteErrors(rules, language = 'en') {
   const hasLines = name => Array.isArray(rules.t4Templates?.[name]) && rules.t4Templates[name].length > 0;
   const errors = [];
+  for (const [index, item] of [rules, ...(rules.hostProfiles ?? [])].entries()) {
+    const value = item?.hostLifecycle;
+    if (value === undefined) continue;
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+        || Object.entries(value).some(([key, action]) => !lifecycleKeys.includes(key) || !lifecycleActions.includes(action))) {
+      errors.push((index ? 'hostProfiles[' + (index-1) + '].' : '') + 'hostLifecycle: onEntityDelete / onNoMatch: ignore, disable, delete.');
+    }
+  }
   for (const [i, route] of (rules.eventRoutingRules ?? []).entries()) {
-    if (route?.publish === false) continue;
     const event = String(route?.eventType).toLowerCase();
+    if (route?.publish === false && event !== 'delete') continue;
     const label = 'eventRoutingRules[' + i + ']';
     if (!['create', 'update', 'delete'].includes(event)) {
       errors.push(label + (language === 'ru' ? ': неизвестный тип события.' : ': unsupported event type.'));

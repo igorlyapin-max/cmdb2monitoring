@@ -980,6 +980,10 @@
       "template": "<#= Model.ClassName #> <#= Model.Code ?? Model.EntityId #>"
     }
   },
+  "hostLifecycle": {
+    "onEntityDelete": "delete",
+    "onNoMatch": "ignore"
+  },
   "eventRoutingRules": [
     {
       "eventType": "create",

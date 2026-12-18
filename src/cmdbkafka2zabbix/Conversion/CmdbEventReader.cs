@@ -20,7 +20,8 @@ public sealed class CmdbEventReader
         var entityId = ReadString(root, "entityId");
         var source = ReadString(root, "source") ?? "cmdbuild";
         var receivedAt = ReadDateTimeOffset(root, "receivedAt");
-        var sourceFields = ReadConfiguredFields(payload, rules);
+        var emptyFields = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sourceFields = ReadConfiguredFields(payload, rules, emptyFields);
         var correlationId = ReadString(root, "correlationId");
         string? recalculationId = null;
 
@@ -80,6 +81,8 @@ public sealed class CmdbEventReader
         {
             CorrelationId = correlationId,
             RecalculationId = recalculationId,
+            EmptyFields = emptyFields,
+            ApprovalProfile = trigger == "manual" ? ReadString(root, "approvalProfile") : null,
             RulesRevision = revision
         };
     }
@@ -88,7 +91,7 @@ public sealed class CmdbEventReader
         value is { Length: 32 or 36 } && (Guid.TryParseExact(value, "D", out var id)
             || Guid.TryParseExact(value, "N", out id)) && id != Guid.Empty;
 
-    private static Dictionary<string, string> ReadConfiguredFields(JsonElement payload, ConversionRulesDocument rules)
+    private static Dictionary<string, string> ReadConfiguredFields(JsonElement payload, ConversionRulesDocument rules, HashSet<string> emptyFields)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (fieldName, fieldRule) in rules.Source.Fields)
@@ -99,6 +102,12 @@ public sealed class CmdbEventReader
             if (!string.IsNullOrWhiteSpace(value))
             {
                 values[fieldName] = value;
+            }
+            else if (payload.ValueKind == JsonValueKind.Object && fieldRule.PayloadAliases(fieldName)
+                .Any(alias => payload.EnumerateObject().Any(p => string.Equals(p.Name, alias, StringComparison.OrdinalIgnoreCase)
+                    && (p.Value.ValueKind == JsonValueKind.Null || p.Value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(p.Value.GetString())))))
+            {
+                emptyFields.Add(fieldName);
             }
         }
 

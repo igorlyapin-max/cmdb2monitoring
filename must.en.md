@@ -51,7 +51,7 @@ This file records mandatory project development rules. If a rule conflicts with 
 - `create` must produce `host.create`.
 - An unbound `update` must begin with `host.get`. Reject event/method/template conflicts before mutation. Never convert a binding read failure to an absent ID.
 - On an eligible `update` without a Host ID, recover the binding on exactly one identity tag match. If none match and both names are valid and available, validate `fallbackCreateParams` and create even with `create` disabled. Never create when a stored ID is inaccessible, a lookup fails or the result is ambiguous.
-- `delete` without `zabbix_hostid` must use fallback `host.get -> host.delete`.
+- Apply `hostLifecycle.onEntityDelete` and `onNoMatch` independently with per-profile overrides. Disabling or deleting requires one exact `cmdb2monitoring.identity` match and verification of any existing binding. Deletion on lost eligibility requires admin approval and revalidation. A read error is not a negative match.
 - Service metadata `cmdb2monitoring` is allowed only inside the internal Kafka request and must be removed before the Zabbix API call.
 - Before `host.create` and `host.update`, verify that referenced host groups, templates, and template groups exist.
 - Zabbix templates are not project JSON files. Rules contain references to existing Zabbix templates by `templateid`.

@@ -2,6 +2,9 @@ using System.Text.Json;
 
 namespace ZabbixRequests2Api.Zabbix;
 
+public sealed record LifecycleIntent(string Action, string Reason, string OperationId, string Revision,
+    string? BoundId = null, string? Approval = null);
+
 public sealed class ZabbixRequestDocument
 {
     public string RawJson { get; init; } = string.Empty;
@@ -37,6 +40,8 @@ public sealed class ZabbixRequestDocument
     public bool IsMainProfile { get; init; }
 
     public bool ConfiguredHostNaming { get; init; }
+
+    public LifecycleIntent? Lifecycle { get; init; }
 
     public string? Identity { get; init; }
 

@@ -23,7 +23,7 @@
 
 `cmdb2monitoring` - monorepo интеграции CMDBuild, Kafka и Zabbix.
 Основной поток: CMDBuild webhook -> Kafka -> rules/T4 conversion -> Kafka -> Zabbix API -> Kafka response.
-После успешного `host.create/update/delete` отдельный поток пишет в CMDBuild обратную связь `CMDBuild card/profile -> Zabbix hostid` для аудита и будущей точной идентификации.
+После успешного `host.create/update/delete` (кроме автоматического отключения) отдельный поток пишет в CMDBuild обратную связь `CMDBuild card/profile -> Zabbix hostid` для аудита и будущей точной идентификации.
 
 Дополнительный компонент `monitoring-ui-api` предоставляет frontend/BFF для оператора:
 - health dashboard микросервисов;
@@ -265,7 +265,7 @@ Rules-файл отвечает за:
 - выбор proxy, proxy group, профилей Zabbix interfaces[], host status, TLS/PSK, host macros, inventory fields, maintenances и value maps;
 - `monitoringSuppressionRules` для случаев, когда по атрибутам CMDBuild-карточки объект не должен ставиться на мониторинг;
 - T4 templates для JSON-RPC;
-- fallback `host.get -> host.update/delete`, если Zabbix hostid не найден во входном событии или в CMDBuild binding-данных;
+- fallback `host.get -> host.update`, если Zabbix hostid не найден во входном событии или в CMDBuild binding-данных;
 - при первом подходящем `update` без привязки возможен `host.get -> host.create` для основного и дополнительных профилей, в том числе с конструктором имени.
 
 Идентификация Zabbix host при `update/delete`:
@@ -273,7 +273,7 @@ Rules-файл отвечает за:
 - приоритет 1: `hostProfiles[].zabbixHostIdField`, если указан. Общий `zabbix_hostid` из webhook или `source.fields.zabbixHostId` применим только для основного профиля;
 - приоритет 2: сохраненная обратная связь в CMDBuild. Для основного профиля `cmdbkafka2zabbix` читает исходную карточку и берет `Cmdbuild:MainHostIdAttributeName`, default `zabbix_main_hostid`. Для дополнительного профиля читает `Cmdbuild:BindingClassName`, default `ZabbixHostBinding`, и точечно ищет активную карточку по `OwnerClass + OwnerCardId + HostProfile`, без полного чтения binding-класса;
 - приоритет 3: `host.get` по точному значению служебного тега `cmdb2monitoring.identity`. Имя и общий тег `source=cmdbuild` не доказывают принадлежность узла;
-- после `host.get` сервис `zabbixrequests2api` берет найденный `hostid`, существующие interfaces/templates и собирает фактический `host.update` или `host.delete`;
+- перед отключением или удалением сервис `zabbixrequests2api` проверяет единственное точное совпадение тега принадлежности и сверяет известный `hostid`;
 - при смене IP основного interface host находится по ID или служебному тегу, затем новый IP применяется как изменение interface. Для первого interface при отсутствии точного совпадения используется первый существующий `interfaceid`, поэтому смена основного IP обновляет существующий Zabbix host. Для дополнительных interfaces надежность зависит от правил профиля и совпадения type/port/address;
 - если ID указан, но Zabbix не вернул этот узел, результат `host_binding_not_found`: проверьте права и привязку вручную. Поиск замены и создание запрещены. Ошибка чтения привязки в CMDBuild останавливает обработку профиля (`host_binding_lookup_failed`), а не означает пустой ID;
 - при пустом ID единственное точное совпадение тега позволяет обновить узел и восстановить привязку. Если совпадений нет, выбран шаблон мониторинга, имена корректны и свободны и параметры создания прошли проверку, writer создаёт узел. При неоднозначности, конфликте или ошибке поиска запись не выполняется;
@@ -346,7 +346,7 @@ KafkaJS требует адреса bootstrap в виде DNS-имя:порт и
 1. Разверните все сервисы одной версии. `cmdbdependencies2kafka` входит в штатный Compose (одна реплика, Node.js ≥ 22.13 с `node:sqlite`). Задайте в защищённом `deploy/production.env` или через хранилище секретов обязательный отдельный `DEPENDENCIES_ADMIN_TOKEN` для BFF и worker. Браузер его не получает. Не используйте токены webhook и правил. При обновлении перенесите индивидуальные настройки из старого `dependencies.env` в основной файл, исключите `COMPOSE_PROFILES=dependencies` и второй `--env-file`. Сохраните имя проекта Compose, том `/app/state`, файл правил и стабильный `CMDBUILD_SOURCE_ID`. Смена источника требует отдельного состояния.
 2. После [проверки конфигурации и логирования](SYSTEM_ADMIN_GUIDE.md#зоны-ответственности) запустите `docker compose --env-file deploy/production.env -f deploy/compose.production.yml up -d` (если используется syslog, добавьте его overlay перед `up`). В новой БД пересчёт выключен: `/ready` возвращает 200, consumer не запущен, автоматического чтения карточек нет. Действующие решения и состояние переключателя сохраняются в SQLite. Для REST v4 нужны права чтения классов, атрибутов, карточек, связей и справочников. До включения проверьте публикацию `update`, подготовьте топики и [ACL Kafka](aa/maps/kafka-access-map.md), включая отдельную группу worker. При подключении проверяются метаданные входных топиков и DLQ. При ошибке панель указывает соответствующую переменную; после исправления сервис повторяет подключение. Проверка метаданных не подтверждает право записи.
 3. Выполните «Синхронизировать». При выключенной обработке команда только определит классы по активным правилам и каталогу CMDBuild. Проверьте пути, подтвердите нужные классы или отклоните их. Появление класса не означает разрешение. При изменении набора путей или исходных классов решение нужно подтвердить заново. Неиспользуемый класс остаётся в истории.
-4. В «Администрирование → Общее» включите «Пересчитывать объекты при изменении связанных карточек». Дождитесь готовности индекса на панели. Первое построение не публикует обновления для всех КЕ. В настройке webhooks откройте «Webhook зависимостей», проверьте и примените выбранные операции. Они используют тот же адрес приёмника, но отдельные коды `cmdbwebhooks2kafka-dependency-*` и `triggerType=related`. Прямые webhooks настраиваются отдельно. Изменение решений само не модифицирует CMDBuild. Включение и выключение не требуют пересборки или перезапуска. Выключение останавливает consumer и автоматический пересчёт, не удаляя индекс, решения или ранее применённые webhooks.
+4. В «Администрирование → Общее» включите «Пересчитывать объекты при изменении связанных карточек». Дождитесь готовности индекса на панели. Первое построение не публикует обновления для всех КЕ. В настройке webhooks откройте «Webhook зависимостей», проверьте и примените выбранные операции. Они используют тот же адрес приёмника, но отдельные коды `cmdbwebhooks2kafka-dependency-*` и `triggerType=related`. Прямые webhooks настраиваются отдельно. Изменение решений само не модифицирует CMDBuild. Включение и выключение не требуют пересборки или перезапуска. Выключение останавливает автоматический пересчёт, сохраняя индекс, решения и ранее применённые webhooks. Для ручных операций и подтверждённых заявок consumer может продолжать работать. Если осталась только очередь DLQ, worker выгружает её отдельным producer без запуска consumer.
 5. Измените используемый атрибут связанной тестовой карточки и откройте «Журнал пересчётов». Сверьте класс и ID инициатора, число КЕ и раскрытые пути. `sent` означает запись события в Kafka, `converted` означает ожидание ответов Zabbix, `applied` требует успешных ответов по всем опубликованным профилям. Пропуск и ошибка отличаются от применения. Для разбора используйте `correlationId` и `recalculationId`. Настройки и действия доступны администратору, журнал также редактору.
 
 **Частичная ошибка.** При `host_binding_lookup_failed` не создавайте узел вручную. Сначала проверьте чтение привязки в CMDBuild. Worker ждёт все ответы заявленной попытки или тайм-аут, затем отмечает КЕ как `failed`. `partial=true` означает, что часть изменений уже подтверждена. После исправления выберите «Повторить» в журнале: повторятся только ошибочные КЕ, для каждой заново проверяются **все профили**. Автоповтора такой ошибки нет. При HTTP 409 (`stale_operation`) сверяйте доступные действия по обновлённому журналу.
@@ -355,7 +355,7 @@ KafkaJS требует адреса bootstrap в виде DNS-имя:порт и
 
 При недоступном повторе журнал показывает причину: пересчёт отключён, индекс или Kafka не готовы, класс исключён, КЕ отсутствует или версия связей изменилась. Отказ HTTP 409 не увеличивает счётчик повторов. До подтверждения повторной публикации сохраняются исходные причины, признак `partial` и идентификаторы предыдущей попытки.
 
-Для `DEPENDENCIES_ADMIN_TOKEN` передайте один отдельный случайный секрет обоим сервисам. Ссылки `secret://` и `aapm://` в этом параметре не поддерживаются и останавливают запуск. Это не меняет работу PAM для Kafka и CMDBuild.
+Для `DEPENDENCIES_ADMIN_TOKEN` передайте один отдельный случайный секрет сервисам `cmdbdependencies2kafka`, `monitoring-ui-api` и `zabbixrequests2api`. Ссылки `secret://` и `aapm://` в этом параметре не поддерживаются и останавливают запуск. Это не меняет работу PAM для Kafka и CMDBuild.
 
 Удалять связанные webhook можно только с готовым индексом. Решение перепроверяется между удалениями. После частичного выполнения обновите список.
 
@@ -430,7 +430,7 @@ KafkaJS требует адреса bootstrap в виде DNS-имя:порт и
 
 `zabbixrequests2api` защищает ресурсы, которыми владеет suppression aggregate contour. При `Processing:ProtectManagedAggregateHosts=true` сервис не отправляет `host.create/update/delete`, если payload пытается создать/назначить защищенный marker или найденный перед update/delete host уже имеет `cmdb2monitoring:aggregate=true` либо имя из `Processing:ProtectedHostNames` (`cmdb2monitoring-suppression-aggregates` по умолчанию). Это не запрещает менять обычные CMDB source hosts, даже если suppression использует их triggers для пересчета aggregate dependencies.
 
-После успешного и реально отправленного в Zabbix `host.create`, `host.update` или `host.delete` сервис публикует binding event в `Kafka:BindingOutput`. Событие содержит `sourceClass`, `sourceCardId`, `sourceCode`, `hostProfile`, `isMainProfile`, `zabbixHostId`, `zabbixHostName`, `bindingStatus`, `rulesVersion`, `schemaVersion` и input offset. Если не хватает source class/card id или `hostid`, событие не публикуется и пишется warning. Ошибка публикации binding event не откатывает уже выполненную запись в Zabbix и не блокирует response/commit основного offset, чтобы не создавать повторный `host.create/update/delete`.
+После успешного и реально отправленного в Zabbix `host.create`, `host.update` (кроме автоматического отключения) или `host.delete` сервис публикует binding event в `Kafka:BindingOutput`. Событие содержит `sourceClass`, `sourceCardId`, `sourceCode`, `hostProfile`, `isMainProfile`, `zabbixHostId`, `zabbixHostName`, `bindingStatus`, `rulesVersion`, `schemaVersion` и input offset. Если не хватает source class/card id или `hostid`, событие не публикуется и пишется warning. Ошибка публикации binding event не откатывает уже выполненную запись в Zabbix и не блокирует response/commit основного offset, чтобы не создавать повторный `host.create/update/delete`.
 
 ## zabbixbindings2cmdbuild
 
@@ -454,7 +454,7 @@ KafkaJS требует адреса bootstrap в виде DNS-имя:порт и
 | `Secrets` | `None` или `IndeedPamAapm`; mapping `secret://id` на CMDBuild/Kafka/ELK секреты |
 
 Сервис читает `zabbix.host.bindings.*` и применяет обратную запись:
-- для `isMainProfile=true` выполняет `PUT /classes/{sourceClass}/cards/{sourceCardId}` и записывает `zabbix_main_hostid=<hostid>`; при `host.delete` значение очищается;
+- для `isMainProfile=true` выполняет `PUT /classes/{sourceClass}/cards/{sourceCardId}` и записывает `zabbix_main_hostid=<hostid>`; при `host.delete` значение очищается, только если всё ещё указывает на удалённый узел;
 - для дополнительных `hostProfiles` ищет карточку класса `ZabbixHostBinding` по `OwnerClass + OwnerCardId + HostProfile` и создает или обновляет ее полями `OwnerClass`, `OwnerCardId`, `OwnerCode`, `HostProfile`, `ZabbixHostId`, `ZabbixHostName`, `BindingStatus`, `RulesVersion`, `LastSyncAt`;
 - перед записью сервис сравнивает текущее CMDBuild-состояние с binding event и пропускает `PUT`, если `zabbix_main_hostid` или найденная карточка `ZabbixHostBinding` уже совпадает. Это снижает шум от повторных binding events и не создает лишние CMDBuild update webhooks;
 - invalid JSON считается poison message: пишется warning, state/offset фиксируются, сообщение пропускается;
@@ -800,9 +800,9 @@ Runtime cache/state:
 |---|---|---|
 | Создание (`create`) | `host.create` | Поставить новый объект на мониторинг при выполнении условий профиля и правил. |
 | Изменение (`update`) | `host.update` | Обновить параметры связанного узла. |
-| Удаление (`delete`) | `host.delete` | Удалить связанный узел при получении события удаления КЕ. Включение требует подтверждения. |
+| Удаление (`delete`) | Политика профиля | Ничего, отключить или удалить после проверки принадлежности. |
 
-Переключение флажка само по себе не отправляет команду в Zabbix. При активных профилях оставьте включённым хотя бы один из маршрутов создания и изменения. Маршруты отбирают входящие события CMDBuild. При выключенном `create` включённый `update` по-прежнему может создать узел. При выключенном `update` изменения карточки не обрабатываются. Для `delete` поведение не меняется.
+Переключение флажка само по себе не отправляет команду в Zabbix. При активных профилях оставьте включённым хотя бы один из маршрутов создания и изменения. Маршруты отбирают входящие события CMDBuild. При выключенном `create` включённый `update` по-прежнему может создать узел. При выключенном `update` изменения карточки не обрабатываются. Для `delete` и потери соответствия заданы [независимые политики](SYSTEM_ADMIN_GUIDE.md#жизненный-цикл-узла-zabbix).
 
 **Сохранить и применить** публикует весь общий черновик. Проверьте список изменённых разделов перед подтверждением. Если вернуть флажки в исходное состояние и других изменений нет, кнопка снова станет неактивной. **Перезагрузить** перечитывает файл с сервера и после подтверждения заменяет весь черновик, включая правки профилей и правил. История правок доступна в редакторе правил конвертации.
 
@@ -871,7 +871,7 @@ Webhook body для этой demo-схемы остается плоским: `i
 - пустые `SeparateProfile1Ip` и `SeparateProfile2Ip` на create/update не выбирают profiles `separate-profile-1` и `separate-profile-2`, поэтому отдельные hosts не создаются и запросы по ним не публикуются;
 - новое значение `SeparateProfile1Ip` или `SeparateProfile2Ip`, появившееся только на update, обрабатывается как upsert: `zabbixrequests2api` выполняет `host.get`, при единственном совпадении служебного тега делает `host.update`, а при отсутствующем host валидирует `fallbackCreateParams` и делает `host.create`;
 - если отдельный profile address очищен после того, как дополнительный host уже был создан, автоматического удаления нет: необходимо самостоятельно принять решение по соответствующему объекту мониторинга Zabbix, например оставить, отключить или удалить его отдельным процессом;
-- delete-событие пытается удалить `main`, `separate-profile-1` и `separate-profile-2` profiles по вычисленным именам даже при пустых адресах, чтобы удалить ранее созданные дополнительные hosts; если такого host нет, в response будет `host_not_found`.
+- delete-событие рассматривается отдельно для каждого активного профиля класса; отключение и удаление допускаются только по точному тегу принадлежности.
 
 При наличии нескольких host profiles `cmdbkafka2zabbix` публикует несколько сообщений в `zabbix.host.requests.*`. State входного Kafka offset записывается только после успешной публикации всех сообщений по одному CMDB event.
 
@@ -973,7 +973,7 @@ Smoke-проверки цепочки:
 - `create`: CMDBuild -> Kafka -> Zabbix `host.create` -> response topic -> host есть в Zabbix;
 - `update`: CMDBuild -> Kafka -> fallback `host.get -> host.update` -> response topic -> поля изменились в Zabbix;
 - `update` с новым `profile`/`profile2`: CMDBuild -> Kafka -> fallback `host.get -> host.create` -> дополнительный host появился в Zabbix;
-- `delete`: CMDBuild -> Kafka -> fallback `host.get -> host.delete` -> response topic -> host удален из Zabbix;
+- `delete` при `onEntityDelete=delete`: CMDBuild -> Kafka -> проверка принадлежности через `host.get` -> `host.delete` -> response topic -> host удален из Zabbix;
 - binding: успешный `host.create/update/delete` -> `zabbix.host.bindings.*` -> `zabbixbindings2cmdbuild` -> `zabbix_main_hostid` или карточка `ZabbixHostBinding` обновлены в CMDBuild.
 
 Fast regression-набор `tests/cmdbresolver` входит в `./scripts/test-configs.sh` и не требует живых CMDBuild/Zabbix/Kafka. Он проверяет, что два последовательных update события с одним экземпляром resolver заново читают reference leaf cards и domain leaf cards, а lookup values перечитываются при `Cmdbuild:LookupCacheTtlSeconds=0` и переиспользуются при включенном TTL. Отдельный сценарий проверяет весь путь до converter output: обновленное domain leaf значение должно попасть в dynamic `groups[]` как host group с `createIfMissing=true`.

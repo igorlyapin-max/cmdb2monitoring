@@ -23,5 +23,10 @@ public sealed record CmdbSourceEvent(
 
     public string? RecalculationId { get; init; }
 
+    public IReadOnlySet<string> UnavailableFields { get; init; } = new HashSet<string>();
+    public IReadOnlySet<string> EmptyFields { get; init; } = new HashSet<string>();
+    public string? ApprovalProfile { get; init; }
+    public string? DeliveryId { get; init; }
+
     public string? RulesRevision { get; init; }
 }

@@ -855,10 +855,12 @@ cmdbkafka2zabbix.logs
 Текущий rules-файл содержит eventRoutingRules для:
 - create -> host.create;
 - update -> host.update;
-- delete -> host.delete.
+- delete -> политика hostLifecycle.onEntityDelete.
+При 404 основной карточки на delete и отсутствии Host ID действие допустимо только при единственном точном совпадении служебного тега источника, КЕ и профиля. Ошибки доступа, связи и конфликт привязки блокируют изменение. При неопределённом исходе host.delete требуется сверка, повторять удаление автоматически нельзя.
+Для update при невыполнении условия активного профиля класса либо отсутствии совпавшего правила назначения шаблона применяется hostLifecycle.onNoMatch. Оба параметра принимают ignore (по умолчанию), disable и delete, переопределяются независимо в профиле. Недоступность данных не считается потерей соответствия. При потере соответствия delete требует подтверждения admin и повторной проверки актуальности, при удалении КЕ применяется автоматически.
 
 Для update/delete Zabbix API требует zabbix hostid.
-Если во входном событии есть поле zabbix_hostid, микросервис формирует прямой host.update или host.delete.
+Если во входном событии есть поле zabbix_hostid, для подходящей КЕ возможен прямой host.update; для отключения и удаления всегда проверяется тег принадлежности.
 Если zabbix_hostid отсутствует, микросервис должен сначала попытаться прочитать сохраненную связь из CMDBuild:
 - для основного host profile прочитать исходную карточку и атрибут `Cmdbuild:MainHostIdAttributeName`, default `zabbix_main_hostid`;
 - для дополнительного host profile прочитать класс `Cmdbuild:BindingClassName`, default `ZabbixHostBinding`, и найти активную карточку по `OwnerClass + OwnerCardId + HostProfile`.
@@ -878,8 +880,7 @@ cmdbkafka2zabbix.logs
 - cmdbkafka2zabbix вычисляет technical host name по rules normalization.hostName или hostProfiles[].hostNameTemplate;
 - technical host name должен строиться из стабильной CMDBuild-идентичности: className, id, неизменяемый code, имя profile;
 - IP/DNS не должны использоваться как часть идентификатора host, если допускается смена IP/DNS;
-- zabbixrequests2api выполняет host.get по filter.host, берет найденный hostid и затем формирует host.update/host.delete;
-- тег cmdb.id может записываться в Zabbix для аудита и ручного поиска, но текущий fallback lookup не ищет host по tag;
+- writer проверяет один точный тег cmdb2monitoring.identity, не ищет по имени или IP;
 - processing state файлы сервисов не являются реестром связей CMDBuild id -> Zabbix hostid.
 
 Смена IP-адреса:
@@ -889,11 +890,7 @@ cmdbkafka2zabbix.logs
 - поэтому смена основного IP обновляет interface существующего host;
 - для дополнительных interfaces без стабильного признака профиля возможна неоднозначность, поэтому правила должны фиксировать profile/order/type/port достаточно явно.
 
-Для delete fallback metadata содержит:
-- eventType;
-- entityId;
-- host;
-- fallbackForMethod=host.delete.
+Для обеих политик передаётся host.get с metadata lifecycle (action, reason, operationId, revision, boundId, approval). Отключение сохраняет привязку и записывает тег cmdb2monitoring.disabled. Восстановление статуса не распространяется на узлы, отключённые вручную.
 
 Для update fallback metadata содержит:
 - eventType;
@@ -903,7 +900,7 @@ cmdbkafka2zabbix.logs
 - fallbackUpdateParams с целевыми параметрами host.update без hostid.
 
 zabbixrequests2api после host.get:
-- для fallbackForMethod=host.delete берет найденный hostid и выполняет host.delete;
+- для lifecycle сверяет принадлежность и при необходимости получает одноразовое разрешение у cmdbdependencies2kafka;
 - для fallbackForMethod=host.update берет найденный hostid и interfaceid, дополняет fallbackUpdateParams и выполняет host.update.
 
 Rules-файл содержит отдельные виды правил:
@@ -1102,7 +1099,7 @@ HTTP-вызовы CMDBuild/Zabbix должны иметь настраиваем
 
 14.7A. Binding output contract
 
-После успешного и реально отправленного `host.create`, `host.update` или `host.delete` zabbixrequests2api публикует JSON в topic zabbix.host.bindings.*:
+После успешного и реально отправленного `host.create`, `host.update` (кроме отключения политикой) или `host.delete` zabbixrequests2api публикует JSON в topic zabbix.host.bindings.*:
 
 {
   "source": "zabbixrequests2api",

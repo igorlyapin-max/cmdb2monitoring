@@ -14,7 +14,7 @@ const env = process.env;
 if (/^(secret|aapm):\/\//i.test(process.env.DEPENDENCIES_ADMIN_TOKEN?.trim())) {
   throw new Error('DEPENDENCIES_ADMIN_TOKEN requires a dedicated token, not a PAM reference.');
 }
-const transport = new Transport({...env});
+const transport = new Transport({...env}, undefined, prepareKafka);
 const counters = {pamFailures:0,logFailures:0};
 const credentials = createCredentials(env,counters);
 async function prepareKafka() {
@@ -95,7 +95,7 @@ process.once('SIGINT',stop);
 let connection;
 while (!stopping) {
   const manualOnly=!engine.settings.enabled;
-  const needed=!manualOnly || engine.manual.needsKafka() || Boolean(store.get('SELECT 1 FROM dead LIMIT 1'));
+  const needed=!manualOnly || engine.manual.needsKafka() || engine.lifecycle.needsKafka();
   if (!connection && transport.consumer && (!needed || manualOnly!==transport.manualOnly)) {
     await transport.disconnect();
     transport.error=null;

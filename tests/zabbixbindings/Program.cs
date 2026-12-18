@@ -23,7 +23,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("binding client skips unchanged main zabbix_main_hostid", BindingClientSkipsUnchangedMainHostId),
     ("binding client clears main zabbix_main_hostid on delete", BindingClientClearsMainHostIdOnDelete),
     ("binding client skips already cleared main zabbix_main_hostid", BindingClientSkipsAlreadyClearedMainHostId),
-    ("binding client still clears main zabbix_main_hostid when read fails", BindingClientClearsMainHostIdWhenReadFails),
+    ("binding client fails closed when read fails during delete", BindingClientClearsMainHostIdWhenReadFails),
     ("binding client skips main zabbix_main_hostid when source card is unavailable", BindingClientSkipsMainHostIdWhenSourceCardIsUnavailable),
     ("binding client creates additional profile card", BindingClientCreatesAdditionalProfileCard),
     ("binding client updates existing additional profile card", BindingClientUpdatesExistingAdditionalProfileCard),
@@ -32,7 +32,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("host binding resolver reads active additional profile binding", HostBindingResolverReadsAdditionalBinding),
     ("host binding resolver ignores deleted additional profile binding", HostBindingResolverIgnoresDeletedAdditionalBinding),
     ("host binding resolver disabled makes no CMDB call", HostBindingResolverDisabledMakesNoCall),
-    ("CMDB failure blocks update but preserves delete lookup", HostBindingResolverFailsClosedOnUpdate),
+    ("CMDB errors block update and delete; only deleted main card permits tag lookup", HostBindingResolverFailsClosedOnUpdate),
     ("unconfigured or malformed binding lookup blocks creation", HostBindingResolverRejectsUnknownId),
     ("zabbix processing result extracts create hostid", ZabbixProcessingResultExtractsCreateHostId),
     ("zabbix processing result keeps update hostid from request", ZabbixProcessingResultKeepsUpdateHostId),
@@ -225,20 +225,19 @@ static async Task BindingClientClearsMainHostIdWhenReadFails()
         _ => { },
         """{"error":"unavailable"}""",
         HttpStatusCode.InternalServerError);
-    handler.ExpectJson(
-        HttpMethod.Put,
-        "/classes/CIClass/cards/101",
-        request => AssertJsonBody(request, body =>
-        {
-            AssertTrue(body.ContainsKey("zabbix_main_hostid"), "delete body must include zabbix_main_hostid");
-            AssertTrue(body["zabbix_main_hostid"] is null, "delete must clear zabbix_main_hostid");
-        }),
-        """{"data":{}}""");
-
     var client = CreateBindingClient(handler);
-    await client.ApplyAsync(BindingEvent(isMainProfile: true, operation: "host.delete", status: "deleted"), CancellationToken.None);
-
+    try
+    {
+        await client.ApplyAsync(BindingEvent(isMainProfile: true, operation: "host.delete", status: "deleted"), CancellationToken.None);
+        throw new Exception("Unverified binding must not be cleared.");
+    }
+    catch (InvalidOperationException ex) when (ex.Message.Contains("Cannot verify current host binding")) { }
     handler.AssertAllRequestsConsumed();
+    var replaced = new FakeHttpMessageHandler();
+    replaced.ExpectJson(HttpMethod.Get, "/classes/CIClass/cards/101", _ => { },
+        """{"data":{"zabbix_main_hostid":"502"}}""");
+    await CreateBindingClient(replaced).ApplyAsync(BindingEvent(isMainProfile: true, operation: "host.delete", status: "deleted"), CancellationToken.None);
+    replaced.AssertAllRequestsConsumed();
 }
 
 static async Task BindingClientSkipsMainHostIdWhenSourceCardIsUnavailable()
@@ -448,7 +447,15 @@ static async Task HostBindingResolverFailsClosedOnUpdate()
         throw new InvalidOperationException("A failed update lookup must not look like an absent ID.");
     }
     catch (HostBindingLookupException ex) when (ex.InnerException is HttpRequestException) { }
-    var hostId = await resolver.ResolveHostIdAsync(SourceEvent() with { EventType = "delete" }, "main", true, CancellationToken.None);
+    var deleted = SourceEvent() with { EventType = "delete" };
+    try
+    {
+        await resolver.ResolveHostIdAsync(deleted, "main", true, CancellationToken.None);
+        throw new InvalidOperationException("A failed delete lookup must block lifecycle actions.");
+    }
+    catch (HostBindingLookupException ex) when (ex.InnerException is HttpRequestException) { }
+    handler.ExpectJson(HttpMethod.Get, "/classes/CIClass/cards/101", _ => { }, "{}", HttpStatusCode.NotFound);
+    var hostId = await resolver.ResolveHostIdAsync(deleted, "main", true, CancellationToken.None);
     AssertNull(hostId, "hostId");
     handler.AssertAllRequestsConsumed();
 }

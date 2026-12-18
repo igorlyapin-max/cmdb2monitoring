@@ -941,11 +941,33 @@ h2 {
     "class kind name address"
     "recognized mode interface interface"
     "naming naming naming naming"
+    "lifecycle lifecycle lifecycle lifecycle"
     "strategies strategies strategies strategies"
     "actions actions actions actions"
     "status status status status";
   gap: 12px;
   align-items: end;
+}
+
+.profile-lifecycle {
+  grid-area: lifecycle;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.profile-lifecycle legend {
+  font-weight: 700;
+}
+
+#lifecyclePolicies, #lifecycleRequests {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+#lifecycleRequests button {
+  margin: 2px;
 }
 
 .profile-strategies {

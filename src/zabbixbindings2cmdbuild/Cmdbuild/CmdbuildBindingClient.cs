@@ -42,6 +42,15 @@ public sealed class CmdbuildBindingClient(
             return;
         }
 
+        if (IsDeleted(bindingEvent))
+        {
+            if (currentHostId is null) throw new InvalidOperationException("Cannot verify current host binding before deletion.");
+            if (!BindingValueMatches(currentHostId.Value.HostId, bindingEvent.ZabbixHostId))
+            {
+                logger.LogInformation("Skipped stale or duplicate delete for main host binding");
+                return;
+            }
+        }
         if (currentHostId is not null && BindingValueMatches(currentHostId.Value.HostId, desiredHostId))
         {
             logger.LogInformation(
@@ -79,6 +88,12 @@ public sealed class CmdbuildBindingClient(
     private async Task UpsertProfileBindingAsync(ZabbixBindingEvent bindingEvent, CancellationToken cancellationToken)
     {
         var existingCard = await FindBindingCardAsync(bindingEvent, cancellationToken);
+        if (IsDeleted(bindingEvent) && (existingCard is null
+            || !Same(ReadString(existingCard.Value.Card, "ZabbixHostId"), bindingEvent.ZabbixHostId)))
+        {
+            logger.LogInformation("Skipped stale or duplicate delete for additional host binding");
+            return;
+        }
         var body = BuildBindingBody(bindingEvent);
         logger.LogBasic(
             debugLoggingOptions,
@@ -165,7 +180,7 @@ public sealed class CmdbuildBindingClient(
         {
             logger.LogWarning(
                 ex,
-                "Failed to read current CMDBuild main host binding for {SourceClass}/{SourceCardId}; binding writer will perform the write",
+                "Failed to read current CMDBuild main host binding for {SourceClass}/{SourceCardId}; binding value unavailable",
                 bindingEvent.SourceClass,
                 bindingEvent.SourceCardId);
             return null;

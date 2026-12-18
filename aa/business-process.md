@@ -72,9 +72,12 @@
 1. Пользователь изменяет IP/DNS, lookup/reference/domain или другие поля, описанные в rules.
 2. CMDBuild отправляет webhook `card_update_after`.
 3. Если explicit `zabbix_hostid` не передан, `cmdbkafka2zabbix` сначала ищет hostid в CMDBuild: `zabbix_main_hostid` для основного профиля или `ZabbixHostBinding` для дополнительного профиля.
-4. Если сохраненный hostid найден, `cmdbkafka2zabbix` формирует прямой `host.update`; если не найден, формирует fallback `host.get` с metadata `hostProfile`, `fallbackForMethod=host.update` и целевыми `fallbackUpdateParams`.
-5. `zabbixrequests2api` выполняет прямой `host.update` или сначала `host.get`, получает `hostid`, существующие `interfaceid` и текущие назначения host. Затем он выполняет `host.update`: `interfaces[]` сопоставляются по type/ip/dns/port и остаются authoritative по rules, а `groups[]`, `templates[]`, `tags[]`, `macros[]` и `inventory` объединяются с текущими значениями Zabbix host, чтобы внешние назначения не удалялись.
-6. Результат публикуется в response topic, а binding event обновляет audit-связь в CMDBuild.
+4. Для каждого активного профиля класса выбрать onEntityDelete. ignore не публикует запрос. В остальных случаях конвертер формирует host.get с lifecycle (AAPI1). Writer проверяет один точный тег identity и совпадение с привязкой, когда она задана.
+   При 404 основной карточки на delete без Host ID требуется единственный точный тег источника, КЕ и профиля. Ошибки доступа, связи и конфликты блокируют изменение.
+5. disable меняет только статус и служебную отметку, delete удаляет узел. Только успешное удаление разрешает очистить прежнюю привязку (AAPI4).
+6. На update, в том числе ручном и зависимом, отрицательное условие активного профиля или отсутствие совпавших правил шаблона выбирает onNoMatch. Ошибка данных не является отрицательным результатом.
+7. Для onNoMatch=delete writer регистрирует заявку (OAPI11). Admin подтверждает её через BFF. Worker сверяет SHA-256 правил и снимок данных, отправляет manual update для одного профиля. Перед host.delete writer заново проверяет identity и однократно подтверждает право исполнения у worker. При изменении исходных данных требуется новый пересчёт.
+   Неизвестный результат удаления (uncertain) требует ручной сверки. Подтверждение по Kafka допускается только для той же заявки, операции, ревизии, КЕ, профиля и узла.
 
 ### Delete
 

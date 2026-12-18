@@ -135,9 +135,11 @@ function production() {
     const env = services[worker].environment;
     const token = env?.DEPENDENCIES_ADMIN_TOKEN;
     const ui = services[bff]?.environment;
-    if (!configured(token) || reference.test(token.trim()) || token !== ui?.DEPENDENCIES_ADMIN_TOKEN ||
+    const writer = services.zabbixrequests2api?.environment;
+    if (token !== writer?.DEPENDENCIES_ADMIN_TOKEN || writer?.DEPENDENCIES_URL !== 'http://cmdbdependencies2kafka:8080'
+        || !configured(token) || reference.test(token.trim()) || token !== ui?.DEPENDENCIES_ADMIN_TOKEN ||
         [ui.CMDBUILD_WEBHOOK_BEARER_TOKEN, ui.MONITORING_UI_RULES_RELOAD_TOKEN, ui.MONITORING_UI_RULES_STATUS_TOKEN].includes(token)) {
-      console.error('ERROR: set the same dedicated DEPENDENCIES_ADMIN_TOKEN on the worker and BFF.');
+      console.error('ERROR: set the same dedicated DEPENDENCIES_ADMIN_TOKEN on the worker, writer and BFF; check DEPENDENCIES_URL.');
       process.exitCode = 1;
       return;
     }
@@ -284,7 +286,9 @@ function validateTemplates() {
     assert.ok(w.volumes.some(v => v.target === e.STATE_DIR && v.type === 'volume' && v.source === worker + '-state' && !v.read_only));
     assert.equal(ui.DEPENDENCIES_URL, 'http://cmdbdependencies2kafka:8080');
     assert.equal(ui.DEPENDENCIES_ADMIN_TOKEN, e.DEPENDENCIES_ADMIN_TOKEN);
-    assert.deepEqual(Object.keys(services).filter(s => 'DEPENDENCIES_ADMIN_TOKEN' in (services[s].environment ?? {})).sort(), [worker, bff]);
+    assert.equal(services.zabbixrequests2api.environment.DEPENDENCIES_URL, ui.DEPENDENCIES_URL);
+    assert.equal(services.zabbixrequests2api.environment.DEPENDENCIES_ADMIN_TOKEN, e.DEPENDENCIES_ADMIN_TOKEN);
+    assert.deepEqual(Object.keys(services).filter(s => 'DEPENDENCIES_ADMIN_TOKEN' in (services[s].environment ?? {})).sort(), [worker, bff, 'zabbixrequests2api']);
     assert.equal(e.CMDBUILD_SOURCE_ID, converter.ConversionRules__SourceId);
     assert.equal(e.CMDBUILD_BINDING_CLASS, ingress.CmdbWebhook__BindingClassName);
     assert.equal(e.CMDBUILD_MAIN_HOST_ID_ATTRIBUTE, services.zabbixbindings2cmdbuild.environment.Cmdbuild__MainHostIdAttributeName);

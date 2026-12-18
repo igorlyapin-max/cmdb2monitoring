@@ -77,6 +77,14 @@ test('worker logging and DLQ cannot use default or customized Zabbix request and
   }
 });
 
+test('retained DLQ drains without joining the consumer group',async t=>{
+  const {transport,attempts}=fixture(t);
+  await transport.dead('key',{reason:'dispatch_failed'});
+  assert.equal(attempts[0].sent.topic,transport.dlq);
+  assert.equal(attempts[0].subscription,undefined);
+  assert.equal(attempts[0].closed,true);
+});
+
 test('reserved consumer groups cannot join or commit; independent logging still works',async t=>{
   const {transport,attempts}=fixture(t);
   for (const group of ['cmdbkafka2zabbix','zabbixrequests2api','zabbixbindings2cmdbuild',' ','']) {

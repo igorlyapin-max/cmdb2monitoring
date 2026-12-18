@@ -215,8 +215,12 @@ export function conditionSummary(condition = {}, fieldLabel = field => field, la
   return expressionSummary(conditionExpression(condition), fieldLabel, language === 'en') || (language === 'en' ? 'Invalid condition' : 'некорректное условие');
 }
 
+export function evaluateConditionExpression(condition, readField) {
+  return matchesExpression(conditionExpression(condition), readField);
+}
+
 export function matchesConditionExpression(condition, readField) {
-  return matchesExpression(conditionExpression(condition), readField) === true;
+  return evaluateConditionExpression(condition, readField) === true;
 }
 
 function conditionCollections(rules) {

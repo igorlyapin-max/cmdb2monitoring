@@ -179,6 +179,8 @@ services:
     environment:
       <<: [*dotnet_common_env, *worker_env]
       Service__Name: zabbixrequests2api
+      DEPENDENCIES_URL: http://cmdbdependencies2kafka:8080
+      DEPENDENCIES_ADMIN_TOKEN: ${DEPENDENCIES_ADMIN_TOKEN:?set a dedicated DEPENDENCIES_ADMIN_TOKEN}
       Kafka__Input__BootstrapServers: ${KAFKA_BOOTSTRAP_SERVERS:?set KAFKA_BOOTSTRAP_SERVERS}
       Kafka__Input__Topic: ${ZABBIX_REQUESTS_TOPIC:-zabbix.host.requests}
       Kafka__Input__GroupId: zabbixrequests2api

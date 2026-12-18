@@ -25,6 +25,9 @@ public sealed record ZabbixProcessingResult(
     string? ZabbixResponseJson,
     DateTimeOffset ProcessedAt)
 {
+    public LifecycleIntent? Lifecycle { get; init; }
+    public string? LifecycleOutcome { get; init; }
+
     public string? CorrelationId { get; init; }
 
     public string? RecalculationId { get; init; }
@@ -36,7 +39,7 @@ public sealed record ZabbixProcessingResult(
     // Never forward arbitrary JSON-RPC error text as a join status or Kafka header.
     private static string SafeErrorCode(string? code) => code switch
     {
-        "invalid_json" or "invalid_jsonrpc_payload" or "missing_jsonrpc_version" or "missing_method" or
+        "lifecycle_uncertain" or "lifecycle_stale" or "lifecycle_unavailable" or "lifecycle_manual_disabled" or "invalid_json" or "invalid_jsonrpc_payload" or "missing_jsonrpc_version" or "missing_method" or
         "missing_request_id" or "unsupported_method" or "missing_params" or "missing_host" or
         "missing_interfaces" or "missing_host_group" or "missing_template" or "missing_hostid" or
         "invalid_hostid" or "missing_host_filter" or "invalid_tags" or "invalid_tag" or "invalid_host_status" or
@@ -95,6 +98,7 @@ public sealed record ZabbixProcessingResult(
             ZabbixResponseJson: null,
             ProcessedAt: DateTimeOffset.UtcNow)
         {
+            Lifecycle = request?.Lifecycle,
             CorrelationId = request?.CorrelationId,
             RecalculationId = request?.RecalculationId
         };
@@ -156,6 +160,7 @@ public sealed record ZabbixProcessingResult(
             ZabbixResponseJson: null,
             ProcessedAt: DateTimeOffset.UtcNow)
         {
+            Lifecycle = request?.Lifecycle,
             CorrelationId = request?.CorrelationId,
             RecalculationId = request?.RecalculationId
         };

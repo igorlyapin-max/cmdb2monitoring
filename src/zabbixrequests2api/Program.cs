@@ -178,6 +178,8 @@ builder.Services.AddSingleton<IReadinessCheck>(services =>
         "processing-state",
         () => (options.Value.FilePath, options.Value.BaseDirectory));
 });
+builder.Services.AddHttpClient<LifecycleApprovalClient>()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHostedService<KafkaZabbixRequestWorker>();
 
 var app = builder.Build();

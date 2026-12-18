@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { digest,edgeRevision,uuid } from './store.mjs';
+import { Lifecycle } from './lifecycle.mjs';
 import { ManualRuns } from './manual.mjs';
 
 const iso = time => time ? new Date(time).toISOString() : null;
@@ -23,6 +24,7 @@ export class Engine {
     this.requested = null;
     this.error = store.meta('error');
     this.manual = new ManualRuns(this);
+    this.lifecycle = new Lifecycle(this);
   }
   get settings() { return this.store.settings; }
   get options() { return {excludedFields:this.settings.excludedFields, concurrency:this.settings.concurrency}; }
@@ -128,6 +130,7 @@ export class Engine {
     const now = this.clock();
     if (kind==='summary' || kind==='result') {
       if (uuid(value?.recalculationId)) {
+        if (this.lifecycle.receive(kind,value)) return;
         db.outcome(value.recalculationId,value,kind==='summary',now);
         if (kind==='summary' && value.reasons?.includes?.('manual_rules_changed'))
           this.log('Error','manual_revision_conflict',{recalculationId:value.recalculationId});
@@ -346,9 +349,10 @@ export class Engine {
       const db = this.store;
       const now = this.clock();
       const cfg = this.settings;
+      if (this.lifecycle.needsKafka()) await this.lifecycle.tick();
       if (!cfg.enabled || this.manualTurn!==false || !this.plan || this.error || this.requested)
         await this.manual.tick();
-      if (this.transport.connected) this.flushDead();
+      if (this.transport.connected || !cfg.enabled) this.flushDead();
       if (!cfg.enabled && !this.requested) return;
       if (cfg.enabled && now>=this.nextCleanup) {
         db.expire(now);

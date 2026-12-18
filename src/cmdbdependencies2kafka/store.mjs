@@ -25,7 +25,7 @@ const rebasableStatuses = "('queued','sent','converted','failed')";
 export const uuid = value => typeof value==='string' && /^(?!0{8}-?0{4}-?0{4}-?0{4}-?0{12}$)(?:[a-f\d]{32}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i.test(value);
 // Only deliberate routing and selection decisions are ordinary skips.
 const businessSkips = new Set(['monitoring_suppressed','event_type_not_configured',
-  'no_host_profile_matched','no_template_rule_matched']);
+  'no_host_profile_matched','no_template_rule_matched','profile_condition_failed']);
 const reasonCode = code => typeof code==='string' && /^[a-z_]{1,64}$/.test(code);
 // Pending manifests written before the upgrade used no_output for an empty list.
 const manifestReasons = value => value?.reasons ?? (value?.reason && value.reason!=='no_output' ? [value.reason] : []);
@@ -70,6 +70,11 @@ export class Store {
       CREATE INDEX IF NOT EXISTS reverse_path ON edges(related,rid);
       CREATE TABLE IF NOT EXISTS inbox(k TEXT PRIMARY KEY, time INTEGER,event TEXT,attempt INTEGER DEFAULT 0,due INTEGER DEFAULT 0);
       CREATE INDEX IF NOT EXISTS pending_inbox ON inbox(due) WHERE event IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS lifecycle(
+        operationId TEXT PRIMARY KEY,source TEXT,identity TEXT,className TEXT,card TEXT,profile TEXT,
+        hostId TEXT,host TEXT,reason TEXT,revision TEXT,fingerprint TEXT,status TEXT,created INTEGER,
+        updated INTEGER,approval TEXT UNIQUE,initiator TEXT,claim TEXT);
+      CREATE INDEX IF NOT EXISTS lifecycle_state ON lifecycle(status,updated);
       CREATE TABLE IF NOT EXISTS manual_jobs(id TEXT PRIMARY KEY,owner TEXT NOT NULL,source TEXT NOT NULL,
         spec TEXT NOT NULL,revision TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,expires INTEGER,
         scanned INTEGER NOT NULL DEFAULT 0,matched INTEGER NOT NULL DEFAULT 0,selection INTEGER NOT NULL DEFAULT 0,error TEXT);
@@ -451,8 +456,10 @@ export class Store {
               })) : undefined})).changes) return;
       } else {
         const error = reasonCode(result.errorCode) ? result.errorCode : 'writer_error';
+        const decision = ['pending','disabled','recovered','deleted','manual_disabled','already_disabled','unbound']
+          .includes(result.lifecycleOutcome) ? 'lifecycle_'+result.lifecycleOutcome : null;
         if (!this.run('INSERT OR IGNORE INTO receipts(run,attemptId,requestId,success,errorCode) VALUES(?,?,?,?,?)',
-          run,attemptId,requestId,Number(result.success),result.success?null:error).changes) return;
+          run,attemptId,requestId,Number(result.success),result.success?decision:error).changes) return;
         // An early receipt proves publication, not application. Await the manifest
         // instead of dispatching a new run if the producer times out meanwhile.
         this.run("UPDATE tasks SET status='sent',reason=NULL,previousRun=NULL,partial=0,due=? WHERE run=? AND status='processing'",now,run);
@@ -477,7 +484,8 @@ export class Store {
     const results=new Map(this.all('SELECT requestId,success,errorCode FROM receipts WHERE run=? AND attemptId=?',
       run,info.attemptId).map(row=>[row.requestId,row]));
     const replies=expected.requestIds.map(id=>results.get(id));
-    const applied=replies.some(reply=>reply?.success);
+    const applied=replies.some(reply=>reply?.success && reply.errorCode!=='lifecycle_pending');
+    const pending=replies.some(reply=>reply?.errorCode==='lifecycle_pending');
     if (replies.includes(undefined)) {
       if (expired) this.setRun(run,'failed','result_timeout',now,applied);
       else this.run(`UPDATE tasks SET status='converted',reason=NULL,previousRun=NULL,partial=0,
@@ -488,6 +496,7 @@ export class Store {
     const error=reasons.find(reason=>!businessSkips.has(reason)) ||
       (rejected && (rejected.errorCode || 'writer_error'));
     if (error) this.setRun(run,'failed',error,now,applied);
+    else if (pending) this.setRun(run,applied?'applied':'skipped','lifecycle_pending',now);
     else if (!replies.length) this.setRun(run,'skipped',reasons[0] || 'no_output',now);
     else this.setRun(run,'applied',expected.skipped ? 'partial_skip' : null,now);
   }
@@ -511,7 +520,7 @@ export class Store {
             const receipt=entry.requestId && this.get('SELECT success,errorCode FROM receipts WHERE run=? AND attemptId=? AND requestId=?',
               task.recalculationId,task.attemptId,entry.requestId);
             return {...entry,status:!entry.requestId ? (businessSkips.has(entry.reason)?'skipped':'failed')
-              : receipt ? receipt.success?'applied':'failed' : 'unconfirmed',reason:entry.reason || receipt?.errorCode || null};
+              : receipt?.errorCode==='lifecycle_pending' ? 'skipped' : receipt ? receipt.success?'applied':'failed' : 'unconfirmed',reason:entry.reason || receipt?.errorCode || null};
           });
           return {...task,partial:Boolean(partial),reasons:manifestReasons(manifest),...(profiles ? {profiles} : {})};
         }),

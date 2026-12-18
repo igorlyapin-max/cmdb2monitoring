@@ -12,6 +12,7 @@ import {
   interfaceAddressTargetForForm,
   isDynamicFromLeafTarget,
   eventRouteErrors,
+  lifecycleKeys, lifecycleActions, resolveLifecycle, lifecycleRiskChanged,
   removeObsoleteProfileOptions,
   nextRulesVersion,
   normalizeRuleName,
@@ -584,7 +585,44 @@ const translations = {
     'eventRoutes.unconfirmed': 'Применение сохранённых маршрутов не подтверждено: {reason}.',
     'eventRoutes.savedNotApplied': 'Правила сохранены, но применение не подтверждено. {details}',
     'eventRoutes.enabled': 'Включено',
-    'eventRoutes.deleteConfirm': 'Удаление включается глобально. Событие удаления карточки может удалить соответствующий host в Zabbix. Включить delete?',
+    'lifecycle.title': 'Жизненный цикл узла Zabbix',
+    'lifecycle.onEntityDelete': 'При удалении КЕ',
+    'lifecycle.onNoMatch': 'При потере соответствия правилам',
+    'lifecycle.ignore': 'Ничего не делать',
+    'lifecycle.disable': 'Отключить',
+    'lifecycle.delete': 'Удалить',
+    'lifecycle.scope': 'Для каждого активного профиля класса выбираются два независимых действия. При изменении КЕ и пересчёте соответствие теряется, если не выполнено условие профиля или ни одно правило назначения шаблона не совпало. Группы, теги и макросы не определяют соответствие.',
+    'lifecycle.disableHelp': 'Отключение сохраняет узел, историю и привязку. При восстановлении соответствия статус по правилам возвращается только узлам, отключённым автоматически. Ручное отключение сохраняется.',
+    'lifecycle.deleteHelp': 'Удаление узла необратимо. При удалении КЕ оно выполняется автоматически, при потере соответствия требуется подтверждение администратора в «Контроле правил». Без подтверждённой принадлежности узел не изменяется.',
+    'lifecycle.example': 'Пример: для всех узлов при потере соответствия выбрано «Отключить». Профиль сервера может переопределить только это действие на «Ничего не делать». Изменение настроек само по себе пересчёт не запускает.',
+    'lifecycle.confirm': 'Изменённые политики могут отключить узлы или необратимо удалить их из Zabbix. При удалении КЕ подтверждение отдельного узла не запрашивается. Применить?',
+    'lifecycle.queue': 'Заявки на удаление узлов',
+    'lifecycle.empty': 'Заявок нет.',
+    'lifecycle.approve': 'Подтвердить удаление',
+    'lifecycle.confirmHost': 'Повторно проверить и необратимо удалить узел {host} из Zabbix?',
+    'lifecycle.cancel': 'Отменить',
+    'lifecycle.pending': 'Ожидает подтверждения',
+    'lifecycle.approved': 'Подтверждено',
+    'lifecycle.sent': 'Проверка',
+    'lifecycle.executing': 'Удаляется',
+    'lifecycle.done': 'Удалён',
+    'lifecycle.cancelled': 'Отменено',
+    'lifecycle.stale': 'Устарело',
+    'lifecycle.failed': 'Ошибка',
+    'lifecycle.uncertain': 'Требуется сверка с Zabbix',
+    'lifecycle.profile_condition_failed': 'Условие профиля не выполнено',
+    'lifecycle.no_template_rule_matched': 'Нет совпадения по шаблонам',
+    'lifecycle.profile': 'Профиль',
+    'lifecycle.reason': 'Причина',
+    'lifecycle.status': 'Состояние',
+    'lifecycle.ci': 'КЕ',
+    'lifecycle.matches': 'Условие и шаблон совпали',
+    'lifecycle.noTemplates': 'Нет активных правил назначения шаблона',
+    'lifecycle.noUpdate': 'Маршрут update выключен',
+    'lifecycle.apply': 'Создать или обновить',
+    'lifecycle.inactive': 'Профиль выключен',
+    'lifecycle.approval': 'с подтверждением',
+    'lifecycle.pendingCount': 'Ожидают подтверждения: {count}',
     'eventRoutes.helpTitle': 'Как события CMDBuild влияют на узлы Zabbix',
     'eventRoutes.scope': 'Маршруты выбирают входящие события CMDBuild: создание (create), изменение (update) и удаление (delete) карточки. Отключение create не запрещает создание узла при update.',
     'eventRoutes.onUpdate': 'При update без Host ID система ищет узел по служебному тегу источника, класса, КЕ и профиля. Если совпадений нет, правило назначило шаблон, а имена корректны и свободны, узел создаётся. Переименование существующих узлов регулируется отдельно.',
@@ -1512,7 +1550,44 @@ const translations = {
     'eventRoutes.unconfirmed': 'Application of the saved routes has not been confirmed: {reason}.',
     'eventRoutes.savedNotApplied': 'Rules were saved, but application was not confirmed. {details}',
     'eventRoutes.enabled': 'Enabled',
-    'eventRoutes.deleteConfirm': 'Delete is enabled globally. A card deletion event may delete the corresponding Zabbix host. Enable delete?',
+    'lifecycle.title': 'Zabbix host lifecycle',
+    'lifecycle.onEntityDelete': 'When the CI is deleted',
+    'lifecycle.onNoMatch': 'When rules no longer match',
+    'lifecycle.ignore': 'Do nothing',
+    'lifecycle.disable': 'Disable',
+    'lifecycle.delete': 'Delete',
+    'lifecycle.scope': 'Each active profile has two independent actions. A CI update or recalculation loses eligibility when the profile condition fails or no template rule matches. Groups, tags and macros do not determine eligibility.',
+    'lifecycle.disableHelp': 'Disabling keeps the host, history and binding. When eligibility returns, only automatically disabled hosts recover their configured status. Manual disables are preserved.',
+    'lifecycle.deleteHelp': 'Deleting a host is irreversible. CI deletion triggers automatic removal. Lost eligibility requires administrator approval in Rule control. Unverified hosts are not changed.',
+    'lifecycle.example': 'Example: the global action disables ineligible hosts. A server profile can override only this action with Do nothing. Editing settings alone does not trigger a recalculation.',
+    'lifecycle.confirm': 'These policies may disable or permanently delete hosts. CI deletion does not prompt for individual approval. Apply?',
+    'lifecycle.queue': 'Host deletion requests',
+    'lifecycle.empty': 'No requests.',
+    'lifecycle.approve': 'Approve deletion',
+    'lifecycle.confirmHost': 'Recheck and permanently delete {host} from Zabbix?',
+    'lifecycle.cancel': 'Cancel',
+    'lifecycle.pending': 'Pending approval',
+    'lifecycle.approved': 'Approved',
+    'lifecycle.sent': 'Rechecking',
+    'lifecycle.executing': 'Deleting',
+    'lifecycle.done': 'Deleted',
+    'lifecycle.cancelled': 'Cancelled',
+    'lifecycle.stale': 'Stale',
+    'lifecycle.failed': 'Failed',
+    'lifecycle.uncertain': 'Verify in Zabbix',
+    'lifecycle.profile_condition_failed': 'Profile condition failed',
+    'lifecycle.no_template_rule_matched': 'No matching template rule',
+    'lifecycle.profile': 'Profile',
+    'lifecycle.reason': 'Reason',
+    'lifecycle.status': 'Status',
+    'lifecycle.ci': 'CI',
+    'lifecycle.matches': 'Profile and template match',
+    'lifecycle.noTemplates': 'No active template rules',
+    'lifecycle.noUpdate': 'Update route disabled',
+    'lifecycle.apply': 'Create or update',
+    'lifecycle.inactive': 'Profile disabled',
+    'lifecycle.approval': 'with approval',
+    'lifecycle.pendingCount': 'Awaiting approval: {count}',
     'eventRoutes.helpTitle': 'How CMDBuild events affect Zabbix hosts',
     'eventRoutes.scope': 'Routes select incoming CMDBuild card events: create, update and delete. Disabling create does not prevent host creation on update.',
     'eventRoutes.onUpdate': 'On update without a Host ID, the system looks up the source, class, CI and profile identity tag. If there is no match, a template rule matches and both names are valid and available, it creates a host. Renaming existing hosts is a separate setting.',
@@ -2195,6 +2270,8 @@ let verifiedCheckId = '';
 let authCheckExpiry;
 let authDraftDirty = false;
 
+let lifecycleOffset = 0;
+let lifecycleLoad = 0;
 const manual = createManualUi({
   api, el, t, currentRole, setActionStatus, state, ruleClassConditions,
   fieldsFor: name => mappingEditorCatalogFieldOptions(name, {}),
@@ -2269,6 +2346,7 @@ function bindNavigation() {
         await runRulesAction('#generalReload', loadGeneralRules, '#generalStatus');
       }
       if (button.dataset.view === 'ruleControl') {
+        void loadLifecycleRequests(0);
         $('#controlSource').value = 'saved';
         $('#controlSource option[value="draft"]').disabled = !state.mappingLoaded || !state.mappingDraftRules;
         resetRuleControl();
@@ -2846,6 +2924,9 @@ function bindForms() {
   });
   $('#mappingUndo').addEventListener('click', undoMappingEdit);
   $('#mappingRedo').addEventListener('click', redoMappingEdit);
+  $('#lifecycleRefresh').addEventListener('click', () => loadLifecycleRequests(0));
+  $('#lifecyclePrev').addEventListener('click', () => loadLifecycleRequests(lifecycleOffset - 50));
+  $('#lifecycleNext').addEventListener('click', () => loadLifecycleRequests(lifecycleOffset + 50));
   $('#eventRoutesPublish').addEventListener('click', () => runRulesAction('#eventRoutesPublish', () => publishSharedRules('#eventRoutesStatus'), '#eventRoutesStatus'));
   $('#eventRoutesReload').addEventListener('click', () => runRulesAction('#eventRoutesReload', () => loadEventRoutes({ reload: true }), '#eventRoutesStatus', true));
   bindAction('#mappingSaveAs', saveMappingDraftAsFile, { statusSelector: '#mappingActionStatus' });
@@ -4580,12 +4661,13 @@ function renderProfileStrategies(reset = false) {
   const profile = selectedMappingHostProfile();
   const rules = currentMappingRules();
   const container = $('#profileStrategies');
-  const snapshot = JSON.stringify([profile?.name, profile?.selectionStrategies]);
+  const snapshot = JSON.stringify([profile?.name, profile?.selectionStrategies, profile?.hostLifecycle]);
   // Keep unsaved overrides when another profile form control refreshes the options.
   const keep = !reset && container.dataset.snapshot === snapshot;
   const previous = keep ? readProfileStrategies() : profile?.selectionStrategies;
-  const renderKey = JSON.stringify([snapshot, rules.selectionStrategies, state.language, Boolean(state.mappingDraftRules)]);
+  const renderKey = JSON.stringify([snapshot, rules.selectionStrategies, resolveLifecycle(rules), state.language, Boolean(state.mappingDraftRules)]);
   if (keep && container.dataset.renderKey === renderKey) return;
+  renderLifecycle($('#profileLifecycle'), rules, keep ? readProfileLifecycle() : profile?.hostLifecycle ?? {}, true);
   container.dataset.snapshot = snapshot;
   container.dataset.renderKey = renderKey;
   for (const type of strategyTypes) {
@@ -4607,6 +4689,9 @@ function updateProfileStrategyCount() {
 }
 
 function saveProfileStrategies(profile) {
+  const lifecycle = readProfileLifecycle();
+  if (Object.keys(lifecycle).length) profile.hostLifecycle = lifecycle;
+  else delete profile.hostLifecycle;
   const overrides = readProfileStrategies();
   for (const type of strategyTypes) {
     if (!type.single && profile.selectionStrategies) delete profile.selectionStrategies[type.key];
@@ -4638,6 +4723,115 @@ async function loadGeneralRules(reload = false) {
   showGeneralStatus();
 }
 
+function readProfileLifecycle() {
+  return Object.fromEntries($$('#profileLifecycle select').filter(control => control.value)
+    .map(control => [control.dataset.lifecycle, control.value]));
+}
+
+function renderLifecycle(container, rules, values, profile, disabled = !state.mappingDraftRules) {
+  const global = resolveLifecycle(rules);
+  container.replaceChildren(...lifecycleKeys.map(key => {
+    const label = document.createElement('label');
+    const select = document.createElement('select');
+    select.dataset.lifecycle = key;
+    select.disabled = disabled;
+    if (profile) select.add(new Option(tf('strategy.inherit', { mode: t('lifecycle.' + global[key]) }), ''));
+    for (const action of lifecycleActions) select.add(new Option(t('lifecycle.' + action), action));
+    select.value = values[key] ?? '';
+    if (!profile) select.addEventListener('change', () => {
+      const draft = cloneJson(state.mappingDraftRules);
+      draft.hostLifecycle = { ...resolveLifecycle(draft), [key]: select.value };
+      if (!state.currentRules?.content?.hostLifecycle && jsonEqual(draft.hostLifecycle, resolveLifecycle(state.currentRules?.content)))
+        delete draft.hostLifecycle;
+      pushMappingHistory(draft);
+      rerenderMappingDraft();
+      showEventRoutesStatus();
+    });
+    label.append(el('span', '', t('lifecycle.' + key)), select);
+    return label;
+  }));
+}
+
+function lifecycleTable(container, headers) {
+  const table = document.createElement('table');
+  const row = table.createTHead().insertRow();
+  for (const title of headers) row.append(el('th', '', title));
+  container.replaceChildren(table);
+  return table.createTBody();
+}
+
+function renderLifecyclePolicies(rules) {
+  const body = lifecycleTable($('#lifecyclePolicies'), ['profile', 'matches', ...lifecycleKeys].map(key => t('lifecycle.' + key)));
+  for (const profile of rules.hostProfiles ?? []) {
+    const policy = resolveLifecycle(rules, profile);
+    const row = body.insertRow();
+    row.insertCell().textContent = profile.name;
+    if (profile.enabled === false) {
+      const cell = row.insertCell();
+      cell.colSpan = 3;
+      cell.textContent = t('lifecycle.inactive');
+      continue;
+    }
+    const templates = (rules.templateSelectionRules ?? []).some(rule => rule.enabled !== false
+      && sameNormalized(requiredHostProfileName(rule), profile.name));
+    const update = rules.eventRoutingRules?.some(route => route.eventType?.toLowerCase() === 'update' && route.publish !== false);
+    row.insertCell().textContent = t(templates ? 'lifecycle.apply' : 'lifecycle.noTemplates');
+    for (const key of lifecycleKeys) {
+      if (key === 'onNoMatch' && !update) {
+        row.insertCell().textContent = t('lifecycle.noUpdate');
+        continue;
+      }
+      const action = t('lifecycle.' + policy[key]);
+      const inherit = profile.hostLifecycle?.[key] ? action : tf('strategy.inherit', { mode: action });
+      row.insertCell().textContent = inherit + (key === 'onNoMatch' && policy[key] === 'delete' ? ' (' + t('lifecycle.approval') + ')' : '');
+    }
+  }
+}
+
+async function loadLifecycleRequests(offset) {
+  const generation = ++lifecycleLoad;
+  const status = $('#lifecycleStatus');
+  const container = $('#lifecycleRequests');
+  clear(container);
+  $('#lifecyclePrev').hidden = $('#lifecycleNext').hidden = true;
+  try {
+    const data = await api('/api/dependencies/lifecycle?offset=' + offset);
+    if (generation !== lifecycleLoad) return;
+    lifecycleOffset = offset;
+    $('#lifecyclePrev').hidden = !offset;
+    $('#lifecycleNext').hidden = !data.more;
+    setActionStatus(status, data.items?.length ? tf('lifecycle.pendingCount', { count: data.pending }) : t('lifecycle.empty'));
+    if (!data.items?.length) return;
+    const body = lifecycleTable(container, [t('lifecycle.ci'), t('lifecycle.profile'), 'Zabbix', t('lifecycle.reason'), t('lifecycle.status'), '']);
+    for (const item of data.items) {
+      const row = body.insertRow();
+      const host = item.host + ' (#' + item.hostId + ')';
+      for (const text of [item.className + ' #' + item.card, item.profile, host, t('lifecycle.' + item.reason), t('lifecycle.' + item.status)])
+        row.insertCell().textContent = text;
+      const actions = row.insertCell();
+      if (item.status !== 'pending' || !['admin','administrator'].includes(currentRole())) continue;
+      for (const command of ['approve', 'cancel']) {
+        const button = el('button', command === 'approve' ? 'danger' : 'secondary', t('lifecycle.' + command));
+        button.type = 'button';
+        button.onclick = async () => {
+          if (command === 'approve' && !window.confirm(tf('lifecycle.confirmHost', { host }))) return;
+          actions.inert = true;
+          try {
+            await api('/api/dependencies/lifecycle/' + command, { method: 'POST', body: { operationId: item.operationId } });
+            await loadLifecycleRequests(offset);
+          } catch (error) {
+            actions.inert = false;
+            setActionStatus(status, error.message, 'error');
+          }
+        };
+        actions.append(button);
+      }
+    }
+  } catch (error) {
+    if (generation === lifecycleLoad) setActionStatus(status, error.message, 'warning');
+  }
+}
+
 function renderEventRoutes() {
   const container = $('#eventRoutesList');
   if (!container) return;
@@ -4646,7 +4840,9 @@ function renderEventRoutes() {
     const matches = (rules?.eventRoutingRules ?? []).filter(route => String(route.eventType ?? '').toLowerCase() === eventType);
     return { eventType, present: matches.length === 1, enabled: matches.length === 1 && matches[0].publish !== false, method: matches[0]?.method ?? '' };
   });
-  container.replaceChildren(...routes.map(route => {
+  const current = rules ?? state.activeEventRoutes;
+  renderLifecycle($('#globalLifecycle'), current, resolveLifecycle(current), false, !rules || state.rulesActionPending);
+  container.replaceChildren(...routes.filter(route => route.eventType !== 'delete').map(route => {
     const row = document.createElement('tr');
     const eventCell = document.createElement('td');
     const methodCell = document.createElement('td');
@@ -4691,7 +4887,7 @@ function changeEventRoute(eventType, enabled) {
   const rules = cloneJson(state.mappingDraftRules);
   const matches = (rules.eventRoutingRules ?? []).filter(route => String(route.eventType ?? '').toLowerCase() === eventType);
   if (matches.length !== 1) { renderEventRoutes(); return; }
-  if (eventType === 'delete' && enabled && !window.confirm(t('eventRoutes.deleteConfirm'))) { renderEventRoutes(); return; }
+
   // An omitted publish flag means enabled. Toggling back must not add a JSON change.
   const original = state.currentRules?.content?.eventRoutingRules?.find(route => String(route.eventType).toLowerCase() === eventType);
   if (enabled && original && !Object.hasOwn(original, 'publish')) delete matches[0].publish;
@@ -10679,12 +10875,15 @@ async function publishMappingDraft() {
   }
 
   const { rulesToSave } = prepared;
+  const confirmLifecycle = lifecycleRiskChanged(state.currentRules?.content, rulesToSave);
+  if (confirmLifecycle && !window.confirm(t('lifecycle.confirm'))) return { cancelled: true };
   let result;
   try {
     result = await api('/api/rules/publish', {
       method: 'POST',
       body: {
         rules: rulesToSave,
+        confirmLifecycle,
         expectedRevision: state.currentRules?.revision ?? ''
       }
     });
@@ -11456,6 +11655,7 @@ function compareText(left, right) {
 
 function resetRuleControl() {
   clear($('#mappingValidationSummary'));
+  clear($('#lifecyclePolicies'));
   $('#controlVersion').textContent = '';
   setActionStatus($('#mappingValidationStatus'), t('mapping.validationNotRun'));
 }
@@ -11487,6 +11687,7 @@ async function runMappingValidation() {
       source: t('control.' + source), version: rulesVersionLabel(document)
     });
     renderMappingValidationSummary(validation);
+    renderLifecyclePolicies(rules);
   } finally {
     selector.disabled = false;
   }
@@ -14483,7 +14684,6 @@ async function checkGitSettingsFromButton() {
 
 async function saveGitWorkingCopy() {
   try {
-    const updateMapping = state.mappingLoaded;
     const rules = rulesWithNextRulesVersionForSave(await currentRulesContentForGitExport());
     const webhooks = await buildWebhookArtifactForGitExport(rules);
     const result = await api('/api/settings/git/export', {
@@ -14497,7 +14697,6 @@ async function saveGitWorkingCopy() {
     fillGitSettingsStatusFields(result);
     const rulesPath = result.written?.rulesPath ?? result.resolvedPath ?? '';
     const webhooksPath = result.written?.webhooksPath ?? '';
-    rememberSavedRulesContent(rules, { updateMapping });
     setGitSettingsStatus('gitSettings.exported', 'success', { rulesPath, webhooksPath });
     setSessionIndicator('gitRules', 'saved', 'sessionTraffic.savedGit', rules.rulesVersion ?? rulesPath);
     toast(tf('gitSettings.exported', { rulesPath, webhooksPath }));
@@ -14737,7 +14936,7 @@ function unsavedSections() {
     for (const key of keys) {
       if (jsonEqual(active[key], draft[key])) continue;
       if (key === 'hostProfiles') views.add('nav.profiles');
-      else if (key === 'eventRoutingRules') views.add('nav.eventRoutes');
+      else if (key === 'eventRoutingRules' || key === 'hostLifecycle') views.add('nav.eventRoutes');
       else if (['renameExistingHosts', 'selectionStrategies'].includes(key)) views.add('nav.general');
       else views.add('nav.mapping');
     }

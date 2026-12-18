@@ -27,6 +27,7 @@ flowchart TB
     monui -->|CMDB REST :8090| cmdb
     monui -->|Zabbix JSON-RPC :8081| zbx
     monui -->|Kafka read-only :9092| kafka
+    api -->|OAPI11 POST /admin/lifecycle :5084| dep
     monui -->|GET /health :5080| wh
     monui -->|GET /health :5081| conv
     monui -->|GET /health :5082| api

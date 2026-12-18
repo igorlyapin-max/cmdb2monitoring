@@ -41,23 +41,16 @@ test('administration routes respect the shared draft, confirmation, publication 
     assert.deepEqual(await navigationOrder(page, 'admin'), ['general', 'eventRoutes', 'webhooks', 'cmdbuild']);
     assert.deepEqual(await navigationOrder(page, 'overview'), ['dashboard', 'events', 'dependencies', 'systemAudit']);
     assert.equal(await page.locator('#eventRoutesUndo, #eventRoutesRedo').count(), 0);
-    assert.deepEqual(await page.locator('#eventRoutesList td:first-child').allTextContents(), ['Создание', 'Изменение', 'Удаление']);
+    assert.deepEqual(await page.locator('#eventRoutesList td:first-child').allTextContents(), ['Создание', 'Изменение']);
     const publish = page.locator('#eventRoutesPublish');
     const reload = page.locator('#eventRoutesReload');
     const create = page.getByRole('checkbox', { name: 'create -> host.create' });
-    const del = page.getByRole('checkbox', { name: 'delete -> host.delete' });
-    const size = await del.boundingBox();
-    assert.ok(size.width <= 18 && size.height <= 18);
+    const del = page.locator('#globalLifecycle [data-lifecycle="onEntityDelete"]');
+    assert.equal(await del.inputValue(), 'ignore');
     assert.equal(await publish.isDisabled(), true);
-    page.once('dialog', dialog => dialog.dismiss());
-    await del.click();
-    assert.equal(await del.isChecked(), false);
-    assert.equal(await publish.isDisabled(), true);
-    page.once('dialog', dialog => dialog.accept());
-    await del.click();
-    assert.equal(await del.isChecked(), true);
+    await del.selectOption('delete');
     assert.equal(await publish.isEnabled(), true);
-    await del.click();
+    await del.selectOption('ignore');
     assert.equal(await publish.isDisabled(), true);
     await create.click();
     page.once('dialog', dialog => dialog.dismiss());
@@ -120,6 +113,22 @@ test('administration routes respect the shared draft, confirmation, publication 
     assert.equal(writes.length, 2);
     assert.equal(dialogs.filter(message => message.includes('анализу webhooks')).length, 1);
 
+    const loss = page.locator('#globalLifecycle [data-lifecycle="onNoMatch"]');
+    await loss.selectOption('delete');
+    await del.selectOption('disable');
+    await publish.click();
+    await page.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(writes[2].confirmLifecycle,true);
+    assert.deepEqual(writes[2].rules.hostLifecycle,{onEntityDelete:'disable',onNoMatch:'delete'});
+    assert.ok(dialogs.some(message=>message.includes('необратимо')));
+    await reload.click();
+    await page.locator('#eventRoutesReload:enabled').waitFor();
+    assert.equal(await loss.inputValue(),'delete');
+    await page.setViewportSize({width:390,height:844});
+    const bounds=await loss.boundingBox();
+    assert.ok(bounds.x>=0 && bounds.x+bounds.width<=390);
+    await page.setViewportSize({width:1280,height:900});
+
     delete rules.eventRoutingRules.find(route => route.eventType === 'create').publish;
     const editor = await openRoutes({ role: 'editor' });
     const implicit = editor.getByRole('checkbox', { name: 'create -> host.create' });
@@ -154,7 +163,7 @@ test('administration routes respect the shared draft, confirmation, publication 
     const viewer = await openRoutes({ role: 'viewer' });
     assert.equal(await viewer.locator('[data-view="general"]').isVisible(), false);
     assert.equal(await viewer.locator('[data-view="ruleControl"]').isVisible(), false);
-    assert.equal(await viewer.getByRole('checkbox', { name: 'delete -> host.delete' }).isDisabled(), true);
+    assert.equal(await viewer.locator('#globalLifecycle select').first().isDisabled(), true);
     assert.equal(await viewer.locator('#eventRoutesPublish').isVisible(), false);
     await viewer.close();
   } finally {
@@ -208,7 +217,21 @@ async function checkGeneralAndRuleControl(page, rules) {
   assert.equal(await rename.isChecked(), false);
   assert.equal(await save.isEnabled(), true);
   assert.equal(await page.locator('#mappingUndo').isEnabled(), true);
+  const operationId = 'c'.repeat(64);
+  let approval;
+  await page.route(/\/api\/dependencies\/lifecycle(?:\/approve|\?offset=\d+)$/,route=>{
+    if (route.request().method()==='POST') {
+      approval=route.request().postDataJSON();
+      return route.fulfill({json:{ok:true}});
+    }
+    return route.fulfill({json:{pending:approval?0:1,items:[{operationId,className:'CI',card:'8',profile:'main',
+      host:'example.test',hostId:'42',reason:'no_template_rule_matched',status:approval?'approved':'pending'}]}});
+  });
   await page.locator('[data-view="ruleControl"]').click();
+  page.once('dialog',dialog=>dialog.accept());
+  await page.locator('#lifecycleRequests .danger').click();
+  await page.locator('#lifecycleRequests').filter({hasText:'Подтверждено'}).waitFor();
+  assert.deepEqual(approval,{operationId});
   const source = page.locator('#controlSource');
   assert.equal(await source.inputValue(), 'saved');
   await page.route('**/api/rules/current', route => route.fulfill({ json: {
@@ -435,8 +458,13 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     const override = page.locator('#profileStrategies [data-strategy="templates"]');
     assert.match(await override.locator('option:checked').textContent(), /Наследовать: Первое совпадение/);
     await override.selectOption('allMatches');
+    const lifecycle = page.locator('#profileLifecycle [data-lifecycle="onNoMatch"]');
+    assert.match(await lifecycle.locator('option:checked').textContent(), /Наследовать: Ничего/);
+    await lifecycle.selectOption('disable');
     await page.setViewportSize({ width: 1024, height: 900 });
     const panel = await page.locator('#mappingProfilesPanel').boundingBox();
+    const lifecycleBox = await page.locator('#profileLifecycle').boundingBox();
+    assert.ok(lifecycleBox.y + lifecycleBox.height <= (await page.locator('.profile-strategies').boundingBox()).y);
     for (const control of await page.locator('#profileStrategies select, .mapping-profile-row-actions button').all()) {
       const box = await control.boundingBox();
       assert.ok(box.x + box.width <= panel.x + panel.width, 'Profile actions and overrides must fit the panel.');
@@ -447,6 +475,8 @@ test('mapping editor keeps the profile-bound condition flow usable in Russian an
     assert.equal(await override.inputValue(), '');
     await page.locator('[data-profile-action="select"][data-profile-name="arm-main"]').click();
     assert.equal(await override.inputValue(), 'allMatches');
+    assert.equal(await lifecycle.inputValue(), 'disable');
+    await lifecycle.selectOption('');
     await override.selectOption('');
     await page.locator('#mappingProfileSave').click();
     await page.locator('[data-view="mapping"]').click();
@@ -1909,6 +1939,7 @@ test('manual CMDBuild operations: isolate filters, preview selected cards, confi
   const rules=JSON.parse(await readFile(join(repositoryRoot,'rules/cmdbuild-to-zabbix-host-create.production-empty.json')));
   rules.eventRoutingRules.find(r=>r.eventType==='update').publish=true;
   rules.source.entityClasses=['ARM'];
+  rules.hostLifecycle={onNoMatch:'disable'};
   rules.hostProfiles=[{name:'main',when:{expression:{field:'className',operator:'equals',value:'ARM'}}}];
   await writeFile(path,JSON.stringify(rules));
   const server=startServer(port,directory,path);
@@ -1974,7 +2005,7 @@ test('manual CMDBuild operations: isolate filters, preview selected cards, confi
       await page.setViewportSize({width,height:850});
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     }
-    page.once('dialog',d=>d.dismiss());
+    page.once('dialog',d=>{assert.match(d.message(),/отключение мониторинга/);return d.dismiss();});
     await page.getByText('Запустить пересчёт',{exact:true}).click();
     assert.ok(writes.every(w=>w.cmd!=='start'));
     page.once('dialog',d=>d.accept());

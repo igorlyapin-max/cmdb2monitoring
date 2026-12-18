@@ -92,7 +92,8 @@ async function initialOffsets(kafka,groupId,assignment) {
 }
 
 export class Transport {
-  constructor(env, KafkaClient=Kafka) {
+  constructor(env, KafkaClient=Kafka, prepareKafka) {
+    this.prepareKafka=prepareKafka;
     this.env = env;
     this.KafkaClient = KafkaClient;
     this.topics = {root:env.CMDB_WEBHOOKS_TOPIC || 'cmdbuild.webhooks',
@@ -257,5 +258,14 @@ export class Transport {
     return this.publish(this.topics.root,event.entityId,event,
       {correlationId:event.correlationId,eventType:'update',source:'cmdbuild'});
   }
-  dead(key,value) { return this.publish(this.dlq,key,value); }
+  async dead(key,value) {
+    if (this.connected) return this.publish(this.dlq,key,value);
+    // Drain a retained DLQ without joining the consumer group.
+    await this.prepareKafka?.();
+    const producer=new this.KafkaClient(kafkaConfig(this.env)).producer({allowAutoTopicCreation:false,createPartitioner});
+    try {
+      await producer.connect();
+      await producer.send({topic:this.dlq,acks:-1,messages:[{key,value:JSON.stringify(value)}]});
+    } finally { await producer.disconnect().catch(()=>{}); }
+  }
 }

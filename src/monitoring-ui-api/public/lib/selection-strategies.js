@@ -26,10 +26,10 @@ export function resolveStrategy(rules, profile, key) {
 
 export function strategyErrors(rules) {
   const errors = [];
-  const reservedTag = item => String(item?.tag ?? '').trim().toLowerCase() === 'cmdb2monitoring.identity';
+  const reservedTag = item => ['cmdb2monitoring.identity','cmdb2monitoring.disabled'].includes(String(item?.tag ?? '').trim().toLowerCase());
   if (list(rules.defaults?.tags).some(reservedTag)
       || list(rules.tagSelectionRules).some(rule => list(rule?.tags).some(reservedTag))) {
-    errors.push('Тег cmdb2monitoring.identity зарезервирован для идентификации узлов и не задаётся правилами.');
+    errors.push('Теги cmdb2monitoring.identity и cmdb2monitoring.disabled зарезервированы для управления узлами.');
   }
   function check(owner, path) {
     for (const name of Object.keys(owner ?? {})) {

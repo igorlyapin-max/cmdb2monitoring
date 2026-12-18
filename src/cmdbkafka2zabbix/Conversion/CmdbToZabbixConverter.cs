@@ -10,7 +10,7 @@ using Microsoft.Extensions.Options;
 
 namespace CmdbKafka2Zabbix.Conversion;
 
-public sealed class CmdbToZabbixConverter(
+public sealed partial class CmdbToZabbixConverter(
     T4TemplateRenderer templateRenderer,
     IOptions<ConversionRulesOptions> options,
     ICmdbZabbixHostBindingResolver hostBindingResolver,
@@ -32,13 +32,14 @@ public sealed class CmdbToZabbixConverter(
         CancellationToken cancellationToken)
     {
         var route = ResolveRoute(source, rules);
-        if (route is null || !route.Publish)
+        var deleted = string.Equals(source.EventType, "delete", StringComparison.OrdinalIgnoreCase);
+        if (route is null || !deleted && !route.Publish)
         {
             var method = string.IsNullOrWhiteSpace(rules.Zabbix.Method) ? "host.create" : rules.Zabbix.Method;
             return [ZabbixConversionResult.Skipped(source, method, $"event_type_not_configured:{source.EventType}")];
         }
 
-        var suppressionRule = ResolveSuppressionRule(source, rules);
+        var suppressionRule = deleted ? null : ResolveSuppressionRule(source, rules);
         if (suppressionRule is not null)
         {
             var method = string.IsNullOrWhiteSpace(route.Method) ? rules.Zabbix.Method : route.Method;
@@ -51,8 +52,15 @@ public sealed class CmdbToZabbixConverter(
         foreach (var profile in profiles)
         {
             var profileName = ProfileName(profile);
+            if (source.ApprovalProfile is not null && source.ApprovalProfile != profileName) continue;
             var isMainProfile = IsMainProfile(profile);
             var profiledSource = AddHostProfileFields(source, profileName);
+            var decision = LifecycleDecision(profiledSource, rules, profile, route, deleted);
+            if (decision.Action == "ignore" || decision.Action == "error")
+            {
+                results.Add(ZabbixConversionResult.Skipped(profiledSource, route.Method, decision.Reason, profileName));
+                continue;
+            }
             var zabbixHostId = ResolveProfileZabbixHostId(profiledSource, profile);
             var requiresHostId = route.RequiresZabbixHostId || route.Method is "host.update" or "host.delete";
             if (requiresHostId && string.IsNullOrWhiteSpace(zabbixHostId))
@@ -68,6 +76,12 @@ public sealed class CmdbToZabbixConverter(
                         profiledSource, route.Method, "host_binding_lookup_failed", profileName));
                     continue;
                 }
+            }
+
+            if (decision.Action != "apply")
+            {
+                results.Add(LifecycleRequest(profiledSource, rules, profile, decision, zabbixHostId));
+                continue;
             }
 
             var methodName = route.Method;
@@ -457,7 +471,7 @@ public sealed class CmdbToZabbixConverter(
         ConversionRulesDocument rules)
     {
         return rules.HostProfiles
-            .Where(profile => profile.Enabled && Matches(source, profile.When))
+            .Where(profile => profile.Enabled && BelongsToClass(source, profile))
             .OrderBy(profile => profile.Priority)
             .ToArray();
     }
@@ -531,6 +545,7 @@ public sealed class CmdbToZabbixConverter(
         WriteMetadata(metadata, "schemaVersion", rules.SchemaVersion);
         metadata["isMainProfile"] = isMainProfile;
         // A JSON array avoids collisions between components containing delimiters.
+        metadata.Remove("lifecycle");
         metadata.Remove("identity");
         if (!string.IsNullOrWhiteSpace(options.Value.SourceId) && !string.IsNullOrWhiteSpace(model.EntityId)
             && !string.IsNullOrWhiteSpace(model.ClassName) && !string.IsNullOrWhiteSpace(model.HostProfileName))
@@ -657,9 +672,10 @@ public sealed class CmdbToZabbixConverter(
             .ToList();
     }
 
-    private TemplateSelectionResult SelectTemplateSelection(CmdbSourceEvent source, ConversionRulesDocument rules)
+    private TemplateSelectionResult SelectTemplateSelection(CmdbSourceEvent source, ConversionRulesDocument rules,
+        Func<SelectionRule, bool>? matches = null)
     {
-        var templatesWithIds = SelectRules(source, rules, "templates", rules.TemplateSelectionRules)
+        var templatesWithIds = SelectRules(source, rules, "templates", rules.TemplateSelectionRules, matches: matches)
             .SelectMany(rule => rule.Templates.Where(item => !string.IsNullOrWhiteSpace(item.TemplateId)));
         var conflictResult = ApplyTemplateConflictRules(templatesWithIds, rules.TemplateConflictRules);
         var selectedTemplates = conflictResult.Templates
@@ -1062,12 +1078,12 @@ public sealed class CmdbToZabbixConverter(
         ConversionRulesDocument document,
         string type,
         SelectionRule[] rules,
-        string? collection = null)
+        string? collection = null, Func<SelectionRule, bool>? matches = null)
     {
         var profile = ReadField(source, "hostProfile");
         return new RuleSelection(rules, profile, type, collection ?? type, SelectionStrategies.Resolve(document, profile, type),
             rule => ProfileScopedRulePolicy.MatchesProfile(rule, document, profile),
-            rule => Matches(source, rule.When), logger, debugLoggingOptions);
+            matches ?? (rule => Matches(source, rule.When)), logger, debugLoggingOptions);
     }
 
     // The resolver must run inside the ordered loop: an empty assignment cannot win firstMatch.
@@ -1123,6 +1139,7 @@ public sealed class CmdbToZabbixConverter(
 
     private static string? ReadField(CmdbSourceEvent source, string field)
     {
+        if (source.UnavailableFields.Contains(field) || source.UnavailableFields.Contains(CanonicalFieldName(field))) return null;
         if (source.SourceFields.TryGetValue(field, out var configuredValue))
         {
             return configuredValue;
@@ -1141,7 +1158,7 @@ public sealed class CmdbToZabbixConverter(
             "entitytype" => source.EntityType,
             "entityid" or "id" => source.EntityId,
             "code" => source.Code,
-            "classname" or "class" => source.ClassName,
+            "classname" or "class_name" or "class" => source.ClassName,
             "ipaddress" or "ip_address" => source.IpAddress,
             "dnsname" or "dns_name" or "fqdn" or "hostname" or "host_dns" => source.DnsName,
             "zabbixhostid" or "zabbix_hostid" => source.ZabbixHostId,

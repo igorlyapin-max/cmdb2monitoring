@@ -310,6 +310,7 @@ components:
             - required: [rulesRevision]
               properties:
                 triggerType: { const: manual }
+                approvalProfile: { type: string, description: Повторная проверка только этого профиля по одноразовой заявке recalculationId. }
                 rulesRevision: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 исходных байтов правил }
           properties:
             triggerType: { enum: [dependency, manual] }
@@ -418,6 +419,17 @@ components:
               type: string
               pattern: '^v1:[0-9a-f]{64}$'
               description: SHA-256 идентификатора источника, класса, ID карточки и профиля. Обязателен для создания и восстановления по тегу cmdb2monitoring.identity.
+            lifecycle:
+              type: object
+              description: Внутренняя команда в host.get. Не отправляется как есть в Zabbix.
+              required: [action, reason, operationId, revision]
+              properties:
+                action: { type: string, enum: [disable, delete] }
+                reason: { type: string, enum: [entity_deleted, profile_condition_failed, no_template_rule_matched] }
+                operationId: { type: string, pattern: '^[a-f0-9]{64}$' }
+                revision: { type: string, pattern: '^[a-f0-9]{64}$' }
+                boundId: { type: [string, 'null'] }
+                approval: { type: [string, 'null'], description: Только повторная проверка; writer запрашивает разрешение worker. }
             configuredHostNaming:
               type: boolean
               description: Применён конструктор имени профиля. Не ограничивает создание отсутствующего узла.
@@ -536,6 +548,13 @@ components:
         recalculationId: { $ref: '#/components/schemas/DependencyUuid' }
         attemptId: { $ref: '#/components/schemas/DependencyUuid' }
         hostProfile: { type: [string, 'null'] }
+        lifecycleAction: { type: [string, 'null'] }
+        lifecycleReason: { type: [string, 'null'] }
+        lifecycleOutcome:
+          type: [string, 'null']
+          description: Только deleted подтверждает удаление. uncertain требует сверки с Zabbix, автоматический повтор удаления запрещён.
+        operationId: { type: [string, 'null'] }
+        rulesRevision: { type: [string, 'null'] }
         source:
           type: string
           const: zabbixrequests2api

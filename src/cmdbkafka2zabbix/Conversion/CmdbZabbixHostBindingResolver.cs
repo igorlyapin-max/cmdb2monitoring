@@ -43,9 +43,12 @@ public sealed class CmdbZabbixHostBindingResolver(
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (string.Equals(source.EventType, "update", StringComparison.OrdinalIgnoreCase))
+            if (isMainProfile && ex is HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound }
+                && string.Equals(source.EventType, "delete", StringComparison.OrdinalIgnoreCase)) return null;
+            if (string.Equals(source.EventType, "update", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(source.EventType, "delete", StringComparison.OrdinalIgnoreCase))
             {
-                logger.LogWarning("CMDBuild binding lookup failed ({ErrorType}), skipping update for profile {HostProfile}",
+                logger.LogWarning("CMDBuild binding lookup failed ({ErrorType}), skipping operation for profile {HostProfile}",
                     ex.GetType().Name, hostProfile);
                 throw new HostBindingLookupException(ex);
             }

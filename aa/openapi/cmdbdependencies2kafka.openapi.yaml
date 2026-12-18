@@ -12,6 +12,58 @@ x-internal-servers:
 security:
   - adminToken: []
 paths:
+  /admin/lifecycle:
+    get:
+      summary: Заявки на удаление и результаты, 50 строк, ожидающие первыми (admin, editor)
+      x-information-flow: OAPI11
+      parameters:
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        "200":
+          description: Страница журнала без данных карточек и токенов
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LifecyclePage' }
+  /admin/lifecycle/{command}:
+    post:
+      summary: Регистрация и одноразовая проверка writer, решение администратора через BFF
+      x-information-flow: OAPI11
+      parameters:
+        - name: command
+          in: path
+          required: true
+          schema: { type: string, enum: [approve, cancel, propose, claim, done, failed] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operationId]
+              additionalProperties: false
+              properties:
+                operationId: { type: string, pattern: '^[a-f0-9]{64}$' }
+                initiator: { type: string, description: Из сессии BFF для approve/cancel }
+                approval: { type: string, format: uuid, nullable: true }
+                revision: { type: string, pattern: '^[a-f0-9]{64}$' }
+                reason: { type: string, enum: [profile_condition_failed, no_template_rule_matched] }
+                identity: { type: string, pattern: '^v1:[a-f0-9]{64}$' }
+                className: { type: string }
+                profile: { type: string }
+                card: { type: string }
+                host: { type: string }
+                hostId: { type: string }
+      responses:
+        "200":
+          description: Команда принята, не подтверждает фактическое удаление
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean } } }
+        "409":
+          description: Заявка устарела или уже исполнена
+          content:
+            application/json:
+              schema: { type: object, properties: { error: { type: string } } }
   /admin/manual/search:
     post:
       summary: Создать выборку (admin); чтение под сервисной учётной записью
@@ -289,6 +341,30 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Probe' }
   schemas:
+    LifecyclePage:
+      type: object
+      required: [pending, more, items]
+      properties:
+        pending: { type: integer }
+        more: { type: boolean }
+        items:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            properties:
+              operationId: { type: string }
+              revision: { type: string }
+              className: { type: string }
+              card: { type: string }
+              profile: { type: string }
+              host: { type: string }
+              hostId: { type: string }
+              reason: { type: string }
+              initiator: { type: string, nullable: true }
+              created: { type: integer, format: int64 }
+              updated: { type: integer, format: int64 }
+              status: { type: string, enum: [pending, approved, sent, executing, uncertain, done, failed, stale, cancelled] }
     Probe:
       type: object
       required: [status, applicationVersion, gitRevision, buildProvenance, sourceState]

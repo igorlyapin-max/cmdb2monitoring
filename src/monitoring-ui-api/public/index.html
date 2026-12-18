@@ -363,6 +363,17 @@
             <p id="mappingValidationStatus" class="mapping-editor-status" aria-live="polite" data-i18n="mapping.validationNotRun">Проверка еще не запускалась.</p>
             <div id="mappingValidationSummary" class="mapping-validation-summary"></div>
             <div id="dependencyRuleWarnings"></div>
+            <div id="lifecyclePolicies" class="table-wrap"></div>
+            <div class="strategy-heading">
+              <h2 data-i18n="lifecycle.queue"></h2>
+              <button id="lifecycleRefresh" type="button" class="secondary" data-i18n="common.refresh"></button>
+            </div>
+            <p id="lifecycleStatus" class="mapping-editor-status" role="status"></p>
+            <div id="lifecycleRequests" class="table-wrap"></div>
+            <div class="actions">
+              <button type="button" class="secondary" id="lifecyclePrev" hidden>&lt;</button>
+              <button type="button" class="secondary" id="lifecycleNext" hidden>&gt;</button>
+            </div>
           </section>
 
           <section class="view" id="general">
@@ -402,6 +413,11 @@
               <thead><tr><th>CMDBuild</th><th>Zabbix</th><th data-i18n="eventRoutes.enabled">Включено</th></tr></thead>
               <tbody id="eventRoutesList"></tbody>
             </table>
+            <div class="strategy-heading">
+              <h2 data-i18n="lifecycle.title"></h2>
+              <button type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="lifecycleGuide" data-help-key="lifecycle.title" aria-labelledby="lifecycleTitle">(?)</button>
+            </div>
+            <div class="strategy-grid" id="globalLifecycle"></div>
             <div class="actions">
               <button id="eventRoutesPublish" type="button" disabled hidden data-i18n="mapping.publish">Сохранить и применить</button>
               <button id="eventRoutesReload" class="secondary" type="button" data-i18n="eventRoutes.reload">Перезагрузить</button>
@@ -462,6 +478,10 @@
                       <div id="visibleNameOptions" role="listbox" class="host-name-options hidden"></div>
                     </div>
                   </div>
+                </fieldset>
+                <fieldset class="profile-lifecycle">
+                  <legend><span data-i18n="lifecycle.title"></span> <button type="button" class="session-help-button" aria-haspopup="dialog" aria-controls="lifecycleGuide" data-help-key="lifecycle.title" aria-labelledby="lifecycleTitle">(?)</button></legend>
+                  <div id="profileLifecycle" class="strategy-grid"></div>
                 </fieldset>
                 <details class="profile-strategies">
                   <summary><span data-i18n="strategy.title">Стратегии обработки правил</span> <span id="profileStrategyCount"></span></summary>
@@ -1193,6 +1213,16 @@
       <p data-i18n="conditions.logic"></p>
       <pre data-i18n="conditions.example"></pre>
       <p data-i18n="conditions.result"></p>
+    </dialog>
+    <dialog class="rules-guide" id="lifecycleGuide" aria-labelledby="lifecycleTitle">
+      <form method="dialog">
+        <h2 id="lifecycleTitle" data-i18n="lifecycle.title"></h2>
+        <button data-i18n="common.close">Закрыть</button>
+      </form>
+      <p data-i18n="lifecycle.scope"></p>
+      <p data-i18n="lifecycle.disableHelp"></p>
+      <p data-i18n="lifecycle.deleteHelp"></p>
+      <p data-i18n="lifecycle.example"></p>
     </dialog>
     <dialog class="rules-guide" id="eventRoutesGuide" aria-labelledby="eventRoutesGuideTitle">
       <form method="dialog">

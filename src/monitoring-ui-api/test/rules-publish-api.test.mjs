@@ -145,6 +145,16 @@ test('publish rejects a stale active-rules revision without overwriting the file
     assert.equal(invalidPublish.body.error, 'rules_validation_failed');
     assert.equal(await readFile(activeRulesPath, 'utf8'), initialRules);
 
+    const risk = structuredClone(current.body.content);
+    risk.hostLifecycle = {onEntityDelete:'disable',onNoMatch:'delete'};
+    const unconfirmed = await request(port, '/api/rules/publish', {
+      method: 'POST', headers: { cookie, 'x-csrf-token': login.body.csrfToken },
+      body: { expectedRevision: current.body.revision, rules: risk }
+    });
+    assert.equal(unconfirmed.status,409);
+    assert.equal(unconfirmed.body.error,'lifecycle_confirmation_required');
+    assert.equal(await readFile(activeRulesPath,'utf8'),initialRules);
+
     const externalRules = JSON.parse(initialRules);
     externalRules.rulesVersion = 'external-change';
     const externalContent = JSON.stringify(externalRules, null, 2) + '\n';
@@ -638,6 +648,16 @@ test('Event Browser API returns a diagnostic id that is written to structured lo
   }
 });
 
+test('activation of inherited lifecycle policies requires confirmation', async () => {
+  const { lifecycleRiskChanged } = await import('../public/lib/mapping-logic.js');
+  const next = { hostLifecycle: { onNoMatch: 'disable' }, hostProfiles: [{ name: 'main' }],
+    eventRoutingRules: [{ eventType: 'update' }] };
+  assert.equal(lifecycleRiskChanged(next, next), false);
+  assert.ok(lifecycleRiskChanged({ ...next, hostProfiles: [] }, next));
+  assert.ok(lifecycleRiskChanged({ ...next, hostProfiles: [{ name: 'main', enabled: false }] }, next));
+  assert.ok(lifecycleRiskChanged({ ...next, eventRoutingRules: [{ eventType: 'update', publish: false }] }, next));
+});
+
 test('profile dry-run renders firstMatch from the converter interface and publish rejects ambiguous scopes', async t => {
   const directory = await testDirectory('.profile-scope-');
   const port = await reservePort();
@@ -745,6 +765,20 @@ test('profile dry-run renders firstMatch from the converter interface and publis
     const preview = async change => (await post('dry-run', {
       rules: { ...update, ...change }, payload: { ...payload, eventType: 'update', code: 'web', zabbixHostId: '25' }
     })).body;
+    const loss = await preview({ hostLifecycle:{onNoMatch:'delete'}, templateSelectionRules:[],
+      hostProfiles:[{...update.hostProfiles[0],hostLifecycle:{onNoMatch:'disable'}}, update.hostProfiles[1]] });
+    assert.deepEqual(loss.decisions.map(d=>[d.profile,d.action,d.approvalRequired,d.ownershipVerified]),
+      [['asset-dns','delete',true,false],['asset-ip','disable',false,false]]);
+    const missingLookup = await preview({
+      hostLifecycle: { onNoMatch: 'delete' },
+      source: { ...update.source, fields: { ...update.source.fields,
+        Enabled: { type: 'lookup', source: 'TriggerType', lookupType: 'Missing' } } },
+      hostProfiles: [update.hostProfiles[0], { ...update.hostProfiles[1], when: { expression: {
+        operator: 'all', items: [condition, { operator: 'equals', field: 'Enabled', value: 'active' }]
+      } } }]
+    });
+    assert.deepEqual(missingLookup.decisions.map(d => d.action), ['error', 'apply']);
+    assert.equal(missingLookup.decisions[0].reason, 'lifecycle_data_unavailable');
     const result = await preview({});
     assert.equal(result.results[0].host, 'asset-web');
     assert.equal(result.results[0].method, 'host.get');
@@ -792,6 +826,8 @@ test('profile dry-run renders firstMatch from the converter interface and publis
       { publish: true, templateName: 'hostDeleteJsonRpcRequestLines' }), /hostUpdateJsonRpcRequestLines/],
     [r => Object.assign(r.eventRoutingRules.find(item => item.eventType === 'delete'),
       { publish: true, method: 'host.create' }), /requires host.delete/],
+    [r => { r.hostProfiles[1].hostLifecycle = {onNoMatch:'remove'}; }, /hostLifecycle/],
+    [r => { r.hostLifecycle = {onDelete:'delete'}; }, /hostLifecycle/],
     [r => { r.hostProfiles[1].enabled = 'false'; }, /enabled must be boolean/],
     [r => { r.hostProfiles[1].when.expression = { operator: 'all', items: [condition, foreign] }; }, /field 'otherIp' belongs/],
     [r => { r.hostProfiles[1].interfaces[0].when = { expression: foreign }; }, /interfaces\[0\] field 'otherIp' belongs/],
@@ -1015,6 +1051,13 @@ test('dependency API: server-owned token, viewer redaction, editor read only, ad
     const journal = await request(port,'/api/dependencies/operations?limit=10&token=test',{headers});
     assert.equal(journal.status,username==='viewer' ? 403 : 200);
     const run={method:'POST',body:{initiator:'not-owner'}};
+    const lifecycle='/api/dependencies/lifecycle';
+    assert.equal((await request(port,lifecycle,{headers})).status,username==='viewer'?403:200);
+    assert.equal((await request(port,lifecycle+'/approve',{...run,headers:{cookie}})).status,403);
+    for (const action of ['approve','cancel']) {
+      assert.equal((await request(port,lifecycle+'/'+action,{...run,headers})).status,username==='admin'?200:403);
+    }
+    assert.equal((await request(port,lifecycle+'/claim',{...run,headers})).status,404);
     const manual='/api/dependencies/manual/';
     assert.equal((await request(port,manual+'operations',{headers})).status,username==='viewer'?403:200);
     assert.equal((await request(port,manual+'search',{...run,headers:{cookie}})).status,403);

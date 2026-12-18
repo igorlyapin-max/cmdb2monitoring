@@ -145,6 +145,8 @@ async function leafValue(node, leaf, loaded, input, related, strict) {
 }
 
 async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainHostIdAttribute) {
+  // Approval must track even fields excluded from automatic recalculation.
+  if (mapping.manual?.approval) ignore = () => false;
   const className = mapping.className;
   const id = cardId(card);
   const root = { className, id, card };
@@ -173,7 +175,9 @@ async function projectCard(mapping, card, loaded, { ignore, concurrency }, mainH
     if (field.mainId && value) profileHostIds.push(value);
     if (canonicalField(field.key) === 'zabbixhostid') value ??= hostId;
     sourceValues.set(lower(field.key), value);
-    if (value != null && !['id', 'classname', 'eventtype', '__proto__', 'constructor', 'prototype'].includes(lower(field.payloadKey))) {
+    const knownEmpty = value == null && Object.keys(card).some(name => lower(name) === lower(start.name) &&
+      (card[name] === null || card[name] === ''));
+    if ((value != null || knownEmpty && !Object.hasOwn(payload, field.payloadKey)) && !['id', 'classname', 'eventtype', '__proto__', 'constructor', 'prototype'].includes(lower(field.payloadKey))) {
       payload[field.payloadKey] = value;
     }
   }
